@@ -1,5 +1,6 @@
 import type { ToolView } from '../agent/loop'
 import type { OaiMessage, Settings } from '../agent/openai'
+import type { SessionUsage } from '../agent/usage'
 import type { EditRecord } from '../ax/run'
 
 export type IdeSettings = Settings & {
@@ -21,6 +22,7 @@ export type Session = {
   messages: UiMessage[]
   transcript: OaiMessage[]
   updatedAt: number
+  usage?: SessionUsage
 }
 
 export type BufferState = {
@@ -58,6 +60,7 @@ export const defaultSettings: IdeSettings = {
   baseUrl: 'http://127.0.0.1:11434/v1',
   model: 'qwen2.5-coder:7b',
   apiKey: '',
+  contextWindow: 32768,
   autoApply: true,
   confirmTerminal: false,
   folder: null,
