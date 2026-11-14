@@ -23,8 +23,8 @@ export function StatusBar() {
       <span className="spacer" style={{ flex: 1 }} />
       <StatusMeter />
       {path && <span>{path}{dirty ? ' ●' : ''}</span>}
-      <button type="button" className="icon-btn" onClick={() => useIde.getState().setWrap(!wrap)} title="切换自动换行">
-        {wrap ? '换行' : '不换行'}
+      <button type="button" className={wrap ? 'status-btn on' : 'status-btn'} aria-pressed={wrap} onClick={() => useIde.getState().setWrap(!wrap)} title={wrap ? '关闭自动换行' : '打开自动换行'}>
+        换行
       </button>
       <span>{path ? languageOf(path) : '纯文本'}</span>
       <span>Ln {line}, Col {column}</span>

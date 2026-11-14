@@ -1,4 +1,4 @@
-import { AX_TOOL } from './prompt'
+import { AX_TOOL, rewriteSystem } from './prompt'
 import { estimateUsage, parseUsage, readModels, type RemoteModel, type TokenUsage } from './usage'
 
 export type { RemoteModel, TokenUsage }
@@ -277,7 +277,7 @@ export async function rewrite(
   const messages: OaiMessage[] = [
     {
       role: 'system',
-      content: 'Replace the selected code. Return only the replacement text. No fences. No explanation. Keep the indentation style.',
+      content: rewriteSystem(file, instruction),
     },
     { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
   ]

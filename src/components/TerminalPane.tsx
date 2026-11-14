@@ -150,7 +150,7 @@ export function TerminalPane({ height }: { height: number }) {
         <button type="button" className={mode === 'ax' ? 'mode-btn on' : 'mode-btn'} onClick={() => useIde.getState().setTerminalMode('ax')}>Ax</button>
         <button type="button" className={mode === 'ps' ? 'mode-btn on' : 'mode-btn'} onClick={() => useIde.getState().setTerminalMode('ps')}>PowerShell</button>
         <span className="spacer" />
-        <span>输出尽量短，方便 Agent 少读 token</span>
+        <span className="term-note">{label}</span>
       </div>
       {pending && (
         <div className="ps-bar">

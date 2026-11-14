@@ -1,6 +1,6 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
-import { systemPrompt } from './prompt'
+import { systemPrompt, wantsFrontend, type PromptMode } from './prompt'
 import { estimateText, fitMessages, promptBudget, type TokenUsage } from './usage'
 
 export type ToolView = {
@@ -38,7 +38,10 @@ export async function runTurn(options: {
   signal: AbortSignal
   io: AxIo
   onUpdate: (update: TurnUpdate) => void
+  /** Force a prompt. Omit to choose from the user's text. */
+  mode?: PromptMode
 }): Promise<TurnResult> {
+  const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
   const transcript = [...options.transcript, { role: 'user' as const, content: options.user }]
   const tools: ToolView[] = []
   const edits: EditRecord[] = []
@@ -50,7 +53,7 @@ export async function runTurn(options: {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
       const started = performance.now()
       const payload = fitMessages(
-        [{ role: 'system' as const, content: systemPrompt() }, ...transcript],
+        [{ role: 'system' as const, content: systemPrompt(mode) }, ...transcript],
         promptBudget(options.settings.contextWindow ?? 32_768),
       )
       const draft = await chat(options.settings, payload, options.signal, (text) => {

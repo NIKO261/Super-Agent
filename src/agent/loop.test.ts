@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryWorkspace } from '../workspace/memory'
 import { sampleFiles } from '../workspace/sample'
 import { runTurn, type TurnUpdate } from './loop'
+import { systemPrompt } from './prompt'
 import type { Settings } from './openai'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
@@ -94,6 +95,33 @@ describe('agent loop', () => {
       expect(settled[0]?.usage).toMatchObject({ promptTokens: 120, completionTokens: 8, cachedTokens: 30, cacheKnown: true })
       const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { stream_options?: { include_usage?: boolean } }
       expect(body.stream_options?.include_usage).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('uses the interface prompt only when the user is building UI', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(streamResponse([sse({ choices: [{ delta: { content: '好' } }] }), 'data: [DONE]\n\n'])))
+    vi.stubGlobal('fetch', fetchMock)
+    const io = {
+      list: async () => [],
+      listAll: async () => [],
+      read: async () => '',
+      write: async () => undefined,
+      remove: async () => undefined,
+      rename: async () => undefined,
+      mkdir: async () => undefined,
+      exec: async () => ({ code: 0, output: '' }),
+    }
+    try {
+      await runTurn({ settings, transcript: [], user: '列出文件', signal: new AbortController().signal, io, onUpdate: () => undefined })
+      await runTurn({ settings, transcript: [], user: '做一个登录页面', signal: new AbortController().signal, io, onUpdate: () => undefined })
+      const system = (index: number) => {
+        const body = JSON.parse(String(fetchMock.mock.calls[index]?.[1]?.body)) as { messages: { role: string; content: string }[] }
+        return body.messages.find((message) => message.role === 'system')?.content
+      }
+      expect(system(0)).toBe(systemPrompt())
+      expect(system(1)).toBe(systemPrompt('frontend'))
     } finally {
       vi.unstubAllGlobals()
     }

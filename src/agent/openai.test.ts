@@ -127,9 +127,12 @@ describe('errors and retries', () => {
 
 describe('rewrite', () => {
   it('strips fences and reasoning from the replacement', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: '<think>x</think>```ts\nconst a = 1\n```' } }] })))
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: '<think>x</think>```ts\nconst a = 1\n```' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
     const result = await rewrite(settings, 'a.ts', 'const a = 0', 'make it 1', signal())
     expect(result.text).toBe('const a = 1')
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { content: string }[] }
+    expect(body.messages[0]?.content).not.toContain('visible UI')
   })
 
   it('refuses an empty reply instead of wiping the selection', async () => {

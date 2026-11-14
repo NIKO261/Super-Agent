@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { runTurn } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
-import { userContent } from '../agent/prompt'
+import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
 import { splitLines } from '../ax/text'
 import { undoEdits } from '../ax/undo'
@@ -64,7 +64,7 @@ type IdeState = {
   onUserEdit: (path: string, content: string) => void
   setCursor: (line: number, column: number) => void
   setSelection: (selection: SelectionState | null) => void
-  send: (text: string, mentions: string[]) => Promise<void>
+  send: (text: string, mentions: string[], mode?: PromptMode) => Promise<void>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
@@ -398,7 +398,7 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   setCursor: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
   setSelection: (selection) => set({ selection }),
-  send: async (text, mentions) => {
+  send: async (text, mentions, mode) => {
     const trimmed = text.trim()
     if (!trimmed || get().running) return
     const sessionId = get().activeSessionId
@@ -433,6 +433,7 @@ export const useIde = create<IdeState>((set, get) => ({
         settings: get().settings,
         transcript,
         user: userContent(trimmed, notes),
+        mode: mode ?? (wantsFrontend(trimmed) ? 'frontend' : 'default'),
         signal: controller.signal,
         io: workspaceIo(controller.signal),
         onUpdate: ({ content, tools, liveRate, settled }) => {

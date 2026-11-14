@@ -7,6 +7,7 @@ const emptyEntries: DirEntry[] = []
 
 export function Sidebar({ width }: { width: number }) {
   const composer = useIde((state) => state.composer)
+  const label = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
   const [menu, setMenu] = useState<{ x: number; y: number; entry: DirEntry } | null>(null)
 
   useEffect(() => {
@@ -19,6 +20,7 @@ export function Sidebar({ width }: { width: number }) {
     <aside className="sidebar" style={{ width }}>
       <div className="side-head">
         <strong>文件</strong>
+        <span className="side-name" title={label}>{label}</span>
         <span className="spacer" />
         <button type="button" className="icon-btn" title="新建文件" onClick={() => useIde.getState().createEntry('file', '')}>
           <FilePlus size={15} />

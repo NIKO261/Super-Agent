@@ -23,6 +23,7 @@ export function EditorPane() {
   const review = useIde((state) => state.review)
   const diffView = useIde((state) => state.diff)
   const entries = useIde((state) => state.entries[''] ?? emptyEntries)
+  const workspaceName = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
   const bufferReady = useIde((state) => Boolean(state.activePath && state.buffers[state.activePath]))
   const pathRef = useRef(activePath)
   const seenPath = useRef<string | null>(null)
@@ -176,28 +177,31 @@ export function EditorPane() {
   const overlay = review ?? diffView
   return (
     <div className="editor-pane">
-      <div className="tabs">
-        {tabs.map((path) => {
-          const buffer = buffers[path]
-          const dirty = buffer ? buffer.content !== buffer.saved : false
-          return (
-            <div key={path} className={path === activePath ? 'tab on' : 'tab'}>
-              <button type="button" className="tab" title={path} onClick={() => void useIde.getState().openPath(path)}>
-                {dirty && <i />}
-                {path.split('/').pop()}
-              </button>
-              <button type="button" className="x" aria-label={`关闭 ${path}`} onClick={() => useIde.getState().closeTab(path)}>
-                <X size={12} />
-              </button>
-            </div>
-          )
-        })}
-      </div>
+      {tabs.length > 0 && (
+        <div className="tabs">
+          {tabs.map((path) => {
+            const buffer = buffers[path]
+            const dirty = buffer ? buffer.content !== buffer.saved : false
+            return (
+              <div key={path} className={path === activePath ? 'tab on' : 'tab'}>
+                <button type="button" className="tab-name" title={path} onClick={() => void useIde.getState().openPath(path)}>
+                  {dirty && <i />}
+                  {path.split('/').pop()}
+                </button>
+                <button type="button" className="x" aria-label={`关闭 ${path}`} onClick={() => useIde.getState().closeTab(path)}>
+                  <X size={12} />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
       <div ref={hostRef} className="editor-host" style={{ display: overlay ? 'none' : undefined }} />
       {!activePath && !overlay && (
-        <div className="start">
+        <div className={tabs.length > 0 ? 'start' : 'start bare'}>
+          <p className="eyebrow">{workspaceName}</p>
           <h1>代码留在这里。</h1>
-          <p>Super Agent 把编辑器、Ax 终端和编程 Agent 放在同一个窗口。终端里的 Ax 不消耗模型；Agent 负责决定跑哪一段。</p>
+          <p>编辑器、Ax 终端和 Agent 在同一个窗口。终端里的 Ax 不消耗模型；Agent 决定跑哪一段，改完可以看差异，也可以撤销。</p>
           <div className="keys">
             <b>Ctrl+P</b><span>打开文件</span>
             <b>Ctrl+K</b><span>改写选中的代码</span>
