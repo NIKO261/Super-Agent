@@ -11,6 +11,7 @@ export type Statement =
   | { op: 'mkdir'; path: string }
   | { op: 'rm'; path: string }
   | { op: 'mv'; from: string; to: string }
+  | { op: 'cp'; from: string; to: string }
   | { op: 'write'; path: string; content: string }
   | { op: 'rp'; path: string; old: string; next: string }
   | { op: 'ps'; command: string }
@@ -141,6 +142,7 @@ function parseSimple(op: string, tokens: string[]): Statement {
     case 'help':
       return { op }
     case 'mv':
+    case 'cp':
       return { op, from: required(tokens, 1, op), to: required(tokens, 2, op) }
     default:
       throw new AxError(`unknown ${op}`)

@@ -11,7 +11,15 @@ export const AX_LIMITS = {
 export function splitLines(content: string): string[] {
   const lines = content.split('\n')
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-  return lines
+  return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+}
+
+export function usesCrlf(content: string): boolean {
+  return content.includes('\r\n')
+}
+
+export function toCrlf(text: string): string {
+  return text.replace(/\r?\n/g, '\r\n')
 }
 
 export function clipLine(line: string, max = AX_LIMITS.line): string {

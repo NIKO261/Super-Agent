@@ -22,7 +22,7 @@ cat path [a:b]
 rg pat [glob]
 stat path
 cd path | pwd
-mkdir path | rm path | mv a b
+mkdir path | rm path | mv a b | cp a b
 write path
 <lines>
 .
@@ -34,7 +34,7 @@ rp path
 ps <powershell>
 ```
 
-`rp` 的旧文本必须整段只出现一次。`ps` 才把剩下的那一行交给 PowerShell。Agent 的每次调用都从工作区根目录开始。
+`rp` 的旧文本必须整段只出现一次。文件是 CRLF（Windows 常见）时，Agent 写的 LF 文本也能匹配，写回去仍是 CRLF；`write` 覆盖已有文件时同样保留它的换行风格。`ps` 才把剩下的那一行交给 PowerShell。Agent 的每次调用都从工作区根目录开始。
 
 终端上方可以在 Ax 和 PowerShell 之间切换。浏览器预览里 PowerShell 不可用，Ax 仍然能改示例项目。
 
@@ -55,7 +55,20 @@ http://127.0.0.1:11434/v1
 qwen2.5-coder:7b
 ```
 
-设置里可以换成 LM Studio、OpenAI 或 OpenRouter。密钥只写在这台电脑的本地存储里。没有模型时，编辑器和 Ax 终端照常使用。
+设置里可以换成 LM Studio、OpenAI、OpenRouter 或 Command Code（预设 `https://api.commandcode.ai/provider/v1`，密钥在 Command Code Studio 里生成；“拉取模型”只会列出支持 chat completions 的模型）。密钥只写在这台电脑的本地存储里。没有模型时，编辑器和 Ax 终端照常使用。
+
+连不上、密钥错误、额度用完、429/5xx 会在对话里给出具体原因；临时的网络错误和 429/5xx 会自动重试两次。Agent 中途停止或出错时，已经写入的文件仍然可以用面板上的“撤销”回退，新建、删除、移动的文件也一并还原。每一次 Ax 调用下面都有“差异”按钮，可以看这次改了什么。
+
+### 用真实模型验证
+
+`npm test` 全部离线。想用真实模型跑一遍端到端（让 Agent 修好示例项目 `lumen`，再用 `node --test` 验证），把密钥放进环境变量，不要写进仓库：
+
+```bash
+COMMAND_CODE_KEY=… npm run test:live
+# 可选：LIVE_MODEL=deepseek/deepseek-v4-flash  LIVE_BASE_URL=https://api.commandcode.ai/provider/v1
+```
+
+没有设置密钥时这两条用例会被跳过。
 
 ## Windows 安装包
 

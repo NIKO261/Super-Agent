@@ -202,6 +202,7 @@ button { cursor: pointer; }
 .tool header { display: flex; align-items: center; gap: 8px; padding: 6px 8px; color: var(--muted); }
 .tool header b { color: var(--accent); font-family: var(--mono); font-weight: 500; }
 .tool pre { margin: 0; padding: 8px; overflow: auto; max-height: 180px; white-space: pre-wrap; border-top: 1px solid var(--line); }
+.tool-edits { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--line); }
 .dot { width: 7px; height: 7px; border-radius: 99px; background: var(--faint); }
 .dot.running { background: var(--text); box-shadow: 0 0 0 3px var(--accent-dim); }
 .dot.ok { background: var(--text); }

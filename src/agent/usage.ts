@@ -41,10 +41,16 @@ const KNOWN_CONTEXT: [RegExp, number][] = [
   [/gpt-4\.1/i, 1_047_576],
   [/gpt-4o/i, 128_000],
   [/gpt-4-turbo/i, 128_000],
-  [/o1|o3|o4/i, 200_000],
+  [/(^|[/-])o[134](-|$)/i, 200_000],
   [/claude/i, 200_000],
+  [/gpt-[56]/i, 400_000],
+  [/deepseek-v[4-9]/i, 1_000_000],
   [/deepseek-r1/i, 65_536],
   [/deepseek/i, 65_536],
+  [/kimi-k2\.[5-9]/i, 256_000],
+  [/kimi-k[3-9]/i, 1_000_000],
+  [/glm-5/i, 200_000],
+  [/minimax/i, 200_000],
   [/gemini-1\.5/i, 1_000_000],
 ]
 
@@ -149,6 +155,10 @@ export function readModels(body: unknown): RemoteModel[] {
     const row = item as Record<string, unknown>
     const id = typeof row.id === 'string' ? row.id : typeof row.name === 'string' ? row.name : ''
     if (!id) continue
+    // Gateways such as Command Code also list models that only speak another protocol (e.g. Anthropic /messages).
+    // Offering them would just produce a request error, so only keep chat-completions models.
+    const endpoints = Array.isArray(row.supported_endpoints) ? row.supported_endpoints : null
+    if (endpoints && endpoints.length > 0 && !endpoints.includes('/chat/completions') && !endpoints.includes('chat/completions')) continue
     const provider = row.top_provider && typeof row.top_provider === 'object' ? (row.top_provider as Record<string, unknown>) : {}
     const context = numberOf(row.context_length) ?? numberOf(row.context_window) ?? numberOf(row.max_model_len) ?? numberOf(row.max_context_length) ?? numberOf(provider.context_length)
     models.push(context ? { id, contextWindow: context } : { id })

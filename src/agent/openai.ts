@@ -41,7 +41,14 @@ export function endpoint(baseUrl: string, path: string): string {
 }
 
 export function applyToolDelta(calls: Map<number, OaiToolCall>, delta: ToolDelta) {
-  const index = delta.index ?? 0
+  let index = delta.index ?? 0
+  if (delta.index === undefined && delta.id) {
+    // Some servers omit `index`. A new id then means a new call, not more arguments for the last one.
+    const known = [...calls.entries()].find(([, call]) => call.id === delta.id)
+    index = known ? known[0] : calls.size
+  } else if (delta.index === undefined && calls.size > 0) {
+    index = calls.size - 1
+  }
   const current = calls.get(index) ?? { id: '', type: 'function' as const, function: { name: '', arguments: '' } }
   if (delta.id) current.id = delta.id
   if (delta.function?.name) current.function.name += delta.function.name
@@ -49,36 +56,98 @@ export function applyToolDelta(calls: Map<number, OaiToolCall>, delta: ToolDelta
   calls.set(index, current)
 }
 
+/** Tuned down in tests. Only network errors and 429/5xx are retried, and never after text has streamed. */
+export const retryPolicy = { retries: 2, baseMs: 700 }
+
+const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504])
+
 export async function chat(
   settings: Settings,
   messages: OaiMessage[],
   signal: AbortSignal,
   onDelta: (text: string) => void,
 ): Promise<AssistantDraft> {
-  try {
-    return await chatStream(settings, messages, signal, onDelta)
-  } catch (error) {
-    if (error instanceof ModelError && error.retryPlain) return chatOnce(settings, messages, signal)
-    throw error
+  for (let attempt = 0; ; attempt += 1) {
+    let streamed = false
+    try {
+      try {
+        return await chatStream(settings, messages, signal, (text) => {
+          streamed = true
+          onDelta(text)
+        })
+      } catch (error) {
+        if (error instanceof ModelError && error.retryPlain && !streamed) return await chatOnce(settings, messages, signal)
+        throw error
+      }
+    } catch (error) {
+      if (streamed || signal.aborted || attempt >= retryPolicy.retries || !isTransient(error)) throw error
+      await pause(retryPolicy.baseMs * (attempt + 1), signal)
+    }
   }
 }
 
-export async function listModels(settings: Settings, signal: AbortSignal): Promise<RemoteModel[]> {
-  const response = await fetch(endpoint(settings.baseUrl, 'models'), {
-    headers: headers(settings),
-    signal,
+function isTransient(error: unknown): boolean {
+  if (!(error instanceof ModelError)) return false
+  return error.status === undefined ? error.network : RETRYABLE.has(error.status)
+}
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done)
   })
-  if (!response.ok) throw new ModelError(await response.text(), response.status)
+}
+
+/** fetch, with connection failures turned into a ModelError the UI can explain. Aborts pass through. */
+async function send(settings: Settings, path: string, init: RequestInit & { signal: AbortSignal }): Promise<Response> {
+  try {
+    return await fetch(endpoint(settings.baseUrl, path), init)
+  } catch (error) {
+    if (init.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error
+    const reason = error instanceof Error ? error.message : 'network error'
+    throw new ModelError(`cannot reach ${settings.baseUrl} (${reason})`, undefined, false, true)
+  }
+}
+
+/** Reasoning models inline `<think>…</think>`. It is not part of the answer or of the code to write. */
+export function stripThink(text: string): string {
+  const closed = text.replace(/<think>[\s\S]*?<\/think>\s*/g, '')
+  const open = closed.indexOf('<think>')
+  return (open >= 0 ? closed.slice(0, open) : closed).replace(/^\s+/, '')
+}
+
+function errorDetail(body: string, status: number): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } | string; message?: string }
+    const message = typeof parsed.error === 'string' ? parsed.error : (parsed.error?.message ?? parsed.message)
+    if (message) return `${message} (HTTP ${status})`
+  } catch {
+    /* plain text body */
+  }
+  return body.trim().slice(0, 300) || `HTTP ${status}`
+}
+
+export async function listModels(settings: Settings, signal: AbortSignal): Promise<RemoteModel[]> {
+  const response = await send(settings, 'models', { headers: headers(settings), signal })
+  if (!response.ok) throw new ModelError(errorDetail(await response.text(), response.status), response.status)
   return readModels(await response.json())
 }
 
 export class ModelError extends Error {
   retryPlain: boolean
   status?: number
-  constructor(message: string, status?: number, retryPlain = false) {
+  network: boolean
+  constructor(message: string, status?: number, retryPlain = false, network = false) {
     super(message)
     this.status = status
     this.retryPlain = retryPlain
+    this.network = network
   }
 }
 
@@ -89,7 +158,7 @@ async function chatStream(
   onDelta: (text: string) => void,
 ): Promise<AssistantDraft> {
   const started = performance.now()
-  const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
+  const response = await send(settings, 'chat/completions', {
     method: 'POST',
     headers: headers(settings),
     body: JSON.stringify({
@@ -103,49 +172,63 @@ async function chatStream(
     signal,
   })
   if (!response.ok) {
-    const detail = await response.text()
-    throw new ModelError(detail || `HTTP ${response.status}`, response.status, response.status === 400)
+    const detail = errorDetail(await response.text(), response.status)
+    throw new ModelError(detail, response.status, response.status === 400)
   }
   if (!response.body) throw new ModelError('empty response', response.status, true)
   const calls = new Map<number, OaiToolCall>()
   let content = ''
   let reported: TokenUsage | null = null
   let firstToken = 0
+  let sawEvent = false
   await readSse(response, (data) => {
     if (data === '[DONE]') return
-    const json = JSON.parse(data) as { choices?: { delta?: { content?: string; tool_calls?: ToolDelta[] } }[] }
+    let json: { error?: { message?: string } | string; choices?: { delta?: { content?: string; tool_calls?: ToolDelta[] } }[] }
+    try {
+      json = JSON.parse(data)
+    } catch {
+      return // keep-alive noise or a truncated chunk; the rest of the stream is still good
+    }
+    if (json.error) {
+      const message = typeof json.error === 'string' ? json.error : (json.error.message ?? 'stream error')
+      throw new ModelError(message, undefined, !sawEvent)
+    }
+    sawEvent = true
     reported = parseUsage(json) ?? reported
     const delta = json.choices?.[0]?.delta
     if (delta?.content) {
       if (!firstToken) firstToken = performance.now()
       content += delta.content
-      onDelta(content)
+      const visible = stripThink(content)
+      if (visible) onDelta(visible)
     }
     for (const tool of delta?.tool_calls ?? []) applyToolDelta(calls, tool)
   })
   const toolCalls = [...calls.values()].filter((call) => call.function.name)
   const seconds = elapsed(started, firstToken)
+  const answer = stripThink(content)
   const usage = reported ?? estimateUsage(messages, content, toolCalls.map((call) => call.function.arguments).join(''))
-  return { content, toolCalls, usage, seconds }
+  return { content: answer, toolCalls, usage, seconds }
 }
 
 async function chatOnce(settings: Settings, messages: OaiMessage[], signal: AbortSignal): Promise<AssistantDraft> {
   const started = performance.now()
-  const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
+  const response = await send(settings, 'chat/completions', {
     method: 'POST',
     headers: headers(settings),
     body: JSON.stringify({ model: settings.model, messages, tools: [AX_TOOL], temperature: 0.2, stream: false }),
     signal,
   })
-  if (!response.ok) throw new ModelError(await response.text(), response.status)
+  if (!response.ok) throw new ModelError(errorDetail(await response.text(), response.status), response.status)
   const body = (await response.json()) as {
     choices?: { message?: { content?: string | null; tool_calls?: OaiToolCall[] } }[]
   }
   const message = body.choices?.[0]?.message
-  const content = message?.content ?? ''
+  const raw = message?.content ?? ''
+  const content = stripThink(raw)
   const toolCalls = message?.tool_calls ?? []
   const seconds = elapsed(started, 0)
-  const usage = parseUsage(body) ?? estimateUsage(messages, content, toolCalls.map((call) => call.function.arguments).join(''))
+  const usage = parseUsage(body) ?? estimateUsage(messages, raw, toolCalls.map((call) => call.function.arguments).join(''))
   return { content, toolCalls, usage, seconds }
 }
 
@@ -164,12 +247,17 @@ async function readSse(response: Response, onData: (data: string) => void) {
     buffer += decoder.decode(value, { stream: true })
     const parts = buffer.split('\n')
     buffer = parts.pop() ?? ''
-    for (const part of parts) {
-      const line = part.trim()
-      if (!line.startsWith('data:')) continue
-      onData(line.slice(5).trim())
-    }
+    for (const part of parts) feed(part, onData)
   }
+  buffer += decoder.decode()
+  feed(buffer, onData) // a server may close without a final newline
+}
+
+function feed(part: string, onData: (data: string) => void) {
+  const line = part.trim()
+  if (!line.startsWith('data:')) return
+  const data = line.slice(5).trim()
+  if (data) onData(data)
 }
 
 function headers(settings: Settings): Headers {
@@ -193,15 +281,17 @@ export async function rewrite(
     },
     { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
   ]
-  const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
+  const response = await send(settings, 'chat/completions', {
     method: 'POST',
     headers: headers(settings),
     body: JSON.stringify({ model: settings.model, temperature: 0, messages }),
     signal,
   })
-  if (!response.ok) throw new ModelError(await response.text(), response.status)
+  if (!response.ok) throw new ModelError(errorDetail(await response.text(), response.status), response.status)
   const body = (await response.json()) as { choices?: { message?: { content?: string | null } }[] }
-  const text = stripFence(body.choices?.[0]?.message?.content ?? '')
+  const text = stripFence(stripThink(body.choices?.[0]?.message?.content ?? ''))
+  // An empty reply must never replace the user's selection with nothing.
+  if (!text.trim()) throw new ModelError('the model returned an empty rewrite')
   return { text, usage: parseUsage(body) ?? estimateUsage(messages, text), seconds: elapsed(started, 0) }
 }
 

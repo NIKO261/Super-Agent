@@ -26,6 +26,7 @@ export function EditorPane() {
   const bufferReady = useIde((state) => Boolean(state.activePath && state.buffers[state.activePath]))
   const pathRef = useRef(activePath)
   const seenPath = useRef<string | null>(null)
+  const inlineAbort = useRef<AbortController | null>(null)
   useEffect(() => {
     pathRef.current = activePath
   }, [activePath])
@@ -137,6 +138,12 @@ export function EditorPane() {
     setFloat(null)
   }, [inlineRequest])
 
+  function cancelInline() {
+    inlineAbort.current?.abort()
+    inlineAbort.current = null
+    setInline(null)
+  }
+
   async function submitInline() {
     const editor = editorRef.current
     const path = pathRef.current
@@ -145,17 +152,24 @@ export function EditorPane() {
     if (!editor || !path || !model || !selection || !inline?.value.trim()) return
     const selected = model.getValueInRange(selection)
     setInline({ ...inline, busy: true })
+    const controller = new AbortController()
+    inlineAbort.current = controller
     try {
-      const result = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), new AbortController().signal)
+      const result = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), controller.signal)
+      if (controller.signal.aborted) return
       useIde.getState().recordUsage(result.usage, result.seconds, 'edit')
       let next = result.text
       if (!selected.endsWith('\n') && next.endsWith('\n')) next = next.replace(/\n$/, '')
       editor.executeEdits('inline', [{ range: selection, text: next }])
       useIde.getState().setStatus('已改写选区。Ctrl+S 保存')
       setInline(null)
-    } catch {
+    } catch (error) {
+      if (controller.signal.aborted) return
       setInline((current) => (current ? { ...current, busy: false } : current))
-      useIde.getState().setStatus(`改写失败。检查 ${useIde.getState().settings.baseUrl}`)
+      const reason = error instanceof Error ? error.message.slice(0, 120) : ''
+      useIde.getState().setStatus(`改写失败：${reason || `检查 ${useIde.getState().settings.baseUrl}`}`)
+    } finally {
+      if (inlineAbort.current === controller) inlineAbort.current = null
     }
   }
 
@@ -194,7 +208,9 @@ export function EditorPane() {
             {entries.filter((entry) => entry.kind === 'file').map((entry) => (
               <button key={entry.path} type="button" onClick={() => void useIde.getState().openPath(entry.path)}>{entry.path}</button>
             ))}
-            <button type="button" onClick={() => void useIde.getState().openPath('src/duration.js')}>src/duration.js</button>
+            {entries.some((entry) => entry.path === 'src') && (
+              <button type="button" onClick={() => void useIde.getState().openPath('src/duration.js')}>src/duration.js</button>
+            )}
           </div>
         </div>
       )}
@@ -223,10 +239,14 @@ export function EditorPane() {
             disabled={inline.busy}
             onChange={(event) => setInline({ ...inline, value: event.target.value })}
             onKeyDown={(event) => {
-              if (event.key === 'Escape') setInline(null)
+              if (event.key === 'Escape') cancelInline()
             }}
           />
-          <Button type="submit" size="sm" disabled={inline.busy}>{inline.busy ? '改写中' : '改写'}</Button>
+          {inline.busy ? (
+            <Button type="button" size="sm" variant="outline" onClick={cancelInline}>取消</Button>
+          ) : (
+            <Button type="submit" size="sm">改写</Button>
+          )}
         </form>
       )}
       {float && !inline && (

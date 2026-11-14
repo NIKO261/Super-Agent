@@ -29,6 +29,8 @@ export function TerminalPane({ height }: { height: number }) {
   useEffect(() => {
     const node = hostRef.current
     if (!node) return
+    // A different folder means the old Ax working directory (and half-typed line) no longer applies.
+    replRef.current = createRepl('')
     const term = new Terminal({
       fontFamily: '"Cascadia Code", "JetBrains Mono", monospace',
       fontSize: 13,

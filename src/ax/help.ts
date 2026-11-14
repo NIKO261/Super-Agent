@@ -5,7 +5,7 @@ cat path [a:b]
 rg pat [glob]
 stat path
 cd path | pwd
-mkdir path | rm path | mv a b
+mkdir path | rm path | mv a b | cp a b
 write path
 <lines>
 .

@@ -1,9 +1,11 @@
 import { create } from 'zustand'
 import { runTurn } from '../agent/loop'
-import { ModelError, type OaiMessage } from '../agent/openai'
+import { describeFailure } from '../agent/errors'
+import type { OaiMessage } from '../agent/openai'
 import { userContent } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
 import { splitLines } from '../ax/text'
+import { undoEdits } from '../ax/undo'
 import { parentPath } from '../lib/paths'
 import { pushTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
@@ -110,12 +112,10 @@ export function workspaceIo(signal: AbortSignal): AxIo {
     listAll: () => workspace.listAll(),
     read: (path) => readLive(path),
     write: (path, content) => acceptWrite(path, content),
-    remove: async (path) => {
-      await workspace.remove(path)
-      await useIde.getState().refreshDir(parentPath(path))
-    },
+    remove: (path) => removeThrough(path),
     rename: async (from, to) => {
       await workspace.rename(from, to)
+      moveOpenFiles(from, to)
       await useIde.getState().refreshDir(parentPath(from))
       await useIde.getState().refreshDir(parentPath(to))
     },
@@ -143,6 +143,30 @@ async function acceptWrite(path: string, content: string) {
     if (!accepted) throw new Error('rejected')
   }
   await writeThrough(path, content)
+}
+
+/** Keep tabs, the active file and unsaved buffers pointing at the right place after a rename or move. */
+function moveOpenFiles(from: string, to: string) {
+  const remap = (path: string) => (path === from ? to : path.startsWith(`${from}/`) ? to + path.slice(from.length) : path)
+  useIde.setState((state) => ({
+    tabs: state.tabs.map(remap),
+    activePath: state.activePath ? remap(state.activePath) : null,
+    buffers: renameBuffer(state.buffers, from, to),
+    expanded: Object.fromEntries(Object.entries(state.expanded).map(([path, open]) => [remap(path), open])),
+  }))
+}
+
+async function removeThrough(path: string) {
+  await currentWorkspace().remove(path)
+  useIde.setState((state) => {
+    const gone = (item: string) => item === path || item.startsWith(`${path}/`)
+    const tabs = state.tabs.filter((item) => !gone(item))
+    const buffers = Object.fromEntries(Object.entries(state.buffers).filter(([key]) => !gone(key)))
+    const activePath = state.activePath && gone(state.activePath) ? (tabs.at(-1) ?? null) : state.activePath
+    return { tabs, buffers, activePath, externalToken: state.externalToken + 1 }
+  })
+  await useIde.getState().refreshDir(parentPath(path))
+  schedulePersist()
 }
 
 async function writeThrough(path: string, content: string) {
@@ -181,7 +205,7 @@ function schedulePersist() {
     const data: Persisted = {
       version: 1,
       settings: state.settings,
-      sessions: state.sessions.slice(-30),
+      sessions: state.sessions.slice(-30).map(withoutEdits),
       activeSessionId: state.activeSessionId,
       tabs: state.tabs,
       activePath: state.activePath,
@@ -352,8 +376,17 @@ export const useIde = create<IdeState>((set, get) => ({
     const path = get().activePath
     const buffer = path ? get().buffers[path] : undefined
     if (!path || !buffer) return
-    await currentWorkspace().write(path, buffer.content)
-    set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, saved: buffer.content } } }))
+    try {
+      await currentWorkspace().write(path, buffer.content)
+    } catch (error) {
+      get().setStatus(error instanceof Error ? `没保存成功：${error.message}` : '没保存成功')
+      return
+    }
+    // The user may have kept typing while the write was in flight, so only mark what was written as saved.
+    set((state) => {
+      const latest = state.buffers[path]
+      return latest ? { buffers: { ...state.buffers, [path]: { ...latest, saved: buffer.content } } } : {}
+    })
     get().setStatus('已保存')
     schedulePersist()
   },
@@ -421,10 +454,19 @@ export const useIde = create<IdeState>((set, get) => ({
           }
         },
       })
-      patchSession(sessionId, (item) => ({ ...item, transcript: withoutSystem(result.transcript), updatedAt: Date.now() }))
+      const ended = result.error ? describeFailure(result.error, get().settings.baseUrl) : result.stopped === 'aborted' ? '已停止' : ''
+      patchSession(sessionId, (item) => ({
+        ...item,
+        transcript: withoutSystem(result.transcript),
+        updatedAt: Date.now(),
+        messages: ended
+          ? item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content ? `${entry.content}\n\n_${ended}_` : ended } : entry))
+          : item.messages,
+      }))
+      // Even a failed or stopped turn may already have written files. Keep those undoable.
       if (result.edits.length) set((state) => ({ undo: [...state.undo, result.edits].slice(-20) }))
     } catch (error) {
-      const message = error instanceof ModelError ? `连不上 ${get().settings.baseUrl}。${error.message.slice(0, 180)}` : error instanceof Error && error.name === 'AbortError' ? '已停止' : 'Agent 没有跑完'
+      const message = describeFailure(error, get().settings.baseUrl)
       patchSession(sessionId, (item) => ({
         ...item,
         messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
@@ -442,16 +484,30 @@ export const useIde = create<IdeState>((set, get) => ({
     patchSession(id, (item) => ({ ...item, usage: mergeUsage(item.usage ?? emptyUsage, usage, seconds, kind) }))
     if (rate > 0) set({ liveRate: rate })
   },
-  stop: () => inflight?.abort(),
+  stop: () => {
+    // A pending diff review or PowerShell confirmation would otherwise keep the aborted turn hanging.
+    get().review?.resolve(false)
+    get().pendingPs?.resolve(false)
+    inflight?.abort()
+  },
   undoAgent: async () => {
     const batch = get().undo[get().undo.length - 1]
     if (!batch) {
       get().setStatus('没有可撤销的 Agent 修改')
       return
     }
-    for (const edit of [...batch].reverse()) await writeThrough(edit.path, edit.before)
+    const failed = await undoEdits(batch, {
+      write: (path, content) => writeThrough(path, content),
+      remove: (path) => removeThrough(path),
+      rename: async (from, to) => {
+        await currentWorkspace().rename(from, to)
+        moveOpenFiles(from, to)
+        await get().refreshDir(parentPath(from))
+        await get().refreshDir(parentPath(to))
+      },
+    })
     set((state) => ({ undo: state.undo.slice(0, -1) }))
-    get().setStatus('已撤销这一轮修改')
+    get().setStatus(failed.length ? `已撤销，但 ${failed.join('、')} 没能恢复` : '已撤销这一轮修改')
   },
   newSession: () => {
     const created = session()
@@ -565,11 +621,7 @@ export const useIde = create<IdeState>((set, get) => ({
         set((state) => ({ expanded: { ...state.expanded, [path]: true } }))
       } else if (composer.from && composer.from !== path) {
         await currentWorkspace().rename(composer.from, path)
-        set((state) => ({
-          tabs: state.tabs.map((item) => (item === composer.from ? path : item)),
-          activePath: state.activePath === composer.from ? path : state.activePath,
-          buffers: renameBuffer(state.buffers, composer.from!, path),
-        }))
+        moveOpenFiles(composer.from, path)
         await get().refreshDir(composer.dir)
       }
       set({ composer: null })
@@ -579,18 +631,11 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   cancelComposer: () => set({ composer: null }),
   deletePath: async (path) => {
-    await currentWorkspace().remove(path)
-    set((state) => {
-      const tabs = state.tabs.filter((item) => item !== path && !item.startsWith(`${path}/`))
-      const buffers = { ...state.buffers }
-      for (const key of Object.keys(buffers)) {
-        if (key === path || key.startsWith(`${path}/`)) delete buffers[key]
-      }
-      const activePath = state.activePath && (state.activePath === path || state.activePath.startsWith(`${path}/`)) ? (tabs.at(-1) ?? null) : state.activePath
-      return { tabs, buffers, activePath }
-    })
-    await get().refreshDir(parentPath(path))
-    schedulePersist()
+    try {
+      await removeThrough(path)
+    } catch (error) {
+      get().setStatus(error instanceof Error ? `删不掉：${error.message}` : '删不掉')
+    }
   },
   showDiff: (diff) => set({ diff }),
   clearDiff: () => set({ diff: null, review: null }),
@@ -601,6 +646,13 @@ export const useIde = create<IdeState>((set, get) => ({
     }, 2600)
   },
 }))
+
+function withoutEdits(item: Session): Session {
+  return {
+    ...item,
+    messages: item.messages.map((message) => (message.tools?.some((tool) => tool.edits) ? { ...message, tools: message.tools.map(({ edits: _edits, ...tool }) => tool) } : message)),
+  }
+}
 
 function withoutSystem(messages: OaiMessage[]): OaiMessage[] {
   return messages.filter((message) => message.role !== 'system')

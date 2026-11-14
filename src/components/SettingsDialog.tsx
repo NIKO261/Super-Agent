@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { listModels } from '../agent/openai'
+import { listModels, ModelError } from '../agent/openai'
 import { formatTokens, suggestContext, type RemoteModel } from '../agent/usage'
 import { useIde } from '../model/store'
 import { Button } from './ui/button'
@@ -10,10 +10,11 @@ const PRESETS = [
   { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:7b', contextWindow: 32768 },
   { name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model', contextWindow: 32768 },
   { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1', contextWindow: 1_047_576 },
+  { name: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', model: 'deepseek/deepseek-v4-flash', contextWindow: 1_000_000 },
   { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'qwen/qwen-2.5-coder-32b-instruct', contextWindow: 32768 },
 ]
 
-const WINDOWS = [8192, 16384, 32768, 131072, 200000]
+const WINDOWS = [8192, 16384, 32768, 131072, 200000, 1_000_000]
 
 export function SettingsDialog() {
   const settings = useIde((state) => state.settings)
@@ -34,7 +35,7 @@ export function SettingsDialog() {
     } catch (error) {
       setModels([])
       const message = error instanceof Error ? error.message : ''
-      setNote(message === 'Failed to fetch' ? '连不上这个地址' : message.slice(0, 180) || '没有连通')
+      setNote(error instanceof ModelError && error.network ? '连不上这个地址' : message.slice(0, 180) || '没有连通')
     } finally {
       setBusy(false)
     }

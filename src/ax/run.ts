@@ -3,12 +3,20 @@ import { joinPath } from '../lib/paths'
 import type { DirEntry } from '../workspace/types'
 import { AX_HELP } from './help'
 import { AxError, parseAx, type Statement } from './parse'
-import { AX_LIMITS, clipBlock, clipLine, splitLines } from './text'
+import { AX_LIMITS, clipBlock, clipLine, splitLines, toCrlf, usesCrlf } from './text'
 
+/**
+ * One change the agent made. `before`/`after` are the file contents so the UI can show a diff.
+ * The optional flags tell undo how to put things back: a created file is removed, a deleted
+ * file is rewritten, a moved path is moved back.
+ */
 export type EditRecord = {
   path: string
   before: string
   after: string
+  created?: boolean
+  deleted?: boolean
+  movedFrom?: string
 }
 
 export type AxIo = {
@@ -44,6 +52,7 @@ export async function runAx(script: string, io: AxIo, cwd = ''): Promise<AxRun> 
       const step = await runStatement(statement, io, current)
       current = step.cwd
       if (step.edit) edits.push(step.edit)
+      if (step.edits) edits.push(...step.edits)
       if (step.text) chunks.push(step.text)
     } catch (error) {
       chunks.push(bang(error))
@@ -53,11 +62,11 @@ export async function runAx(script: string, io: AxIo, cwd = ''): Promise<AxRun> 
   return { ok: true, output: chunks.join('\n'), cwd: current, edits }
 }
 
-async function runStatement(
-  statement: Statement,
-  io: AxIo,
-  cwd: string,
-): Promise<{ text: string; cwd: string; edit?: EditRecord }> {
+type Step = { text: string; cwd: string; edit?: EditRecord; edits?: EditRecord[] }
+
+const MAX_TRACKED_DELETES = 200
+
+async function runStatement(statement: Statement, io: AxIo, cwd: string): Promise<Step> {
   switch (statement.op) {
     case 'help':
       return { text: AX_HELP, cwd }
@@ -89,20 +98,34 @@ async function runStatement(
     }
     case 'rm': {
       const path = joinPath(cwd, statement.path)
+      if (!path) throw new AxError('rm needs a path')
+      const edits = await snapshotForDelete(io, path)
       await io.remove(path)
-      return { text: `ok ${path}`, cwd }
+      return { text: `ok ${path}`, cwd, edits }
     }
     case 'mv': {
       const from = joinPath(cwd, statement.from)
       const to = joinPath(cwd, statement.to)
+      if (!from || !to) throw new AxError('mv needs paths')
       await io.rename(from, to)
-      return { text: `ok ${to}`, cwd }
+      return { text: `ok ${to}`, cwd, edit: { path: to, before: '', after: '', movedFrom: from } }
+    }
+    case 'cp': {
+      const from = joinPath(cwd, statement.from)
+      const to = joinPath(cwd, statement.to)
+      const content = await io.read(from)
+      const existing = await readIfExists(io, to)
+      await io.write(to, content)
+      return { text: `ok ${to}`, cwd, edit: { path: to, before: existing ?? '', after: content, created: existing === null } }
     }
     case 'write': {
       const path = joinPath(cwd, statement.path)
-      const before = await io.read(path).catch(() => '')
-      await io.write(path, statement.content)
-      return { text: `ok ${path}`, cwd, edit: { path, before, after: statement.content } }
+      if (!path) throw new AxError('write needs a path')
+      const existing = await readIfExists(io, path)
+      const before = existing ?? ''
+      const after = existing !== null && usesCrlf(before) && !statement.content.includes('\r') ? toCrlf(statement.content) : statement.content
+      await io.write(path, after)
+      return { text: `ok ${path}`, cwd, edit: { path, before, after, created: existing === null } }
     }
     case 'rp': {
       const path = joinPath(cwd, statement.path)
@@ -122,12 +145,47 @@ async function runStatement(
   }
 }
 
+async function readIfExists(io: AxIo, path: string): Promise<string | null> {
+  try {
+    return await io.read(path)
+  } catch {
+    return null
+  }
+}
+
+/** Remember what `rm` is about to delete so a turn can be undone. Binary or unreadable files are skipped. */
+async function snapshotForDelete(io: AxIo, path: string): Promise<EditRecord[]> {
+  const single = await readIfExists(io, path)
+  if (single !== null) return [{ path, before: single, after: '', deleted: true }]
+  const all = await io.listAll().catch(() => [] as DirEntry[])
+  const edits: EditRecord[] = []
+  for (const file of all) {
+    if (!file.path.startsWith(`${path}/`)) continue
+    if (edits.length >= MAX_TRACKED_DELETES) break
+    const content = await readIfExists(io, file.path)
+    if (content !== null) edits.push({ path: file.path, before: content, after: '', deleted: true })
+  }
+  return edits
+}
+
 function replaceOnce(content: string, oldText: string, next: string): string {
-  const first = content.indexOf(oldText)
-  if (first < 0) throw new AxError('rp no match')
-  const second = content.indexOf(oldText, first + oldText.length)
-  if (second >= 0) throw new AxError('rp matched >1')
-  return content.slice(0, first) + next + content.slice(first + oldText.length)
+  const exact = findOnce(content, oldText)
+  if (exact === 'many') throw new AxError('rp matched >1')
+  if (exact !== null) return content.slice(0, exact) + next + content.slice(exact + oldText.length)
+  // Windows files usually use CRLF while the agent writes LF. Retry in the file's own line endings.
+  if (usesCrlf(content)) {
+    const oldCrlf = toCrlf(oldText)
+    const hit = findOnce(content, oldCrlf)
+    if (hit === 'many') throw new AxError('rp matched >1')
+    if (hit !== null) return content.slice(0, hit) + toCrlf(next) + content.slice(hit + oldCrlf.length)
+  }
+  throw new AxError('rp no match')
+}
+
+function findOnce(content: string, needle: string): number | 'many' | null {
+  const first = content.indexOf(needle)
+  if (first < 0) return null
+  return content.indexOf(needle, first + needle.length) >= 0 ? 'many' : first
 }
 
 async function ls(io: AxIo, cwd: string, path: string | undefined): Promise<string> {

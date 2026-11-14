@@ -10,7 +10,8 @@
     "lint": "oxlint",
     "preview": "vite preview --host 127.0.0.1 --port 4728 --strictPort",
     "desktop": "tauri dev",
-    "desktop:build": "tauri build"
+    "desktop:build": "tauri build",
+    "test:live": "vitest run src/agent/live.test.ts"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.0",

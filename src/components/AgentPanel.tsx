@@ -20,6 +20,7 @@ export function AgentPanel({ width }: { width: number }) {
   const running = useIde((state) => state.running)
   const selection = useIde((state) => state.selection)
   const focusToken = useIde((state) => state.agentFocus)
+  const undoable = useIde((state) => state.undo.length)
   const session = sessions.find((item) => item.id === activeId) ?? sessions[0]
   const [text, setText] = useState('')
   const [mentions, setMentions] = useState<string[]>([])
@@ -64,6 +65,9 @@ export function AgentPanel({ width }: { width: number }) {
           {sessions.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
         </select>
         <span className="spacer" />
+        {undoable > 0 && !running && (
+          <Button size="sm" variant="ghost" title="撤销 Agent 的上一轮修改" onClick={() => void useIde.getState().undoAgent()}>撤销</Button>
+        )}
         <Button size="sm" variant="ghost" onClick={() => useIde.getState().newSession()}>新对话</Button>
         {session && sessions.length > 1 && (
           <button type="button" className="icon-btn" aria-label="删除对话" onClick={() => useIde.getState().deleteSession(session.id)}>
@@ -95,6 +99,15 @@ export function AgentPanel({ width }: { width: number }) {
                 </header>
                 <pre>{tool.script}</pre>
                 {tool.output && <pre>{tool.output}</pre>}
+                {tool.edits?.some((edit) => !edit.movedFrom) && (
+                  <div className="tool-edits">
+                    {tool.edits.filter((edit) => !edit.movedFrom).slice(0, 6).map((edit) => (
+                      <button key={edit.path} type="button" className="icon-btn" onClick={() => useIde.getState().showDiff(edit)}>
+                        {edit.deleted ? '已删除' : edit.created ? '新建' : '差异'} {edit.path.split('/').pop()}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ))}
           </article>

@@ -8,15 +8,27 @@ export type ToolView = {
   script: string
   output: string
   status: 'running' | 'ok' | 'error'
+  /** What this script changed. Kept in memory for diff and undo; dropped before persisting. */
+  edits?: EditRecord[]
 }
 
-const MAX_ROUNDS = 6
+export const MAX_ROUNDS = 12
 
 export type TurnUpdate = {
   content: string
   tools: ToolView[]
   liveRate?: number
   settled?: { usage: TokenUsage; seconds: number }
+}
+
+export type TurnResult = {
+  transcript: OaiMessage[]
+  content: string
+  tools: ToolView[]
+  edits: EditRecord[]
+  /** Set when the turn ended early. Edits already written are still listed above so they can be undone. */
+  error?: unknown
+  stopped?: 'aborted' | 'rounds'
 }
 
 export async function runTurn(options: {
@@ -26,45 +38,76 @@ export async function runTurn(options: {
   signal: AbortSignal
   io: AxIo
   onUpdate: (update: TurnUpdate) => void
-}): Promise<{ transcript: OaiMessage[]; content: string; tools: ToolView[]; edits: EditRecord[] }> {
+}): Promise<TurnResult> {
   const transcript = [...options.transcript, { role: 'user' as const, content: options.user }]
   const tools: ToolView[] = []
   const edits: EditRecord[] = []
   let content = ''
-  for (let round = 0; round < MAX_ROUNDS; round += 1) {
-    if (options.signal.aborted) break
-    const started = performance.now()
-    const payload = fitMessages(
-      [{ role: 'system' as const, content: systemPrompt() }, ...transcript],
-      promptBudget(options.settings.contextWindow ?? 32_768),
-    )
-    const draft = await chat(options.settings, payload, options.signal, (text) => {
-      content = text
-      const seconds = (performance.now() - started) / 1000
-      const liveRate = seconds > 0.2 ? estimateText(text) / seconds : 0
-      options.onUpdate({ content, tools: tools.slice(), liveRate })
-    })
-    content = draft.content
-    options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })
-    if (draft.toolCalls.length === 0) {
-      transcript.push({ role: 'assistant', content })
-      options.onUpdate({ content, tools: tools.slice() })
-      break
+  let finished = false
+  const result = (extra: Partial<TurnResult> = {}): TurnResult => ({ transcript, content, tools, edits, ...extra })
+  try {
+    for (let round = 0; round < MAX_ROUNDS; round += 1) {
+      if (options.signal.aborted) return result({ stopped: 'aborted' })
+      const started = performance.now()
+      const payload = fitMessages(
+        [{ role: 'system' as const, content: systemPrompt() }, ...transcript],
+        promptBudget(options.settings.contextWindow ?? 32_768),
+      )
+      const draft = await chat(options.settings, payload, options.signal, (text) => {
+        content = text
+        const seconds = (performance.now() - started) / 1000
+        const liveRate = seconds > 0.2 ? estimateText(text) / seconds : 0
+        options.onUpdate({ content, tools: tools.slice(), liveRate })
+      })
+      content = draft.content
+      options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })
+      if (draft.toolCalls.length === 0) {
+        transcript.push({ role: 'assistant', content })
+        options.onUpdate({ content, tools: tools.slice() })
+        finished = true
+        break
+      }
+      // Providers sometimes omit or repeat call ids. Every call needs a unique one or the next request is rejected.
+      const seen = new Set(tools.map((tool) => tool.id))
+      const calls = draft.toolCalls.map((call, index) => {
+        let id = call.id || `ax-${tools.length + index + 1}`
+        while (seen.has(id)) id = `${id}-${index + 1}`
+        seen.add(id)
+        return { ...call, id }
+      })
+      transcript.push({ role: 'assistant', content: content || null, tool_calls: calls })
+      for (const call of calls) {
+        const view: ToolView = { id: call.id, script: scriptOf(call), output: '', status: 'running' }
+        tools.push(view)
+        options.onUpdate({ content, tools: tools.slice() })
+        if (options.signal.aborted) {
+          view.output = '! aborted'
+          view.status = 'error'
+        } else {
+          const outcome = await runCall(call, options.io)
+          view.output = outcome.output
+          view.status = outcome.ok ? 'ok' : 'error'
+          if (outcome.edits.length) view.edits = outcome.edits
+          edits.push(...outcome.edits)
+        }
+        transcript.push({ role: 'tool', tool_call_id: view.id, content: view.output || (view.status === 'ok' ? 'ok' : '! error') })
+        options.onUpdate({ content, tools: tools.slice() })
+      }
     }
-    transcript.push({ role: 'assistant', content: content || null, tool_calls: draft.toolCalls })
-    for (const call of draft.toolCalls) {
-      const view: ToolView = { id: call.id || `ax-${tools.length + 1}`, script: scriptOf(call), output: '', status: 'running' }
-      tools.push(view)
-      options.onUpdate({ content, tools: tools.slice() })
-      const result = await runCall(call, options.io)
-      view.output = result.output
-      view.status = result.ok ? 'ok' : 'error'
-      edits.push(...result.edits)
-      transcript.push({ role: 'tool', tool_call_id: view.id, content: result.output || (result.ok ? 'ok' : '! error') })
-      options.onUpdate({ content, tools: tools.slice() })
-    }
+  } catch (error) {
+    if (options.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return result({ stopped: 'aborted' })
+    return result({ error })
   }
-  return { transcript, content, tools, edits }
+  if (!finished) {
+    if (options.signal.aborted) return result({ stopped: 'aborted' })
+    // Out of rounds while the model still wanted tools. Say so, so the user can say "continue".
+    const note = `已连续调用 ${MAX_ROUNDS} 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。`
+    content = content ? `${content}\n\n${note}` : note
+    transcript.push({ role: 'assistant', content })
+    options.onUpdate({ content, tools: tools.slice() })
+    return result({ stopped: 'rounds' })
+  }
+  return result()
 }
 
 async function runCall(call: OaiToolCall, io: AxIo): Promise<AxRun> {

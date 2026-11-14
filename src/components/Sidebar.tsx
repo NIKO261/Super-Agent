@@ -40,7 +40,14 @@ export function Sidebar({ width }: { width: number }) {
             </>
           )}
           <button type="button" onClick={() => { useIde.getState().startRename(menu.entry.path); setMenu(null) }}>重命名</button>
-          <button type="button" onClick={() => { void useIde.getState().deletePath(menu.entry.path); setMenu(null) }}>
+          <button
+            type="button"
+            onClick={() => {
+              const what = menu.entry.kind === 'dir' ? `文件夹 ${menu.entry.path} 和里面的所有内容` : menu.entry.path
+              if (window.confirm(`删除 ${what}？这不能撤销。`)) void useIde.getState().deletePath(menu.entry.path)
+              setMenu(null)
+            }}
+          >
             <Trash2 size={13} /> 删除
           </button>
         </div>
