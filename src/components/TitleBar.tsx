@@ -1,17 +1,15 @@
 import { Minus, Square, X } from 'lucide-react'
-import { formatTokens } from '../agent/usage'
 import { isDesktop } from '../workspace/desktop'
 import { useIde } from '../model/store'
 
 export function TitleBar() {
   const label = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
   const model = useIde((state) => state.settings.model)
-  const contextWindow = useIde((state) => state.settings.contextWindow ?? 32768)
   return (
     <header className="titlebar">
       <svg className="mark" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 13 8 2.5 13.5 13" fill="none" stroke="currentColor" strokeWidth="1.6" />
-        <path d="M4.4 9.5h7.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        <path d="M2.5 13 8 2.5 13.5 13" fill="none" stroke="#d6ff4a" strokeWidth="1.6" />
+        <path d="M4.4 9.5h7.2" stroke="#d6ff4a" strokeWidth="1.6" strokeLinecap="round" />
       </svg>
       <div className="brand" data-tauri-drag-region>
         <strong>SUPER AGENT</strong>
@@ -19,8 +17,7 @@ export function TitleBar() {
       </div>
       <div className="drag" data-tauri-drag-region />
       <button type="button" className="model-chip" onClick={() => useIde.getState().setSettingsOpen(true)} title="模型设置">
-        <span>{model}</span>
-        <em>{formatTokens(contextWindow)}</em>
+        {model}
       </button>
       {isDesktop() && (
         <>

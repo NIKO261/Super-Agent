@@ -5,7 +5,6 @@ import remarkGfm from 'remark-gfm'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { currentWorkspace } from '../workspace/active'
-import { PanelMeter } from './Meter'
 import { Button } from './ui/button'
 
 const STARTERS = [
@@ -71,7 +70,6 @@ export function AgentPanel({ width }: { width: number }) {
           </button>
         )}
       </div>
-      <PanelMeter />
       <div className="agent-body" ref={scroller}>
         {session && session.messages.length === 0 && (
           <div className="prompts">

@@ -48,8 +48,8 @@ export function EditorPane() {
       cursorBlinking: 'smooth',
       cursorSmoothCaretAnimation: 'on',
       renderLineHighlight: 'all',
-      bracketPairColorization: { enabled: false },
-      guides: { indentation: true, bracketPairs: false },
+      bracketPairColorization: { enabled: true },
+      guides: { indentation: true, bracketPairs: true },
       stickyScroll: { enabled: true },
       scrollBeyondLastLine: false,
       tabSize: 2,
@@ -146,9 +146,7 @@ export function EditorPane() {
     const selected = model.getValueInRange(selection)
     setInline({ ...inline, busy: true })
     try {
-      const result = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), new AbortController().signal)
-      useIde.getState().recordUsage(result.usage, result.seconds, 'edit')
-      let next = result.text
+      let next = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), new AbortController().signal)
       if (!selected.endsWith('\n') && next.endsWith('\n')) next = next.replace(/\n$/, '')
       editor.executeEdits('inline', [{ range: selection, text: next }])
       useIde.getState().setStatus('已改写选区。Ctrl+S 保存')

@@ -13,7 +13,6 @@ import { MemoryWorkspace } from '../workspace/memory'
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry } from '../workspace/types'
 import { loadPersisted, savePersisted } from './persist'
-import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
 import { defaultSettings } from './types'
 
@@ -42,7 +41,6 @@ type IdeState = {
   activeSessionId: string
   settings: IdeSettings
   running: boolean
-  liveRate: number
   status: string
   inlineRequest: number
   agentFocus: number
@@ -63,7 +61,6 @@ type IdeState = {
   setCursor: (line: number, column: number) => void
   setSelection: (selection: SelectionState | null) => void
   send: (text: string, mentions: string[]) => Promise<void>
-  recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
   newSession: () => void
@@ -231,7 +228,6 @@ export const useIde = create<IdeState>((set, get) => ({
   activeSessionId: '',
   settings: defaultSettings,
   running: false,
-  liveRate: 0,
   status: '',
   inlineRequest: 0,
   agentFocus: 0,
@@ -393,7 +389,7 @@ export const useIde = create<IdeState>((set, get) => ({
     const controller = new AbortController()
     inflight = controller
     const echoed = new Set<string>()
-    set({ running: true, agentOpen: true, liveRate: 0 })
+    set({ running: true, agentOpen: true })
     const transcript = get().sessions.find((item) => item.id === sessionId)?.transcript ?? []
     try {
       const result = await runTurn({
@@ -402,18 +398,11 @@ export const useIde = create<IdeState>((set, get) => ({
         user: userContent(trimmed, notes),
         signal: controller.signal,
         io: workspaceIo(controller.signal),
-        onUpdate: ({ content, tools, liveRate, settled }) => {
+        onUpdate: ({ content, tools }) => {
           patchSession(sessionId, (item) => ({
             ...item,
             messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
-            usage: settled ? mergeUsage(item.usage ?? emptyUsage, settled.usage, settled.seconds, 'agent') : item.usage,
           }))
-          if (settled) {
-            const rate = settled.usage.completionTokens > 0 && settled.seconds > 0 ? settled.usage.completionTokens / settled.seconds : 0
-            if (rate > 0) set({ liveRate: rate })
-          } else if (liveRate && liveRate > 0) {
-            set({ liveRate })
-          }
           for (const tool of tools) {
             if (tool.status === 'running' || echoed.has(tool.id)) continue
             echoed.add(tool.id)
@@ -434,13 +423,6 @@ export const useIde = create<IdeState>((set, get) => ({
       set({ running: false })
       schedulePersist()
     }
-  },
-  recordUsage: (usage, seconds, kind) => {
-    const id = get().activeSessionId
-    if (!id) return
-    const rate = usage.completionTokens > 0 && seconds > 0 ? usage.completionTokens / seconds : 0
-    patchSession(id, (item) => ({ ...item, usage: mergeUsage(item.usage ?? emptyUsage, usage, seconds, kind) }))
-    if (rate > 0) set({ liveRate: rate })
   },
   stop: () => inflight?.abort(),
   undoAgent: async () => {

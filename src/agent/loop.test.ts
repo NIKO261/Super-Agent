@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryWorkspace } from '../workspace/memory'
 import { sampleFiles } from '../workspace/sample'
-import { runTurn, type TurnUpdate } from './loop'
+import { runTurn } from './loop'
 import type { Settings } from './openai'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
@@ -55,45 +55,6 @@ describe('agent loop', () => {
       const tool = secondBody.messages.find((message) => message.role === 'tool')
       expect(tool?.content).toContain('f package.json')
       expect(tool?.content.length).toBeLessThan(400)
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-
-  it('keeps reported usage from each round', async () => {
-    const workspace = new MemoryWorkspace(sampleFiles)
-    const fetchMock = vi.fn()
-    fetchMock
-      .mockResolvedValueOnce(streamResponse([
-        sse({ choices: [{ delta: { content: '' } }], usage: { prompt_tokens: 120, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 30 } } }),
-        'data: [DONE]\n\n',
-      ]))
-    vi.stubGlobal('fetch', fetchMock)
-    const settled: TurnUpdate['settled'][] = []
-    try {
-      await runTurn({
-        settings,
-        transcript: [],
-        user: 'hi',
-        signal: new AbortController().signal,
-        io: {
-          list: (dir) => workspace.list(dir),
-          listAll: () => workspace.listAll(),
-          read: (path) => workspace.read(path),
-          write: (path, content) => workspace.write(path, content),
-          remove: (path) => workspace.remove(path),
-          rename: (from, to) => workspace.rename(from, to),
-          mkdir: (path) => workspace.mkdir(path),
-          exec: (command) => workspace.exec(command, new AbortController().signal),
-        },
-        onUpdate: (update) => {
-          if (update.settled) settled.push(update.settled)
-        },
-      })
-      expect(settled).toHaveLength(1)
-      expect(settled[0]?.usage).toMatchObject({ promptTokens: 120, completionTokens: 8, cachedTokens: 30, cacheKnown: true })
-      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { stream_options?: { include_usage?: boolean } }
-      expect(body.stream_options?.include_usage).toBe(true)
     } finally {
       vi.unstubAllGlobals()
     }
