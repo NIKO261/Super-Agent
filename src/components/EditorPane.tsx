@@ -1,0 +1,294 @@
+import { diffLines } from 'diff'
+import { X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { rewrite } from '../agent/openai'
+import { ensureMonaco, monaco } from '../editor/setup'
+import { languageOf } from '../lib/language'
+import { useIde } from '../model/store'
+import { Button } from './ui/button'
+import type { DirEntry } from '../workspace/types'
+
+const emptyEntries: DirEntry[] = []
+
+export function EditorPane() {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
+  const applying = useRef(false)
+  const activePath = useIde((state) => state.activePath)
+  const token = useIde((state) => state.externalToken)
+  const wrap = useIde((state) => state.wrap)
+  const inlineRequest = useIde((state) => state.inlineRequest)
+  const tabs = useIde((state) => state.tabs)
+  const buffers = useIde((state) => state.buffers)
+  const review = useIde((state) => state.review)
+  const diffView = useIde((state) => state.diff)
+  const entries = useIde((state) => state.entries[''] ?? emptyEntries)
+  const bufferReady = useIde((state) => Boolean(state.activePath && state.buffers[state.activePath]))
+  const pathRef = useRef(activePath)
+  const seenPath = useRef<string | null>(null)
+  useEffect(() => {
+    pathRef.current = activePath
+  }, [activePath])
+  const [inline, setInline] = useState<{ top: number; left: number; value: string; busy: boolean } | null>(null)
+  const [float, setFloat] = useState<{ top: number; left: number } | null>(null)
+
+  useEffect(() => {
+    ensureMonaco()
+    const node = hostRef.current
+    if (!node) return
+    const editor = monaco.editor.create(node, {
+      automaticLayout: true,
+      fontFamily: '"Cascadia Code", "JetBrains Mono", monospace',
+      fontSize: 13.5,
+      lineHeight: 22,
+      fontLigatures: true,
+      padding: { top: 12, bottom: 12 },
+      minimap: { enabled: true, scale: 1 },
+      smoothScrolling: true,
+      cursorBlinking: 'smooth',
+      cursorSmoothCaretAnimation: 'on',
+      renderLineHighlight: 'all',
+      bracketPairColorization: { enabled: true },
+      guides: { indentation: true, bracketPairs: true },
+      stickyScroll: { enabled: true },
+      scrollBeyondLastLine: false,
+      tabSize: 2,
+      wordWrap: 'off',
+      theme: 'super-agent',
+      unicodeHighlight: { ambiguousCharacters: false },
+      overviewRulerLanes: 0,
+      hideCursorInOverviewRuler: true,
+      scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
+    })
+    editorRef.current = editor
+    editor.onDidChangeModelContent(() => {
+      if (applying.current) return
+      const path = pathRef.current
+      const model = editor.getModel()
+      if (!path || !model) return
+      useIde.getState().onUserEdit(path, model.getValue())
+    })
+    editor.onDidChangeCursorPosition((event) => {
+      useIde.getState().setCursor(event.position.lineNumber, event.position.column)
+    })
+    editor.onDidChangeCursorSelection((event) => {
+      const model = editor.getModel()
+      const path = pathRef.current
+      if (!model || !path || event.selection.isEmpty()) {
+        useIde.getState().setSelection(null)
+        setFloat(null)
+        return
+      }
+      useIde.getState().setSelection({
+        path,
+        startLine: event.selection.startLineNumber,
+        endLine: event.selection.endLineNumber,
+        text: model.getValueInRange(event.selection),
+      })
+      const pos = editor.getScrolledVisiblePosition(event.selection.getStartPosition())
+      setFloat(pos ? { top: Math.max(8, pos.top - 30), left: pos.left } : null)
+    })
+    return () => editor.dispose()
+  }, [])
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ wordWrap: wrap ? 'on' : 'off' })
+  }, [wrap])
+
+  useEffect(() => {
+    const editor = editorRef.current
+    if (!editor || !activePath) return
+    const buffer = useIde.getState().buffers[activePath]
+    if (!buffer) return
+    const uri = monaco.Uri.parse(`file:///${activePath}`)
+    let model = monaco.editor.getModel(uri)
+    const created = !model
+    if (!model) model = monaco.editor.createModel(buffer.content, languageOf(activePath), uri)
+    if (editor.getModel() !== model) editor.setModel(model)
+    if (!created && model.getValue() !== buffer.content) {
+      const previous = model.getValue()
+      applying.current = true
+      editor.executeEdits('super-agent', [{ range: model.getFullModelRange(), text: buffer.content }])
+      applying.current = false
+      flash(editor, previous, buffer.content)
+    }
+    if (seenPath.current !== activePath) {
+      seenPath.current = activePath
+      editor.focus()
+    }
+  }, [activePath, token, bufferReady])
+
+  useEffect(() => {
+    if (!inlineRequest) return
+    const editor = editorRef.current
+    const model = editor?.getModel()
+    const selection = editor?.getSelection()
+    if (!editor || !model || !selection || selection.isEmpty()) {
+      useIde.getState().setStatus('先选中一段代码')
+      return
+    }
+    const pos = editor.getScrolledVisiblePosition(selection.getEndPosition())
+    setInline({
+      top: (pos?.top ?? 48) + (pos?.height ?? 18) + 6,
+      left: Math.max(12, Math.min(pos?.left ?? 24, 320)),
+      value: '',
+      busy: false,
+    })
+    setFloat(null)
+  }, [inlineRequest])
+
+  async function submitInline() {
+    const editor = editorRef.current
+    const path = pathRef.current
+    const model = editor?.getModel()
+    const selection = editor?.getSelection()
+    if (!editor || !path || !model || !selection || !inline?.value.trim()) return
+    const selected = model.getValueInRange(selection)
+    setInline({ ...inline, busy: true })
+    try {
+      let next = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), new AbortController().signal)
+      if (!selected.endsWith('\n') && next.endsWith('\n')) next = next.replace(/\n$/, '')
+      editor.executeEdits('inline', [{ range: selection, text: next }])
+      useIde.getState().setStatus('已改写选区。Ctrl+S 保存')
+      setInline(null)
+    } catch {
+      setInline((current) => (current ? { ...current, busy: false } : current))
+      useIde.getState().setStatus(`改写失败。检查 ${useIde.getState().settings.baseUrl}`)
+    }
+  }
+
+  const overlay = review ?? diffView
+  return (
+    <div className="editor-pane">
+      <div className="tabs">
+        {tabs.map((path) => {
+          const buffer = buffers[path]
+          const dirty = buffer ? buffer.content !== buffer.saved : false
+          return (
+            <div key={path} className={path === activePath ? 'tab on' : 'tab'}>
+              <button type="button" className="tab" title={path} onClick={() => void useIde.getState().openPath(path)}>
+                {dirty && <i />}
+                {path.split('/').pop()}
+              </button>
+              <button type="button" className="x" aria-label={`关闭 ${path}`} onClick={() => useIde.getState().closeTab(path)}>
+                <X size={12} />
+              </button>
+            </div>
+          )
+        })}
+      </div>
+      <div ref={hostRef} className="editor-host" style={{ display: overlay ? 'none' : undefined }} />
+      {!activePath && !overlay && (
+        <div className="start">
+          <h1>代码留在这里。</h1>
+          <p>Super Agent 把编辑器、Ax 终端和编程 Agent 放在同一个窗口。终端里的 Ax 不消耗模型；Agent 负责决定跑哪一段。</p>
+          <div className="keys">
+            <b>Ctrl+P</b><span>打开文件</span>
+            <b>Ctrl+K</b><span>改写选中的代码</span>
+            <b>Ctrl+L</b><span>交给 Agent</span>
+            <b>Ctrl+`</b><span>终端</span>
+          </div>
+          <div className="start-files">
+            {entries.filter((entry) => entry.kind === 'file').map((entry) => (
+              <button key={entry.path} type="button" onClick={() => void useIde.getState().openPath(entry.path)}>{entry.path}</button>
+            ))}
+            <button type="button" onClick={() => void useIde.getState().openPath('src/duration.js')}>src/duration.js</button>
+          </div>
+        </div>
+      )}
+      {overlay && (
+        <DiffView
+          path={overlay.path}
+          before={overlay.before}
+          after={overlay.after}
+          onAccept={review ? () => review.resolve(true) : undefined}
+          onReject={review ? () => review.resolve(false) : () => useIde.getState().clearDiff()}
+        />
+      )}
+      {inline && (
+        <form
+          className="inline"
+          style={{ top: inline.top, left: inline.left }}
+          onSubmit={(event) => {
+            event.preventDefault()
+            void submitInline()
+          }}
+        >
+          <input
+            autoFocus
+            placeholder="让这段代码…"
+            value={inline.value}
+            disabled={inline.busy}
+            onChange={(event) => setInline({ ...inline, value: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setInline(null)
+            }}
+          />
+          <Button type="submit" size="sm" disabled={inline.busy}>{inline.busy ? '改写中' : '改写'}</Button>
+        </form>
+      )}
+      {float && !inline && (
+        <button
+          type="button"
+          className="sel-float"
+          style={{ top: float.top, left: float.left }}
+          onClick={() => useIde.getState().focusAgent()}
+        >
+          发给 Agent
+        </button>
+      )}
+    </div>
+  )
+}
+
+function DiffView({ path, before, after, onAccept, onReject }: { path: string; before: string; after: string; onAccept?: () => void; onReject: () => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    ensureMonaco()
+    const node = ref.current
+    if (!node) return
+    const diffEditor = monaco.editor.createDiffEditor(node, {
+      readOnly: true,
+      renderSideBySide: true,
+      theme: 'super-agent',
+      automaticLayout: true,
+      fontFamily: '"Cascadia Code", "JetBrains Mono", monospace',
+      fontSize: 13,
+    })
+    const original = monaco.editor.createModel(before, languageOf(path))
+    const modified = monaco.editor.createModel(after, languageOf(path))
+    diffEditor.setModel({ original, modified })
+    return () => {
+      diffEditor.dispose()
+      original.dispose()
+      modified.dispose()
+    }
+  }, [path, before, after])
+  return (
+    <div className="diff-wrap">
+      <div className="diff-bar">
+        <span>{path}</span>
+        <div className="diff-actions">
+          {onAccept && <Button size="sm" onClick={onAccept}>接受</Button>}
+          <Button size="sm" variant="outline" onClick={onReject}>{onAccept ? '放弃' : '关闭'}</Button>
+        </div>
+      </div>
+      <div ref={ref} className="diff-host" />
+    </div>
+  )
+}
+
+function flash(editor: monaco.editor.IStandaloneCodeEditor, previous: string, next: string) {
+  const model = editor.getModel()
+  if (!model) return
+  let line = 1
+  const ranges: monaco.Range[] = []
+  for (const part of diffLines(previous, next)) {
+    const count = part.count ?? part.value.split('\n').length - (part.value.endsWith('\n') ? 1 : 0)
+    if (part.added) ranges.push(new monaco.Range(line, 1, line + Math.max(count, 1) - 1, 1))
+    if (!part.removed) line += Math.max(count, part.value ? 1 : 0)
+  }
+  if (ranges.length === 0) return
+  const decorations = editor.createDecorationsCollection(ranges.map((range) => ({ range, options: { isWholeLine: true, className: 'line-flash' } })))
+  window.setTimeout(() => decorations.clear(), 2200)
+}

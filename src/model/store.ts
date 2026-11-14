@@ -1,0 +1,603 @@
+import { create } from 'zustand'
+import { runTurn } from '../agent/loop'
+import { ModelError, type OaiMessage } from '../agent/openai'
+import { userContent } from '../agent/prompt'
+import type { AxIo, EditRecord } from '../ax/run'
+import { splitLines } from '../ax/text'
+import { parentPath } from '../lib/paths'
+import { pushTerminal } from '../terminal/bus'
+import { colorize, toTerm } from '../terminal/color'
+import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/active'
+import { DesktopWorkspace, isDesktop, prepareSample } from '../workspace/desktop'
+import { MemoryWorkspace } from '../workspace/memory'
+import { sampleFiles } from '../workspace/sample'
+import type { DirEntry } from '../workspace/types'
+import { loadPersisted, savePersisted } from './persist'
+import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
+import { defaultSettings } from './types'
+
+type IdeState = {
+  ready: boolean
+  entries: Record<string, DirEntry[]>
+  expanded: Record<string, boolean>
+  tabs: string[]
+  activePath: string | null
+  buffers: Record<string, BufferState>
+  externalToken: number
+  cursorLine: number
+  cursorCol: number
+  selection: SelectionState | null
+  wrap: boolean
+  sidebarOpen: boolean
+  agentOpen: boolean
+  terminalOpen: boolean
+  terminalMode: 'ax' | 'ps'
+  sidebarWidth: number
+  agentWidth: number
+  terminalHeight: number
+  palette: null | 'command' | 'files'
+  settingsOpen: boolean
+  sessions: Session[]
+  activeSessionId: string
+  settings: IdeSettings
+  running: boolean
+  status: string
+  inlineRequest: number
+  agentFocus: number
+  terminalFocus: number
+  review: ReviewState | null
+  diff: { path: string; before: string; after: string } | null
+  pendingPs: PendingCommand | null
+  undo: UndoBatch[]
+  closeArmed: string | null
+  composer: TreeComposer | null
+  boot: () => Promise<void>
+  refreshDir: (dir: string) => Promise<void>
+  toggleDir: (dir: string) => Promise<void>
+  openPath: (path: string) => Promise<void>
+  closeTab: (path: string) => void
+  save: () => Promise<void>
+  onUserEdit: (path: string, content: string) => void
+  setCursor: (line: number, column: number) => void
+  setSelection: (selection: SelectionState | null) => void
+  send: (text: string, mentions: string[]) => Promise<void>
+  stop: () => void
+  undoAgent: () => Promise<void>
+  newSession: () => void
+  selectSession: (id: string) => void
+  deleteSession: (id: string) => void
+  updateSettings: (patch: Partial<IdeSettings>) => void
+  setPalette: (palette: IdeState['palette']) => void
+  setSettingsOpen: (open: boolean) => void
+  toggleSidebar: () => void
+  toggleAgent: () => void
+  toggleTerminal: () => void
+  setTerminalMode: (mode: 'ax' | 'ps') => void
+  setWrap: (wrap: boolean) => void
+  resizeSidebar: (width: number) => void
+  resizeAgent: (width: number) => void
+  resizeTerminal: (height: number) => void
+  askInline: () => void
+  focusAgent: () => void
+  focusTerminal: () => void
+  openFolder: () => Promise<void>
+  resetSample: () => Promise<void>
+  createEntry: (kind: 'file' | 'dir', dir: string) => void
+  startRename: (path: string) => void
+  setComposerValue: (value: string) => void
+  commitComposer: () => Promise<void>
+  cancelComposer: () => void
+  deletePath: (path: string) => Promise<void>
+  showDiff: (edit: EditRecord) => void
+  clearDiff: () => void
+  setStatus: (text: string) => void
+}
+
+let inflight: AbortController | null = null
+let persistTimer = 0
+
+function session(): Session {
+  return { id: crypto.randomUUID(), title: '新对话', messages: [], transcript: [], updatedAt: Date.now() }
+}
+
+export function workspaceIo(signal: AbortSignal): AxIo {
+  const workspace = currentWorkspace()
+  return {
+    list: (dir) => workspace.list(dir),
+    listAll: () => workspace.listAll(),
+    read: (path) => readLive(path),
+    write: (path, content) => acceptWrite(path, content),
+    remove: async (path) => {
+      await workspace.remove(path)
+      await useIde.getState().refreshDir(parentPath(path))
+    },
+    rename: async (from, to) => {
+      await workspace.rename(from, to)
+      await useIde.getState().refreshDir(parentPath(from))
+      await useIde.getState().refreshDir(parentPath(to))
+    },
+    mkdir: async (path) => {
+      await workspace.mkdir(path)
+      await useIde.getState().refreshDir(parentPath(path))
+    },
+    exec: (command) => executeCommand(command, signal),
+  }
+}
+
+async function readLive(path: string): Promise<string> {
+  const buffer = useIde.getState().buffers[path]
+  if (buffer) return buffer.content
+  return currentWorkspace().read(path)
+}
+
+async function acceptWrite(path: string, content: string) {
+  const before = await readLive(path).catch(() => '')
+  if (!useIde.getState().settings.autoApply && before !== content) {
+    const accepted = await new Promise<boolean>((resolve) => {
+      useIde.setState({ review: { path, before, after: content, resolve } })
+    })
+    useIde.setState({ review: null })
+    if (!accepted) throw new Error('rejected')
+  }
+  await writeThrough(path, content)
+}
+
+async function writeThrough(path: string, content: string) {
+  await currentWorkspace().write(path, content)
+  const state = useIde.getState()
+  const buffers = { ...state.buffers }
+  if (buffers[path] || state.tabs.includes(path)) buffers[path] = { content, saved: content }
+  useIde.setState({ buffers, externalToken: state.externalToken + 1 })
+  await state.refreshDir(parentPath(path))
+  if (parentPath(path) !== '') await state.refreshDir('')
+  schedulePersist()
+}
+
+async function executeCommand(command: string, signal: AbortSignal): Promise<{ code: number; output: string }> {
+  if (signal.aborted) return { code: 1, output: 'aborted' }
+  if (useIde.getState().settings.confirmTerminal) {
+    const accepted = await new Promise<boolean>((resolve) => {
+      useIde.setState({ pendingPs: { command, resolve }, terminalOpen: true })
+    })
+    useIde.setState({ pendingPs: null })
+    if (!accepted) return { code: 1, output: 'rejected' }
+  }
+  return currentWorkspace().exec(command, signal)
+}
+
+function schedulePersist() {
+  if (persistTimer) window.clearTimeout(persistTimer)
+  persistTimer = window.setTimeout(() => {
+    persistTimer = 0
+    const state = useIde.getState()
+    const drafts: Record<string, string> = {}
+    for (const [path, buffer] of Object.entries(state.buffers)) {
+      if (buffer.content !== buffer.saved) drafts[path] = buffer.content
+    }
+    const memory = currentWorkspace()
+    const data: Persisted = {
+      version: 1,
+      settings: state.settings,
+      sessions: state.sessions.slice(-30),
+      activeSessionId: state.activeSessionId,
+      tabs: state.tabs,
+      activePath: state.activePath,
+      files: memory instanceof MemoryWorkspace ? memory.snapshot() : null,
+      drafts,
+      expanded: Object.entries(state.expanded).filter(([, open]) => open).map(([path]) => path),
+      sidebarWidth: state.sidebarWidth,
+      agentWidth: state.agentWidth,
+      terminalHeight: state.terminalHeight,
+      sidebarOpen: state.sidebarOpen,
+      agentOpen: state.agentOpen,
+      terminalOpen: state.terminalOpen,
+      wrap: state.wrap,
+    }
+    savePersisted(data)
+  }, 250)
+}
+
+function patchSession(id: string, recipe: (session: Session) => Session) {
+  useIde.setState((state) => ({
+    sessions: state.sessions.map((item) => (item.id === id ? recipe(item) : item)),
+  }))
+}
+
+export const useIde = create<IdeState>((set, get) => ({
+  ready: false,
+  entries: {},
+  expanded: { '': true },
+  tabs: [],
+  activePath: null,
+  buffers: {},
+  externalToken: 0,
+  cursorLine: 1,
+  cursorCol: 1,
+  selection: null,
+  wrap: false,
+  sidebarOpen: true,
+  agentOpen: true,
+  terminalOpen: true,
+  terminalMode: 'ax',
+  sidebarWidth: 248,
+  agentWidth: 400,
+  terminalHeight: 230,
+  palette: null,
+  settingsOpen: false,
+  sessions: [],
+  activeSessionId: '',
+  settings: defaultSettings,
+  running: false,
+  status: '',
+  inlineRequest: 0,
+  agentFocus: 0,
+  terminalFocus: 0,
+  review: null,
+  diff: null,
+  pendingPs: null,
+  undo: [],
+  closeArmed: null,
+  composer: null,
+  boot: async () => {
+    const saved = loadPersisted()
+    const initial = session()
+    let settings = saved?.settings ? { ...defaultSettings, ...saved.settings } : defaultSettings
+    if (isDesktop()) {
+      try {
+        const folder = settings.folder || (await prepareSample(sampleFiles))
+        settings = { ...settings, folder }
+        setWorkspace(new DesktopWorkspace(folder, folder.replaceAll('\\', '/').endsWith('/lumen') ? 'lumen' : undefined))
+      } catch {
+        replaceWithSample()
+      }
+    } else if (saved?.files) {
+      setWorkspace(new MemoryWorkspace(saved.files, 'lumen'))
+    }
+    const sessions = saved?.sessions?.length ? saved.sessions : [initial]
+    const activeSessionId = sessions.some((item) => item.id === saved?.activeSessionId) ? saved!.activeSessionId : sessions[0]!.id
+    const expanded: Record<string, boolean> = { '': true }
+    for (const path of saved?.expanded ?? ['src', 'tests']) expanded[path] = true
+    set({
+      ready: true,
+      settings,
+      sessions,
+      activeSessionId,
+      tabs: saved?.tabs ?? [],
+      activePath: saved?.activePath ?? null,
+      expanded,
+      sidebarWidth: saved?.sidebarWidth ?? 248,
+      agentWidth: saved?.agentWidth ?? 400,
+      terminalHeight: saved?.terminalHeight ?? 230,
+      sidebarOpen: saved?.sidebarOpen ?? true,
+      agentOpen: saved?.agentOpen ?? true,
+      terminalOpen: saved?.terminalOpen ?? true,
+      wrap: saved?.wrap ?? false,
+    })
+    await get().refreshDir('')
+    for (const path of Object.keys(expanded)) {
+      if (path) await get().refreshDir(path).catch(() => undefined)
+    }
+    const drafts = saved?.drafts ?? {}
+    if (!get().tabs.length) {
+      const first = await currentWorkspace().read('src/duration.js').then(() => 'src/duration.js').catch(() => '')
+      if (first) await get().openPath(first)
+    } else if (get().activePath) {
+      await get().openPath(get().activePath!)
+    }
+    if (Object.keys(drafts).length) {
+      set((state) => {
+        const buffers = { ...state.buffers }
+        for (const [path, content] of Object.entries(drafts)) {
+          if (buffers[path]) buffers[path] = { ...buffers[path], content }
+        }
+        return { buffers, externalToken: state.externalToken + 1 }
+      })
+    }
+  },
+  refreshDir: async (dir) => {
+    try {
+      const items = await currentWorkspace().list(dir)
+      set((state) => ({ entries: { ...state.entries, [dir]: items } }))
+    } catch {
+      set((state) => {
+        const entries = { ...state.entries }
+        delete entries[dir]
+        return { entries }
+      })
+    }
+  },
+  toggleDir: async (dir) => {
+    const open = !get().expanded[dir]
+    set((state) => ({ expanded: { ...state.expanded, [dir]: open } }))
+    if (open) await get().refreshDir(dir)
+    schedulePersist()
+  },
+  openPath: async (path) => {
+    try {
+      const existing = get().buffers[path]
+      const content = existing?.content ?? (await currentWorkspace().read(path))
+      const saved = existing?.saved ?? content
+      set((state) => ({
+        buffers: { ...state.buffers, [path]: { content, saved } },
+        tabs: state.tabs.includes(path) ? state.tabs : [...state.tabs, path],
+        activePath: path,
+        palette: null,
+      }))
+      schedulePersist()
+    } catch {
+      get().setStatus(`打不开 ${path}`)
+    }
+  },
+  closeTab: (path) => {
+    const buffer = get().buffers[path]
+    if (buffer && buffer.content !== buffer.saved && get().closeArmed !== path) {
+      set({ closeArmed: path })
+      get().setStatus('未保存。再关一次会丢弃修改')
+      return
+    }
+    set((state) => {
+      const tabs = state.tabs.filter((item) => item !== path)
+      const buffers = { ...state.buffers }
+      delete buffers[path]
+      const activePath = state.activePath === path ? (tabs[tabs.length - 1] ?? null) : state.activePath
+      return { tabs, buffers, activePath, closeArmed: null }
+    })
+    schedulePersist()
+  },
+  save: async () => {
+    const path = get().activePath
+    const buffer = path ? get().buffers[path] : undefined
+    if (!path || !buffer) return
+    await currentWorkspace().write(path, buffer.content)
+    set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, saved: buffer.content } } }))
+    get().setStatus('已保存')
+    schedulePersist()
+  },
+  onUserEdit: (path, content) => {
+    const buffer = get().buffers[path]
+    if (!buffer || buffer.content === content) return
+    set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, content } }, closeArmed: null }))
+    schedulePersist()
+  },
+  setCursor: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
+  setSelection: (selection) => set({ selection }),
+  send: async (text, mentions) => {
+    const trimmed = text.trim()
+    if (!trimmed || get().running) return
+    const sessionId = get().activeSessionId
+    const notes: string[] = []
+    const selection = get().selection
+    if (selection?.text.trim()) notes.push(`sel ${selection.path}:${selection.startLine}-${selection.endLine}\n${selection.text.slice(0, 4000)}`)
+    else if (get().activePath) notes.push(`file ${get().activePath}`)
+    for (const path of mentions) {
+      try {
+        const content = await readLive(path)
+        const lines = splitLines(content)
+        notes.push(lines.length <= 80 ? `file ${path}\n${content}` : `file ${path} ${lines.length}L`)
+      } catch {
+        notes.push(`missing ${path}`)
+      }
+    }
+    const userMessage: UiMessage = { id: crypto.randomUUID(), role: 'user', content: trimmed }
+    const assistantId = crypto.randomUUID()
+    patchSession(sessionId, (item) => ({
+      ...item,
+      title: item.messages.length === 0 ? trimmed.slice(0, 32) : item.title,
+      messages: [...item.messages, userMessage, { id: assistantId, role: 'assistant', content: '', tools: [] }],
+      updatedAt: Date.now(),
+    }))
+    const controller = new AbortController()
+    inflight = controller
+    const echoed = new Set<string>()
+    set({ running: true, agentOpen: true })
+    const transcript = get().sessions.find((item) => item.id === sessionId)?.transcript ?? []
+    try {
+      const result = await runTurn({
+        settings: get().settings,
+        transcript,
+        user: userContent(trimmed, notes),
+        signal: controller.signal,
+        io: workspaceIo(controller.signal),
+        onUpdate: ({ content, tools }) => {
+          patchSession(sessionId, (item) => ({
+            ...item,
+            messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
+          }))
+          for (const tool of tools) {
+            if (tool.status === 'running' || echoed.has(tool.id)) continue
+            echoed.add(tool.id)
+            pushTerminal(`\x1b[90m· agent\x1b[0m\r\n${toTerm(colorize(tool.script))}\r\n${toTerm(colorize(tool.output))}\r\n`)
+          }
+        },
+      })
+      patchSession(sessionId, (item) => ({ ...item, transcript: withoutSystem(result.transcript), updatedAt: Date.now() }))
+      if (result.edits.length) set((state) => ({ undo: [...state.undo, result.edits].slice(-20) }))
+    } catch (error) {
+      const message = error instanceof ModelError ? `连不上 ${get().settings.baseUrl}。${error.message.slice(0, 180)}` : error instanceof Error && error.name === 'AbortError' ? '已停止' : 'Agent 没有跑完'
+      patchSession(sessionId, (item) => ({
+        ...item,
+        messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
+      }))
+    } finally {
+      if (inflight === controller) inflight = null
+      set({ running: false })
+      schedulePersist()
+    }
+  },
+  stop: () => inflight?.abort(),
+  undoAgent: async () => {
+    const batch = get().undo[get().undo.length - 1]
+    if (!batch) {
+      get().setStatus('没有可撤销的 Agent 修改')
+      return
+    }
+    for (const edit of [...batch].reverse()) await writeThrough(edit.path, edit.before)
+    set((state) => ({ undo: state.undo.slice(0, -1) }))
+    get().setStatus('已撤销这一轮修改')
+  },
+  newSession: () => {
+    const created = session()
+    set((state) => ({ sessions: [...state.sessions, created], activeSessionId: created.id, agentFocus: state.agentFocus + 1 }))
+    schedulePersist()
+  },
+  selectSession: (id) => {
+    set({ activeSessionId: id })
+    schedulePersist()
+  },
+  deleteSession: (id) => {
+    set((state) => {
+      const sessions = state.sessions.filter((item) => item.id !== id)
+      const next = sessions.length ? sessions : [session()]
+      return { sessions: next, activeSessionId: state.activeSessionId === id ? next[next.length - 1]!.id : state.activeSessionId }
+    })
+    schedulePersist()
+  },
+  updateSettings: (patch) => {
+    set((state) => ({ settings: { ...state.settings, ...patch } }))
+    schedulePersist()
+  },
+  setPalette: (palette) => set({ palette }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  toggleSidebar: () => {
+    set((state) => ({ sidebarOpen: !state.sidebarOpen }))
+    schedulePersist()
+  },
+  toggleAgent: () => {
+    set((state) => ({ agentOpen: !state.agentOpen }))
+    schedulePersist()
+  },
+  toggleTerminal: () => {
+    set((state) => ({ terminalOpen: !state.terminalOpen, terminalFocus: state.terminalFocus + (state.terminalOpen ? 0 : 1) }))
+    schedulePersist()
+  },
+  setTerminalMode: (mode) => {
+    if (mode === 'ps' && !isDesktop()) {
+      get().setStatus('PowerShell 只在 Windows 桌面版里运行')
+      set({ terminalOpen: true, terminalFocus: get().terminalFocus + 1 })
+      return
+    }
+    set((state) => ({ terminalMode: mode, terminalOpen: true, terminalFocus: state.terminalFocus + 1 }))
+  },
+  setWrap: (wrap) => {
+    set({ wrap })
+    schedulePersist()
+  },
+  resizeSidebar: (sidebarWidth) => set({ sidebarWidth: clamp(sidebarWidth, 180, 460) }),
+  resizeAgent: (agentWidth) => set({ agentWidth: clamp(agentWidth, 300, 640) }),
+  resizeTerminal: (terminalHeight) => set({ terminalHeight: clamp(terminalHeight, 120, 520) }),
+  askInline: () => set((state) => ({ inlineRequest: state.inlineRequest + 1 })),
+  focusAgent: () => set((state) => ({ agentOpen: true, agentFocus: state.agentFocus + 1 })),
+  focusTerminal: () => set((state) => ({ terminalOpen: true, terminalFocus: state.terminalFocus + 1 })),
+  openFolder: async () => {
+    if (!isDesktop()) {
+      get().setStatus('打开文件夹只在 Windows 桌面版里可用')
+      return
+    }
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const picked = await open({ directory: true, multiple: false })
+    if (typeof picked !== 'string') return
+    setWorkspace(new DesktopWorkspace(picked))
+    set((state) => ({
+      settings: { ...state.settings, folder: picked },
+      tabs: [],
+      buffers: {},
+      activePath: null,
+      entries: {},
+      expanded: { '': true },
+      palette: null,
+    }))
+    await get().refreshDir('')
+    get().setStatus(picked)
+    schedulePersist()
+  },
+  resetSample: async () => {
+    if (isDesktop()) {
+      const folder = await prepareSample(sampleFiles, true)
+      setWorkspace(new DesktopWorkspace(folder, 'lumen'))
+      set((state) => ({ settings: { ...state.settings, folder }, tabs: [], buffers: {}, activePath: null, entries: {}, expanded: { '': true, src: true, tests: true } }))
+    } else {
+      replaceWithSample()
+      set({ tabs: [], buffers: {}, activePath: null, entries: {}, expanded: { '': true, src: true, tests: true } })
+    }
+    await get().refreshDir('')
+    await get().refreshDir('src')
+    await get().refreshDir('tests')
+    await get().openPath('src/duration.js')
+    get().setStatus('已重置示例项目 lumen')
+  },
+  createEntry: (kind, dir) => set({ composer: { kind, dir, value: kind === 'file' ? 'untitled.js' : 'folder' } }),
+  startRename: (path) => set({ composer: { kind: 'rename', dir: parentPath(path), from: path, value: path.split('/').pop() ?? path } }),
+  setComposerValue: (value) => set((state) => (state.composer ? { composer: { ...state.composer, value } } : {})),
+  commitComposer: async () => {
+    const composer = get().composer
+    if (!composer) return
+    const name = composer.value.trim().replaceAll('\\', '/')
+    if (!name || name.includes('..')) {
+      get().setStatus('名字不合法')
+      return
+    }
+    const path = composer.kind === 'rename' ? `${composer.dir ? `${composer.dir}/` : ''}${name}` : `${composer.dir ? `${composer.dir}/` : ''}${name}`
+    try {
+      if (composer.kind === 'file') {
+        await writeThrough(path, '')
+        await get().openPath(path)
+      } else if (composer.kind === 'dir') {
+        await currentWorkspace().mkdir(path)
+        await get().refreshDir(composer.dir)
+        set((state) => ({ expanded: { ...state.expanded, [path]: true } }))
+      } else if (composer.from && composer.from !== path) {
+        await currentWorkspace().rename(composer.from, path)
+        set((state) => ({
+          tabs: state.tabs.map((item) => (item === composer.from ? path : item)),
+          activePath: state.activePath === composer.from ? path : state.activePath,
+          buffers: renameBuffer(state.buffers, composer.from!, path),
+        }))
+        await get().refreshDir(composer.dir)
+      }
+      set({ composer: null })
+    } catch (error) {
+      get().setStatus(error instanceof Error ? error.message : '没有完成')
+    }
+  },
+  cancelComposer: () => set({ composer: null }),
+  deletePath: async (path) => {
+    await currentWorkspace().remove(path)
+    set((state) => {
+      const tabs = state.tabs.filter((item) => item !== path && !item.startsWith(`${path}/`))
+      const buffers = { ...state.buffers }
+      for (const key of Object.keys(buffers)) {
+        if (key === path || key.startsWith(`${path}/`)) delete buffers[key]
+      }
+      const activePath = state.activePath && (state.activePath === path || state.activePath.startsWith(`${path}/`)) ? (tabs.at(-1) ?? null) : state.activePath
+      return { tabs, buffers, activePath }
+    })
+    await get().refreshDir(parentPath(path))
+    schedulePersist()
+  },
+  showDiff: (diff) => set({ diff }),
+  clearDiff: () => set({ diff: null, review: null }),
+  setStatus: (status) => {
+    set({ status })
+    window.setTimeout(() => {
+      if (get().status === status) set({ status: '' })
+    }, 2600)
+  },
+}))
+
+function withoutSystem(messages: OaiMessage[]): OaiMessage[] {
+  return messages.filter((message) => message.role !== 'system')
+}
+
+function renameBuffer(buffers: Record<string, BufferState>, from: string, to: string): Record<string, BufferState> {
+  const next: Record<string, BufferState> = {}
+  for (const [path, buffer] of Object.entries(buffers)) {
+    if (path === from) next[to] = buffer
+    else if (path.startsWith(`${from}/`)) next[to + path.slice(from.length)] = buffer
+    else next[path] = buffer
+  }
+  return next
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value))
+}

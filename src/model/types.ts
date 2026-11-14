@@ -1,0 +1,85 @@
+import type { ToolView } from '../agent/loop'
+import type { OaiMessage, Settings } from '../agent/openai'
+import type { EditRecord } from '../ax/run'
+
+export type IdeSettings = Settings & {
+  autoApply: boolean
+  confirmTerminal: boolean
+  folder: string | null
+}
+
+export type UiMessage = {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  tools?: ToolView[]
+}
+
+export type Session = {
+  id: string
+  title: string
+  messages: UiMessage[]
+  transcript: OaiMessage[]
+  updatedAt: number
+}
+
+export type BufferState = {
+  content: string
+  saved: string
+}
+
+export type SelectionState = {
+  path: string
+  startLine: number
+  endLine: number
+  text: string
+}
+
+export type ReviewState = {
+  path: string
+  before: string
+  after: string
+  resolve: (accepted: boolean) => void
+}
+
+export type PendingCommand = {
+  command: string
+  resolve: (accepted: boolean) => void
+}
+
+export type TreeComposer = {
+  kind: 'file' | 'dir' | 'rename'
+  dir: string
+  from?: string
+  value: string
+}
+
+export const defaultSettings: IdeSettings = {
+  baseUrl: 'http://127.0.0.1:11434/v1',
+  model: 'qwen2.5-coder:7b',
+  apiKey: '',
+  autoApply: true,
+  confirmTerminal: false,
+  folder: null,
+}
+
+export type Persisted = {
+  version: 1
+  settings: IdeSettings
+  sessions: Session[]
+  activeSessionId: string
+  tabs: string[]
+  activePath: string | null
+  files: Record<string, string> | null
+  drafts: Record<string, string>
+  expanded: string[]
+  sidebarWidth: number
+  agentWidth: number
+  terminalHeight: number
+  sidebarOpen: boolean
+  agentOpen: boolean
+  terminalOpen: boolean
+  wrap: boolean
+}
+
+export type UndoBatch = EditRecord[]

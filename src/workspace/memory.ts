@@ -1,0 +1,136 @@
+import { baseName, joinPath, normalizePath, parentPath } from '../lib/paths'
+import type { DirEntry, ExecResult, Workspace } from './types'
+
+const SKIP = new Set(['node_modules', '.git', 'dist', 'target', '.next'])
+
+export class MemoryWorkspace implements Workspace {
+  label: string
+  root = ''
+  private files = new Map<string, string>()
+  private dirs = new Set<string>([''])
+
+  constructor(files: Record<string, string>, label = 'lumen') {
+    this.label = label
+    for (const [path, content] of Object.entries(files)) {
+      const key = normalizePath(path)
+      this.ensureDir(parentPath(key))
+      this.files.set(key, content)
+    }
+  }
+
+  snapshot(): Record<string, string> {
+    return Object.fromEntries(this.files)
+  }
+
+  async list(dir: string): Promise<DirEntry[]> {
+    const key = normalizePath(dir)
+    if (key && !this.dirs.has(key)) throw new Error(`not found ${key}`)
+    return this.children(key)
+  }
+
+  async listAll(): Promise<DirEntry[]> {
+    const out: DirEntry[] = []
+    for (const [path, content] of this.files) {
+      if (path.split('/').some((part) => SKIP.has(part))) continue
+      out.push({ name: baseName(path), path, kind: 'file', bytes: content.length })
+    }
+    out.sort((a, b) => a.path.localeCompare(b.path))
+    return out
+  }
+
+  async read(path: string): Promise<string> {
+    const key = normalizePath(path)
+    const content = this.files.get(key)
+    if (content === undefined) throw new Error(`not found ${key}`)
+    return content
+  }
+
+  async write(path: string, content: string): Promise<void> {
+    const key = normalizePath(path)
+    if (!key) throw new Error('bad path')
+    this.ensureDir(parentPath(key))
+    this.files.set(key, content)
+  }
+
+  async remove(path: string): Promise<void> {
+    const key = normalizePath(path)
+    if (!key) throw new Error('bad path')
+    const file = this.files.delete(key)
+    const nested = [...this.files.keys()].filter((item) => item.startsWith(`${key}/`))
+    for (const item of nested) this.files.delete(item)
+    const dirHit = this.dirs.has(key)
+    for (const dir of [...this.dirs]) {
+      if (dir === key || dir.startsWith(`${key}/`)) this.dirs.delete(dir)
+    }
+    if (!file && nested.length === 0 && !dirHit) throw new Error(`not found ${key}`)
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    const source = normalizePath(from)
+    const target = normalizePath(to)
+    if (!source || !target) throw new Error('bad path')
+    const keys = [...this.files.keys()].filter((item) => item === source || item.startsWith(`${source}/`))
+    const dirs = [...this.dirs].filter((item) => item === source || item.startsWith(`${source}/`))
+    if (keys.length === 0 && dirs.length === 0) throw new Error(`not found ${source}`)
+    for (const key of keys) {
+      const next = target + key.slice(source.length)
+      this.files.set(next, this.files.get(key) ?? '')
+      this.files.delete(key)
+      this.ensureDir(parentPath(next))
+    }
+    for (const dir of dirs) {
+      if (dir === '') continue
+      this.dirs.delete(dir)
+      this.dirs.add(target + dir.slice(source.length))
+    }
+  }
+
+  async mkdir(path: string): Promise<void> {
+    const key = normalizePath(path)
+    if (!key) throw new Error('bad path')
+    this.ensureDir(key)
+  }
+
+  async exec(_command: string, _signal: AbortSignal): Promise<ExecResult> {
+    return {
+      code: 127,
+      output: 'ps needs the Windows app',
+    }
+  }
+
+  private ensureDir(path: string) {
+    this.dirs.add('')
+    if (!path) return
+    const parts = path.split('/')
+    let current = ''
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part
+      this.dirs.add(current)
+    }
+  }
+
+  private children(dir: string): DirEntry[] {
+    const prefix = dir ? `${dir}/` : ''
+    const rows = new Map<string, DirEntry>()
+    for (const entry of this.dirs) {
+      if (!entry.startsWith(prefix) || entry === dir) continue
+      const rest = entry.slice(prefix.length)
+      if (!rest || rest.includes('/')) continue
+      rows.set(rest, { name: rest, path: entry, kind: 'dir', bytes: 0 })
+    }
+    for (const [file, content] of this.files) {
+      if (!file.startsWith(prefix)) continue
+      const rest = file.slice(prefix.length)
+      if (!rest || rest.includes('/')) continue
+      rows.set(rest, { name: rest, path: file, kind: 'file', bytes: content.length })
+    }
+    return [...rows.values()].sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+  }
+}
+
+export function resolveInput(cwd: string, input: string): string {
+  return joinPath(cwd, input)
+}

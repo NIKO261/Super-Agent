@@ -1,0 +1,115 @@
+import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { useIde } from '../model/store'
+import type { DirEntry } from '../workspace/types'
+
+const emptyEntries: DirEntry[] = []
+
+export function Sidebar({ width }: { width: number }) {
+  const composer = useIde((state) => state.composer)
+  const [menu, setMenu] = useState<{ x: number; y: number; entry: DirEntry } | null>(null)
+
+  useEffect(() => {
+    const close = () => setMenu(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [])
+
+  return (
+    <aside className="sidebar" style={{ width }}>
+      <div className="side-head">
+        <strong>文件</strong>
+        <span className="spacer" />
+        <button type="button" className="icon-btn" title="新建文件" onClick={() => useIde.getState().createEntry('file', '')}>
+          <FilePlus size={15} />
+        </button>
+        <button type="button" className="icon-btn" title="新建文件夹" onClick={() => useIde.getState().createEntry('dir', '')}>
+          <FolderPlus size={15} />
+        </button>
+      </div>
+      {composer && composer.dir === '' && composer.kind !== 'rename' && <Composer />}
+      <div className="tree">
+        <Branch dir="" depth={0} onMenu={setMenu} />
+      </div>
+      {menu && (
+        <div className="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}>
+          {menu.entry.kind === 'dir' && (
+            <>
+              <button type="button" onClick={() => { useIde.getState().createEntry('file', menu.entry.path); setMenu(null) }}>新建文件</button>
+              <button type="button" onClick={() => { useIde.getState().createEntry('dir', menu.entry.path); setMenu(null) }}>新建文件夹</button>
+            </>
+          )}
+          <button type="button" onClick={() => { useIde.getState().startRename(menu.entry.path); setMenu(null) }}>重命名</button>
+          <button type="button" onClick={() => { void useIde.getState().deletePath(menu.entry.path); setMenu(null) }}>
+            <Trash2 size={13} /> 删除
+          </button>
+        </div>
+      )}
+    </aside>
+  )
+}
+
+function Branch({ dir, depth, onMenu }: { dir: string; depth: number; onMenu: (menu: { x: number; y: number; entry: DirEntry }) => void }) {
+  const items = useIde((state) => state.entries[dir] ?? emptyEntries)
+  const expanded = useIde((state) => state.expanded)
+  const active = useIde((state) => state.activePath)
+  const composer = useIde((state) => state.composer)
+  return (
+    <>
+      {items.map((entry) => {
+        const open = expanded[entry.path]
+        return (
+          <div key={entry.path}>
+            <button
+              type="button"
+              className={active === entry.path ? 'tree-row active' : 'tree-row'}
+              style={{ paddingLeft: 8 + depth * 14 }}
+              onClick={() => {
+                if (entry.kind === 'dir') void useIde.getState().toggleDir(entry.path)
+                else void useIde.getState().openPath(entry.path)
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                onMenu({ x: event.clientX, y: event.clientY, entry })
+              }}
+            >
+              <span className="chev">
+                {entry.kind === 'dir' ? open ? <ChevronDown size={13} /> : <ChevronRight size={13} /> : null}
+              </span>
+              {entry.kind === 'dir' ? open ? <FolderOpen size={14} /> : <Folder size={14} /> : <File size={14} />}
+              <em>{entry.name}</em>
+            </button>
+            {composer?.kind === 'rename' && composer.from === entry.path && <Composer />}
+            {composer && composer.dir === entry.path && composer.kind !== 'rename' && open && <Composer />}
+            {entry.kind === 'dir' && open && <Branch dir={entry.path} depth={depth + 1} onMenu={onMenu} />}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+function Composer() {
+  const composer = useIde((state) => state.composer)
+  if (!composer) return null
+  return (
+    <form
+      className="composer-row"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void useIde.getState().commitComposer()
+      }}
+    >
+      <input
+        autoFocus
+        aria-label={composer.kind === 'rename' ? '重命名' : '新建'}
+        value={composer.value}
+        onChange={(event) => useIde.getState().setComposerValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') useIde.getState().cancelComposer()
+        }}
+        onBlur={() => useIde.getState().cancelComposer()}
+      />
+    </form>
+  )
+}

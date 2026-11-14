@@ -1,0 +1,81 @@
+# Super Agent
+
+Windows 桌面编程工具。编辑器、终端和 Agent 在同一个窗口里，改代码时能看见差异，也能撤销。
+
+浏览器里可以先用示例项目 `lumen`。安装包在 Windows 上生成，终端里的完整 PowerShell 也只在桌面版运行。
+
+## Ax
+
+内置终端语言叫 **Ax**。它是给 Agent 用的工作区语言，也给人用。
+
+PowerShell 把目录头、提示符和整文件回显都塞进上下文。Ax 把这些去掉：
+
+- 一条脚本里可以连续 `cat`、`rg`、`rp`，少一次来回就少一整段历史。
+- 修改成功只回 `ok path`，不把文件再贴一遍。
+- 长文件默认只给前 160 行，搜索最多 40 条。
+- 语法说明本身不到 320 个字符，Agent 不用背一篇手册。
+
+```
+ls [glob]
+tree [path] [depth]
+cat path [a:b]
+rg pat [glob]
+stat path
+cd path | pwd
+mkdir path | rm path | mv a b
+write path
+<lines>
+.
+rp path
+<old>
+~
+<new>
+.
+ps <powershell>
+```
+
+`rp` 的旧文本必须整段只出现一次。`ps` 才把剩下的那一行交给 PowerShell。Agent 的每次调用都从工作区根目录开始。
+
+终端上方可以在 Ax 和 PowerShell 之间切换。浏览器预览里 PowerShell 不可用，Ax 仍然能改示例项目。
+
+## 本地运行
+
+```bash
+npm install
+npm test
+npm run dev
+```
+
+开发服务器在 `http://127.0.0.1:4728`。
+
+Agent 和 Ctrl+K 改写需要一个 OpenAI 兼容接口。默认指向本机 Ollama：
+
+```text
+http://127.0.0.1:11434/v1
+qwen2.5-coder:7b
+```
+
+设置里可以换成 LM Studio、OpenAI 或 OpenRouter。密钥只写在这台电脑的本地存储里。没有模型时，编辑器和 Ax 终端照常使用。
+
+## Windows 安装包
+
+在 Windows 上安装 Rust、Node.js 和 WebView2，然后：
+
+```bash
+npm install
+npm run desktop:build
+```
+
+安装包是当前用户的 NSIS。第一次打开会在应用数据目录放一份示例项目 `lumen`，里面的 `parseDuration` 还没实现 README 里的小数和多段时长。可以对 Agent 说：让 `tests/duration.test.js` 通过，只改 `src/duration.js`。
+
+常用键：
+
+| 键 | 作用 |
+| --- | --- |
+| Ctrl+P | 打开文件 |
+| Ctrl+Shift+P | 命令面板 |
+| Ctrl+K | 改写选区 |
+| Ctrl+L | 聚焦 Agent |
+| Ctrl+` | 终端 |
+| Ctrl+S | 保存 |
+| Ctrl+Enter | 发送给 Agent |

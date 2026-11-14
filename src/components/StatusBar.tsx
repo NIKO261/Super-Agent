@@ -1,0 +1,31 @@
+import { isDesktop } from '../workspace/desktop'
+import { languageOf } from '../lib/language'
+import { useIde } from '../model/store'
+
+export function StatusBar() {
+  const path = useIde((state) => state.activePath)
+  const line = useIde((state) => state.cursorLine)
+  const column = useIde((state) => state.cursorCol)
+  const wrap = useIde((state) => state.wrap)
+  const running = useIde((state) => state.running)
+  const status = useIde((state) => state.status)
+  const mode = useIde((state) => state.terminalMode)
+  const dirty = useIde((state) => {
+    if (!state.activePath) return false
+    const buffer = state.buffers[state.activePath]
+    return Boolean(buffer && buffer.content !== buffer.saved)
+  })
+  return (
+    <footer className="statusbar">
+      <span className={running ? 'live' : ''}>{running ? 'Agent 运行中' : status || (isDesktop() ? 'Windows' : '预览')}</span>
+      <span>{mode === 'ax' ? 'Ax' : 'PowerShell'}</span>
+      <span className="spacer" style={{ flex: 1 }} />
+      {path && <span>{path}{dirty ? ' ●' : ''}</span>}
+      <button type="button" className="icon-btn" onClick={() => useIde.getState().setWrap(!wrap)} title="切换自动换行">
+        {wrap ? '换行' : '不换行'}
+      </button>
+      <span>{path ? languageOf(path) : '纯文本'}</span>
+      <span>Ln {line}, Col {column}</span>
+    </footer>
+  )
+}

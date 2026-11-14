@@ -1,0 +1,137 @@
+import { useEffect } from 'react'
+import { AgentPanel } from './components/AgentPanel'
+import { CommandPalette } from './components/CommandPalette'
+import { EditorPane } from './components/EditorPane'
+import { SettingsDialog } from './components/SettingsDialog'
+import { Sidebar } from './components/Sidebar'
+import { StatusBar } from './components/StatusBar'
+import { TerminalPane } from './components/TerminalPane'
+import { TitleBar } from './components/TitleBar'
+import { useIde } from './model/store'
+
+export default function App() {
+  const sidebarOpen = useIde((state) => state.sidebarOpen)
+  const agentOpen = useIde((state) => state.agentOpen)
+  const terminalOpen = useIde((state) => state.terminalOpen)
+  const sidebarWidth = useIde((state) => state.sidebarWidth)
+  const agentWidth = useIde((state) => state.agentWidth)
+  const terminalHeight = useIde((state) => state.terminalHeight)
+  const palette = useIde((state) => state.palette)
+  const settingsOpen = useIde((state) => state.settingsOpen)
+
+  useEffect(() => {
+    void useIde.getState().boot()
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase()
+      const meta = event.ctrlKey || event.metaKey
+      if (!meta && event.key !== 'Escape') return
+      if (meta && key === 's') {
+        event.preventDefault()
+        event.stopPropagation()
+        void useIde.getState().save()
+      } else if (meta && event.shiftKey && key === 'p') {
+        event.preventDefault()
+        event.stopPropagation()
+        useIde.getState().setPalette('command')
+      } else if (meta && key === 'p') {
+        event.preventDefault()
+        event.stopPropagation()
+        useIde.getState().setPalette('files')
+      } else if (meta && key === 'l') {
+        event.preventDefault()
+        useIde.getState().focusAgent()
+      } else if (meta && key === 'b') {
+        event.preventDefault()
+        useIde.getState().toggleSidebar()
+      } else if (meta && key === '\\') {
+        event.preventDefault()
+        useIde.getState().toggleAgent()
+      } else if (meta && (key === '`' || event.code === 'Backquote')) {
+        event.preventDefault()
+        useIde.getState().toggleTerminal()
+      } else if (meta && key === 'k') {
+        event.preventDefault()
+        event.stopPropagation()
+        useIde.getState().askInline()
+      } else if (meta && key === 'w') {
+        event.preventDefault()
+        const path = useIde.getState().activePath
+        if (path) useIde.getState().closeTab(path)
+      } else if (event.key === 'Escape') {
+        const state = useIde.getState()
+        if (state.review) state.review.resolve(false)
+        else if (state.pendingPs) state.pendingPs.resolve(false)
+        else if (state.palette) state.setPalette(null)
+        else if (state.settingsOpen) state.setSettingsOpen(false)
+        else if (state.diff) state.clearDiff()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+
+  return (
+    <div className="shell">
+      <TitleBar />
+      <div className="work">
+        {sidebarOpen && <Sidebar width={sidebarWidth} />}
+        {sidebarOpen && <ColumnDrag origin={sidebarWidth} side="left" />}
+        <div className="stage">
+          <EditorPane />
+          {terminalOpen && <RowDrag origin={terminalHeight} />}
+          {terminalOpen && <TerminalPane height={terminalHeight} />}
+        </div>
+        {agentOpen && <ColumnDrag origin={agentWidth} side="right" />}
+        {agentOpen && <AgentPanel width={agentWidth} />}
+      </div>
+      <StatusBar />
+      {palette && <CommandPalette />}
+      {settingsOpen && <SettingsDialog />}
+    </div>
+  )
+}
+
+function ColumnDrag({ origin, side }: { origin: number; side: 'left' | 'right' }) {
+  return (
+    <div
+      className="drag-x"
+      onPointerDown={(event) => {
+        event.preventDefault()
+        const start = event.clientX
+        const move = (ev: PointerEvent) => {
+          const delta = ev.clientX - start
+          if (side === 'left') useIde.getState().resizeSidebar(origin + delta)
+          else useIde.getState().resizeAgent(origin - delta)
+        }
+        const up = () => {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }}
+    />
+  )
+}
+
+function RowDrag({ origin }: { origin: number }) {
+  return (
+    <div
+      className="drag-y"
+      onPointerDown={(event) => {
+        event.preventDefault()
+        const start = event.clientY
+        const move = (ev: PointerEvent) => useIde.getState().resizeTerminal(origin - (ev.clientY - start))
+        const up = () => {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }}
+    />
+  )
+}

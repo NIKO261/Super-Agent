@@ -1,0 +1,163 @@
+import { FitAddon } from '@xterm/addon-fit'
+import { Terminal } from '@xterm/xterm'
+import { useEffect, useRef } from 'react'
+import '@xterm/xterm/css/xterm.css'
+import { completeLine } from '../ax/complete'
+import { runAx } from '../ax/run'
+import { useIde, workspaceIo } from '../model/store'
+import { subscribeTerminal } from '../terminal/bus'
+import { colorize, toTerm } from '../terminal/color'
+import { createRepl, feedRepl, promptOf, type ReplState } from '../terminal/repl'
+import { currentWorkspace } from '../workspace/active'
+import { isDesktop, listenPty, ptyKill, ptyResize, ptyStart, ptyWrite } from '../workspace/desktop'
+import { Button } from './ui/button'
+
+export function TerminalPane({ height }: { height: number }) {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const termRef = useRef<Terminal | null>(null)
+  const replRef = useRef<ReplState>(createRepl(''))
+  const chain = useRef(Promise.resolve())
+  const mode = useIde((state) => state.terminalMode)
+  const focusToken = useIde((state) => state.terminalFocus)
+  const pending = useIde((state) => state.pendingPs)
+  const label = useIde((state) => (state.settings.folder ? state.settings.folder.split(/[/\\]/).pop() : 'lumen'))
+  const modeRef = useRef(mode)
+  useEffect(() => {
+    modeRef.current = mode
+  }, [mode])
+
+  useEffect(() => {
+    const node = hostRef.current
+    if (!node) return
+    const term = new Terminal({
+      fontFamily: '"Cascadia Code", "JetBrains Mono", monospace',
+      fontSize: 13,
+      lineHeight: 1.45,
+      cursorBlink: true,
+      theme: {
+        background: '#0b0c0a',
+        foreground: '#ebe8df',
+        cursor: '#d6ff4a',
+        selectionBackground: '#d6ff4a33',
+        black: '#10110e',
+        green: '#b6f5a8',
+        brightGreen: '#d6ff4a',
+        red: '#ffb4a8',
+        yellow: '#e2b657',
+        cyan: '#9fd4ff',
+        brightBlack: '#64675e',
+      },
+    })
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.open(node)
+    fit.fit()
+    termRef.current = term
+    const writePrompt = () => {
+      const state = replRef.current
+      term.write(promptOf(state.cwd, state.mode))
+    }
+    term.writeln(`\x1b[92mAx\x1b[0m  ${label ?? 'lumen'}   \x1b[90mhelp 看语法 · ps 进入 PowerShell\x1b[0m`)
+    writePrompt()
+    const observer = new ResizeObserver(() => {
+      fit.fit()
+      if (modeRef.current === 'ps') void ptyResize(term.cols, term.rows).catch(() => undefined)
+    })
+    observer.observe(node)
+    const paint = () => {
+      term.write(`\r\x1b[K${promptOf(replRef.current.cwd, replRef.current.mode)}${replRef.current.line}`)
+    }
+    const runScript = async (script: string) => {
+      if (script.trim() === 'ps' || script.trim() === 'powershell') {
+        useIde.getState().setTerminalMode('ps')
+        return
+      }
+      const result = await runAx(script, workspaceIo(new AbortController().signal), replRef.current.cwd)
+      replRef.current = { ...replRef.current, cwd: result.cwd }
+      if (result.output) term.write(`${toTerm(colorize(result.output))}\r\n`)
+      if (modeRef.current === 'ax') writePrompt()
+    }
+    const disposable = term.onData((data) => {
+      if (modeRef.current === 'ps') {
+        void ptyWrite(data)
+        return
+      }
+      const step = feedRepl(replRef.current, data)
+      replRef.current = step.state
+      for (const effect of step.effects) {
+        if (effect.type === 'write') term.write(effect.text)
+        if (effect.type === 'setline') paint()
+        if (effect.type === 'prompt') term.write(promptOf(replRef.current.cwd, replRef.current.mode))
+        if (effect.type === 'run') chain.current = chain.current.then(() => runScript(effect.script))
+        if (effect.type === 'complete') {
+          chain.current = chain.current.then(async () => {
+            const files = await currentWorkspace().listAll().catch(() => [])
+            const done = completeLine(effect.line, files.map((file) => file.path))
+            replRef.current = { ...replRef.current, line: done.line }
+            if (done.matches.length > 1 && done.line === effect.line) {
+              term.write(`\r\n${done.matches.join('  ')}\r\n`)
+              term.write(promptOf(replRef.current.cwd, 'ready') + done.line)
+            } else paint()
+          })
+        }
+      }
+    })
+    const unsubscribe = subscribeTerminal((text) => {
+      if (modeRef.current !== 'ax') return
+      term.write(`\r\x1b[K${text}`)
+      if (!text.endsWith('\r\n')) term.write('\r\n')
+      term.write(promptOf(replRef.current.cwd, replRef.current.mode) + replRef.current.line)
+    })
+    return () => {
+      unsubscribe()
+      disposable.dispose()
+      observer.disconnect()
+      term.dispose()
+      termRef.current = null
+    }
+  }, [label])
+
+  useEffect(() => {
+    termRef.current?.focus()
+  }, [focusToken])
+
+  useEffect(() => {
+    const term = termRef.current
+    if (!term || mode !== 'ps' || !isDesktop()) return
+    let unlisten: () => void = () => {}
+    let alive = true
+    const cwd = currentWorkspace().root || '.'
+    void (async () => {
+      term.writeln('\r\n\x1b[33mPowerShell\x1b[0m  切回 Ax 会结束这个会话')
+      await ptyStart(cwd, term.cols, term.rows)
+      if (!alive) return
+      unlisten = await listenPty((data) => term.write(data))
+    })()
+    return () => {
+      alive = false
+      unlisten()
+      void ptyKill()
+      term.writeln('\r\n\x1b[92mAx\x1b[0m')
+      term.write(promptOf(replRef.current.cwd, 'ready'))
+    }
+  }, [mode])
+
+  return (
+    <section className="terminal" style={{ height }}>
+      <div className="term-head">
+        <button type="button" className={mode === 'ax' ? 'mode-btn on' : 'mode-btn'} onClick={() => useIde.getState().setTerminalMode('ax')}>Ax</button>
+        <button type="button" className={mode === 'ps' ? 'mode-btn on' : 'mode-btn'} onClick={() => useIde.getState().setTerminalMode('ps')}>PowerShell</button>
+        <span className="spacer" />
+        <span>输出尽量短，方便 Agent 少读 token</span>
+      </div>
+      {pending && (
+        <div className="ps-bar">
+          <span>运行 PowerShell？ {pending.command}</span>
+          <Button size="sm" onClick={() => pending.resolve(true)}>运行</Button>
+          <Button size="sm" variant="outline" onClick={() => pending.resolve(false)}>跳过</Button>
+        </div>
+      )}
+      <div ref={hostRef} className="term-host" />
+    </section>
+  )
+}

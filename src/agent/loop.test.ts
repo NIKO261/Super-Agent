@@ -1,0 +1,73 @@
+import { describe, expect, it, vi } from 'vitest'
+import { MemoryWorkspace } from '../workspace/memory'
+import { sampleFiles } from '../workspace/sample'
+import { runTurn } from './loop'
+import type { Settings } from './openai'
+
+const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
+
+function sse(data: unknown): string {
+  return `data: ${JSON.stringify(data)}\n\n`
+}
+
+describe('agent loop', () => {
+  it('runs one ax script and keeps the tool result compact', async () => {
+    const workspace = new MemoryWorkspace(sampleFiles)
+    const fetchMock = vi.fn()
+    fetchMock
+      .mockResolvedValueOnce(
+        streamResponse([
+          sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'ax', arguments: '' } }] } }] }),
+          sse({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ script: 'ls' }).slice(0, 12) } }] } }] }),
+          sse({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ script: 'ls' }).slice(12) } }] } }] }),
+          'data: [DONE]\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(
+        streamResponse([
+          sse({ choices: [{ delta: { content: '有 src 和 tests。' } }] }),
+          'data: [DONE]\n\n',
+        ]),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const result = await runTurn({
+        settings,
+        transcript: [],
+        user: '列出文件',
+        signal: new AbortController().signal,
+        io: {
+          list: (dir) => workspace.list(dir),
+          listAll: () => workspace.listAll(),
+          read: (path) => workspace.read(path),
+          write: (path, content) => workspace.write(path, content),
+          remove: (path) => workspace.remove(path),
+          rename: (from, to) => workspace.rename(from, to),
+          mkdir: (path) => workspace.mkdir(path),
+          exec: (command) => workspace.exec(command, new AbortController().signal),
+        },
+        onUpdate: () => undefined,
+      })
+      expect(result.content).toBe('有 src 和 tests。')
+      expect(result.tools[0]?.output).toContain('d src')
+      expect(result.tools[0]?.status).toBe('ok')
+      const secondBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { messages: { role: string; content: string }[] }
+      const tool = secondBody.messages.find((message) => message.role === 'tool')
+      expect(tool?.content).toContain('f package.json')
+      expect(tool?.content.length).toBeLessThan(400)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+function streamResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+      controller.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+}
