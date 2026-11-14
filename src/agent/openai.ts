@@ -1,4 +1,7 @@
 import { AX_TOOL } from './prompt'
+import { estimateUsage, parseUsage, readModels, type RemoteModel, type TokenUsage } from './usage'
+
+export type { RemoteModel, TokenUsage }
 
 export type OaiToolCall = {
   id: string
@@ -17,11 +20,14 @@ export type Settings = {
   baseUrl: string
   model: string
   apiKey: string
+  contextWindow?: number
 }
 
 export type AssistantDraft = {
   content: string
   toolCalls: OaiToolCall[]
+  usage: TokenUsage
+  seconds: number
 }
 
 type ToolDelta = {
@@ -57,14 +63,13 @@ export async function chat(
   }
 }
 
-export async function probe(settings: Settings, signal: AbortSignal): Promise<string[]> {
+export async function listModels(settings: Settings, signal: AbortSignal): Promise<RemoteModel[]> {
   const response = await fetch(endpoint(settings.baseUrl, 'models'), {
     headers: headers(settings),
     signal,
   })
   if (!response.ok) throw new ModelError(await response.text(), response.status)
-  const body = (await response.json()) as { data?: { id?: string }[] }
-  return (body.data ?? []).map((item) => item.id ?? '').filter(Boolean)
+  return readModels(await response.json())
 }
 
 export class ModelError extends Error {
@@ -83,10 +88,18 @@ async function chatStream(
   signal: AbortSignal,
   onDelta: (text: string) => void,
 ): Promise<AssistantDraft> {
+  const started = performance.now()
   const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
     method: 'POST',
     headers: headers(settings),
-    body: JSON.stringify({ model: settings.model, messages, tools: [AX_TOOL], temperature: 0.2, stream: true }),
+    body: JSON.stringify({
+      model: settings.model,
+      messages,
+      tools: [AX_TOOL],
+      temperature: 0.2,
+      stream: true,
+      stream_options: { include_usage: true },
+    }),
     signal,
   })
   if (!response.ok) {
@@ -96,20 +109,28 @@ async function chatStream(
   if (!response.body) throw new ModelError('empty response', response.status, true)
   const calls = new Map<number, OaiToolCall>()
   let content = ''
+  let reported: TokenUsage | null = null
+  let firstToken = 0
   await readSse(response, (data) => {
     if (data === '[DONE]') return
     const json = JSON.parse(data) as { choices?: { delta?: { content?: string; tool_calls?: ToolDelta[] } }[] }
+    reported = parseUsage(json) ?? reported
     const delta = json.choices?.[0]?.delta
     if (delta?.content) {
+      if (!firstToken) firstToken = performance.now()
       content += delta.content
       onDelta(content)
     }
     for (const tool of delta?.tool_calls ?? []) applyToolDelta(calls, tool)
   })
-  return { content, toolCalls: [...calls.values()].filter((call) => call.function.name) }
+  const toolCalls = [...calls.values()].filter((call) => call.function.name)
+  const seconds = elapsed(started, firstToken)
+  const usage = reported ?? estimateUsage(messages, content, toolCalls.map((call) => call.function.arguments).join(''))
+  return { content, toolCalls, usage, seconds }
 }
 
 async function chatOnce(settings: Settings, messages: OaiMessage[], signal: AbortSignal): Promise<AssistantDraft> {
+  const started = performance.now()
   const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
     method: 'POST',
     headers: headers(settings),
@@ -121,7 +142,16 @@ async function chatOnce(settings: Settings, messages: OaiMessage[], signal: Abor
     choices?: { message?: { content?: string | null; tool_calls?: OaiToolCall[] } }[]
   }
   const message = body.choices?.[0]?.message
-  return { content: message?.content ?? '', toolCalls: message?.tool_calls ?? [] }
+  const content = message?.content ?? ''
+  const toolCalls = message?.tool_calls ?? []
+  const seconds = elapsed(started, 0)
+  const usage = parseUsage(body) ?? estimateUsage(messages, content, toolCalls.map((call) => call.function.arguments).join(''))
+  return { content, toolCalls, usage, seconds }
+}
+
+function elapsed(started: number, firstToken: number): number {
+  const origin = firstToken || started
+  return Math.max((performance.now() - origin) / 1000, 0.05)
 }
 
 async function readSse(response: Response, onData: (data: string) => void) {
@@ -148,26 +178,31 @@ function headers(settings: Settings): Headers {
   return result
 }
 
-export async function rewrite(settings: Settings, file: string, selection: string, instruction: string, signal: AbortSignal): Promise<string> {
+export async function rewrite(
+  settings: Settings,
+  file: string,
+  selection: string,
+  instruction: string,
+  signal: AbortSignal,
+): Promise<{ text: string; usage: TokenUsage; seconds: number }> {
+  const started = performance.now()
+  const messages: OaiMessage[] = [
+    {
+      role: 'system',
+      content: 'Replace the selected code. Return only the replacement text. No fences. No explanation. Keep the indentation style.',
+    },
+    { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
+  ]
   const response = await fetch(endpoint(settings.baseUrl, 'chat/completions'), {
     method: 'POST',
     headers: headers(settings),
-    body: JSON.stringify({
-      model: settings.model,
-      temperature: 0,
-      messages: [
-        {
-          role: 'system',
-          content: 'Replace the selected code. Return only the replacement text. No fences. No explanation. Keep the indentation style.',
-        },
-        { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
-      ],
-    }),
+    body: JSON.stringify({ model: settings.model, temperature: 0, messages }),
     signal,
   })
   if (!response.ok) throw new ModelError(await response.text(), response.status)
   const body = (await response.json()) as { choices?: { message?: { content?: string | null } }[] }
-  return stripFence(body.choices?.[0]?.message?.content ?? '')
+  const text = stripFence(body.choices?.[0]?.message?.content ?? '')
+  return { text, usage: parseUsage(body) ?? estimateUsage(messages, text), seconds: elapsed(started, 0) }
 }
 
 export function stripFence(text: string): string {

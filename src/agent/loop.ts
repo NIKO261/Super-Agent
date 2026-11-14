@@ -1,6 +1,7 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { systemPrompt } from './prompt'
+import { estimateText, fitMessages, promptBudget, type TokenUsage } from './usage'
 
 export type ToolView = {
   id: string
@@ -11,13 +12,20 @@ export type ToolView = {
 
 const MAX_ROUNDS = 6
 
+export type TurnUpdate = {
+  content: string
+  tools: ToolView[]
+  liveRate?: number
+  settled?: { usage: TokenUsage; seconds: number }
+}
+
 export async function runTurn(options: {
   settings: Settings
   transcript: OaiMessage[]
   user: string
   signal: AbortSignal
   io: AxIo
-  onUpdate: (update: { content: string; tools: ToolView[] }) => void
+  onUpdate: (update: TurnUpdate) => void
 }): Promise<{ transcript: OaiMessage[]; content: string; tools: ToolView[]; edits: EditRecord[] }> {
   const transcript = [...options.transcript, { role: 'user' as const, content: options.user }]
   const tools: ToolView[] = []
@@ -25,16 +33,19 @@ export async function runTurn(options: {
   let content = ''
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
     if (options.signal.aborted) break
-    const draft = await chat(
-      options.settings,
-      [{ role: 'system', content: systemPrompt() }, ...transcript],
-      options.signal,
-      (text) => {
-        content = text
-        options.onUpdate({ content, tools: tools.slice() })
-      },
+    const started = performance.now()
+    const payload = fitMessages(
+      [{ role: 'system' as const, content: systemPrompt() }, ...transcript],
+      promptBudget(options.settings.contextWindow ?? 32_768),
     )
+    const draft = await chat(options.settings, payload, options.signal, (text) => {
+      content = text
+      const seconds = (performance.now() - started) / 1000
+      const liveRate = seconds > 0.2 ? estimateText(text) / seconds : 0
+      options.onUpdate({ content, tools: tools.slice(), liveRate })
+    })
     content = draft.content
+    options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })
     if (draft.toolCalls.length === 0) {
       transcript.push({ role: 'assistant', content })
       options.onUpdate({ content, tools: tools.slice() })
