@@ -1,6 +1,7 @@
 import { isDesktop } from '../workspace/desktop'
 import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
+import { StatusMeter } from './Meter'
 
 export function StatusBar() {
   const path = useIde((state) => state.activePath)
@@ -20,6 +21,7 @@ export function StatusBar() {
       <span className={running ? 'live' : ''}>{running ? 'Agent 运行中' : status || (isDesktop() ? 'Windows' : '预览')}</span>
       <span>{mode === 'ax' ? 'Ax' : 'PowerShell'}</span>
       <span className="spacer" style={{ flex: 1 }} />
+      <StatusMeter />
       {path && <span>{path}{dirty ? ' ●' : ''}</span>}
       <button type="button" className="icon-btn" onClick={() => useIde.getState().setWrap(!wrap)} title="切换自动换行">
         {wrap ? '换行' : '不换行'}

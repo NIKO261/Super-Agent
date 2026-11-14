@@ -11,7 +11,7 @@ const buttonVariants = cva(
         default: 'bg-[var(--accent)] text-[var(--accent-ink)] hover:brightness-105',
         ghost: 'bg-transparent text-[var(--text)] hover:bg-white/6',
         outline: 'border border-[var(--line)] bg-transparent text-[var(--text)] hover:bg-white/5',
-        danger: 'bg-[#3a1d18] text-[#ffb4a8] hover:bg-[#4a241e]',
+        danger: 'bg-[#2a2a2a] text-[#f3f3f3] hover:bg-[#3a3a3a]',
       },
       size: {
         default: 'h-8 px-3',
