@@ -81,7 +81,7 @@ npm install
 npm run desktop:build
 ```
 
-安装包是当前用户的 NSIS。第一次打开会在应用数据目录放一份示例项目 `lumen`，里面的 `parseDuration` 还没实现 README 里的小数和多段时长。可以对 Agent 说：让 `tests/duration.test.js` 通过，只改 `src/duration.js`。
+`npm run desktop:build` 在 Windows 上打出当前用户的 NSIS 安装包（`.exe`）和 WiX MSI。GitHub 上的 `v*` 标签会用 Windows 运行器构建同样的两个安装包并发布 Release。这些安装包没有代码签名，Windows 可能会提示未知发布者。第一次打开会在应用数据目录放一份示例项目 `lumen`，里面的 `parseDuration` 还没实现 README 里的小数和多段时长。可以对 Agent 说：让 `tests/duration.test.js` 通过，只改 `src/duration.js`。
 
 常用键：
 
