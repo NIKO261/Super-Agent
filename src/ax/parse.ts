@@ -66,6 +66,10 @@ export function opensBody(line: string): boolean {
 export function parseAx(script: string): Statement[] {
   const lines = script.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')
   const statements: Statement[] = []
+  // Models copy the old manual's <lines> wrapper and never send the period closer.
+  // Accept that shape only when the script actually ends on </lines>, so a real file
+  // that contains those lines and is closed with "." stays intact.
+  const allowTagClose = endsWith(lines, '</lines>')
   let index = 0
   while (index < lines.length) {
     const raw = lines[index] ?? ''
@@ -89,16 +93,28 @@ export function parseAx(script: string): Statement[] {
       const body: string[] = []
       index += 1
       let closed = false
+      let viaTag = false
       while (index < lines.length) {
         const bodyLine = lines[index] ?? ''
-        index += 1
         if (bodyLine === '.') {
+          index += 1
           closed = true
           break
         }
+        if (op === 'write' && allowTagClose && bodyLine.trim() === '</lines>') {
+          index += 1
+          closed = true
+          viaTag = true
+          break
+        }
+        index += 1
         body.push(bodyLine)
       }
-      if (!closed) throw new AxError(`unclosed ${op}`)
+      if (!closed) {
+        const usedTag = body.some((line) => line.trim() === '<lines>' || line.trim() === '</lines>')
+        throw new AxError(usedTag ? `unclosed ${op}: end the body with a line that is only .` : `unclosed ${op}`)
+      }
+      if (viaTag && body[0]?.trim() === '<lines>') body.shift()
       if (op === 'write') {
         statements.push({ op, path, content: finishFile(body) })
       } else {
@@ -145,8 +161,20 @@ function parseSimple(op: string, tokens: string[]): Statement {
     case 'cp':
       return { op, from: required(tokens, 1, op), to: required(tokens, 2, op) }
     default:
+      if (op.includes('<') && op.includes('>')) {
+        throw new AxError(`${op} is not a command. End write or rp with a line that is only .`)
+      }
       throw new AxError(`unknown ${op}`)
   }
+}
+
+function endsWith(lines: string[], token: string): boolean {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const trimmed = (lines[index] ?? '').trim()
+    if (!trimmed) continue
+    return trimmed === token
+  }
+  return false
 }
 
 function required(tokens: string[], index: number, op: string): string {

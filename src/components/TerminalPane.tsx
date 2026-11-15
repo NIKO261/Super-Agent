@@ -7,9 +7,11 @@ import { runAx } from '../ax/run'
 import { useIde, workspaceIo } from '../model/store'
 import { subscribeTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
+import { closePty, createPtyHandle, openPty } from '../terminal/pty-session'
 import { createRepl, feedRepl, promptOf, type ReplState } from '../terminal/repl'
 import { currentWorkspace } from '../workspace/active'
 import { isDesktop, listenPty, ptyKill, ptyResize, ptyStart, ptyWrite } from '../workspace/desktop'
+import { workspaceTitle } from '../workspace/project'
 import { Button } from './ui/button'
 
 export function TerminalPane({ height }: { height: number }) {
@@ -20,7 +22,8 @@ export function TerminalPane({ height }: { height: number }) {
   const mode = useIde((state) => state.terminalMode)
   const focusToken = useIde((state) => state.terminalFocus)
   const pending = useIde((state) => state.pendingPs)
-  const label = useIde((state) => (state.settings.folder ? state.settings.folder.split(/[/\\]/).pop() : 'lumen'))
+  const label = useIde((state) => workspaceTitle(state.settings))
+  const workspaceEpoch = useIde((state) => state.workspaceEpoch)
   const modeRef = useRef(mode)
   useEffect(() => {
     modeRef.current = mode
@@ -117,7 +120,7 @@ export function TerminalPane({ height }: { height: number }) {
       term.dispose()
       termRef.current = null
     }
-  }, [label])
+  }, [workspaceEpoch, label])
 
   useEffect(() => {
     termRef.current?.focus()
@@ -126,23 +129,22 @@ export function TerminalPane({ height }: { height: number }) {
   useEffect(() => {
     const term = termRef.current
     if (!term || mode !== 'ps' || !isDesktop()) return
-    let unlisten: () => void = () => {}
-    let alive = true
+    const handle = createPtyHandle()
     const cwd = currentWorkspace().root || '.'
-    void (async () => {
-      term.writeln('\r\n\x1b[33mPowerShell\x1b[0m  切回 Ax 会结束这个会话')
-      await ptyStart(cwd, term.cols, term.rows)
-      if (!alive) return
-      unlisten = await listenPty((data) => term.write(data))
-    })()
+    term.writeln('\r\n\x1b[33mPowerShell\x1b[0m  切回 Ax 会结束这个会话')
+    void openPty(handle, {
+      start: () => ptyStart(cwd, term.cols, term.rows),
+      listen: () => listenPty((data) => term.write(data)),
+      kill: () => ptyKill(),
+    }).catch(() => {
+      if (handle.alive) term.writeln('\r\n\x1b[90mPowerShell 没有启动\x1b[0m')
+    })
     return () => {
-      alive = false
-      unlisten()
-      void ptyKill()
       term.writeln('\r\n\x1b[92mAx\x1b[0m')
       term.write(promptOf(replRef.current.cwd, 'ready'))
+      void closePty(handle, () => ptyKill())
     }
-  }, [mode])
+  }, [mode, workspaceEpoch])
 
   return (
     <section className="terminal" style={{ height }}>

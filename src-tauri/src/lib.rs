@@ -15,6 +15,7 @@ pub fn run() {
             workspace::workspace_mkdir,
             workspace::workspace_exec,
             workspace::workspace_prepare_sample,
+            workspace::workspace_create_project,
             pty::pty_start,
             pty::pty_write,
             pty::pty_resize,

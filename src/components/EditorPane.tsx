@@ -2,9 +2,11 @@ import { diffLines } from 'diff'
 import { X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { rewrite } from '../agent/openai'
+import { editorSurface } from '../editor/surface'
 import { ensureMonaco, monaco } from '../editor/setup'
 import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
+import { workspaceTitle } from '../workspace/project'
 import { Button } from './ui/button'
 import type { DirEntry } from '../workspace/types'
 
@@ -23,7 +25,8 @@ export function EditorPane() {
   const review = useIde((state) => state.review)
   const diffView = useIde((state) => state.diff)
   const entries = useIde((state) => state.entries[''] ?? emptyEntries)
-  const workspaceName = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
+  const workspaceName = useIde((state) => workspaceTitle(state.settings))
+  const layoutKey = useIde((state) => `${state.sidebarOpen}:${state.agentOpen}:${state.terminalOpen}:${state.sidebarWidth}:${state.agentWidth}:${state.terminalHeight}`)
   const bufferReady = useIde((state) => Boolean(state.activePath && state.buffers[state.activePath]))
   const pathRef = useRef(activePath)
   const seenPath = useRef<string | null>(null)
@@ -98,8 +101,16 @@ export function EditorPane() {
   }, [wrap])
 
   useEffect(() => {
+    editorRef.current?.layout()
+  }, [layoutKey, activePath])
+
+  useEffect(() => {
     const editor = editorRef.current
-    if (!editor || !activePath) return
+    if (!editor) return
+    if (!activePath) {
+      editor.setModel(null)
+      return
+    }
     const buffer = useIde.getState().buffers[activePath]
     if (!buffer) return
     const uri = monaco.Uri.parse(`file:///${activePath}`)
@@ -118,6 +129,7 @@ export function EditorPane() {
       seenPath.current = activePath
       editor.focus()
     }
+    editor.layout()
   }, [activePath, token, bufferReady])
 
   useEffect(() => {
@@ -175,6 +187,7 @@ export function EditorPane() {
   }
 
   const overlay = review ?? diffView
+  const surface = editorSurface(activePath, Boolean(overlay))
   return (
     <div className="editor-pane">
       {tabs.length > 0 && (
@@ -196,12 +209,17 @@ export function EditorPane() {
           })}
         </div>
       )}
-      <div ref={hostRef} className="editor-host" style={{ display: overlay ? 'none' : undefined }} />
-      {!activePath && !overlay && (
-        <div className={tabs.length > 0 ? 'start' : 'start bare'}>
+      <div className="editor-stage">
+      <div ref={hostRef} className={surface === 'editor' ? 'editor-host' : 'editor-host is-hidden'} />
+      {surface === 'welcome' && (
+        <div className="start">
           <p className="eyebrow">{workspaceName}</p>
           <h1>代码留在这里。</h1>
           <p>编辑器、Ax 终端和 Agent 在同一个窗口。终端里的 Ax 不消耗模型；Agent 决定跑哪一段，改完可以看差异，也可以撤销。</p>
+          <div className="start-actions">
+            <button type="button" className="primary" onClick={() => void useIde.getState().newProject()}>新建项目</button>
+            <button type="button" onClick={() => void useIde.getState().openFolder()}>打开文件夹</button>
+          </div>
           <div className="keys">
             <b>Ctrl+P</b><span>打开文件</span>
             <b>Ctrl+K</b><span>改写选中的代码</span>
@@ -218,7 +236,7 @@ export function EditorPane() {
           </div>
         </div>
       )}
-      {overlay && (
+      {surface === 'diff' && overlay && (
         <DiffView
           path={overlay.path}
           before={overlay.before}
@@ -227,6 +245,7 @@ export function EditorPane() {
           onReject={review ? () => review.resolve(false) : () => useIde.getState().clearDiff()}
         />
       )}
+      </div>
       {inline && (
         <form
           className="inline"

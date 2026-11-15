@@ -53,7 +53,19 @@ button { cursor: pointer; }
 .brand strong { font-weight: 600; letter-spacing: 0.01em; font-size: 13px; }
 .mark { color: var(--text); }
 .brand span { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drag { flex: 1; height: 100%; }
+.drag { flex: 1; height: 100%; min-width: 12px; }
+.project-actions { display: flex; gap: 6px; flex: none; }
+.project-actions button {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.project-actions button:hover { background: rgba(255,255,255,0.06); }
+.project-actions button:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 .model-chip, .win-btn, .icon-btn, .mode-btn {
   border: 0;
   background: transparent;
@@ -155,9 +167,11 @@ button { cursor: pointer; }
 .menu button:hover { background: rgba(255,255,255,0.05); }
 .stage { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
 .editor-pane { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+.editor-stage { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .editor-host, .diff-host { flex: 1; min-height: 0; }
+.editor-host.is-hidden { display: none; }
 .term-host { flex: 1; min-height: 0; }
-.diff-wrap { position: absolute; left: 0; right: 0; bottom: 0; top: 36px; display: flex; flex-direction: column; background: var(--bg); }
+.diff-wrap { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 2; }
 .diff-bar { justify-content: space-between; }
 .diff-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .diff-actions { display: flex; gap: 6px; }
@@ -180,18 +194,26 @@ button { cursor: pointer; }
 .tab .x:hover { background: rgba(255,255,255,0.08); color: var(--text); }
 .start {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  top: 36px;
+  inset: 0;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;
   padding: 48px 56px;
-  pointer-events: none;
+  background: var(--bg);
+  overflow: auto;
 }
-.start > * { pointer-events: auto; }
-.start.bare { top: 0; }
+.start-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; }
+.start-actions button {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  border-radius: 6px;
+}
+.start-actions button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.start-actions button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .start .eyebrow { margin: 0 0 10px; color: var(--faint); font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; }
 .start h1 { margin: 0 0 8px; font-size: 32px; font-weight: 560; letter-spacing: -0.045em; }
 .start p { margin: 0 0 22px; color: var(--muted); max-width: 460px; line-height: 1.55; }
@@ -347,9 +369,29 @@ button { cursor: pointer; }
 .spin { animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+.sheet {
+  position: fixed;
+  z-index: 36;
+  left: 50%;
+  top: 16vh;
+  width: min(440px, calc(100vw - 32px));
+  transform: translateX(-50%);
+  background: var(--bg-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 16px;
+  box-shadow: 0 24px 80px rgba(0,0,0,.45);
+}
+.sheet h2 { margin: 0 0 8px; font-size: 16px; }
+.sheet p { margin: 0 0 12px; color: var(--muted); line-height: 1.5; }
+.sheet ul { margin: 0 0 14px; padding-left: 18px; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 12px; }
+.sheet .field input { height: 32px; padding: 0 8px; border: 1px solid var(--line); background: var(--bg-sunken); border-radius: 6px; }
+.sheet-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.sheet-error { color: var(--text) !important; }
+.stage { min-width: 0; }
 @media (max-width: 1080px) {
-  .agent { position: absolute; right: 0; top: 40px; bottom: 28px; z-index: 6; box-shadow: -20px 0 50px rgba(0,0,0,.45); }
   .start { padding: 28px 20px; }
+  .project-actions button { padding: 0 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation: none; }

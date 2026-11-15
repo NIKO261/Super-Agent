@@ -7,11 +7,11 @@ stat path
 cd path | pwd
 mkdir path | rm path | mv a b | cp a b
 write path
-<lines>
+…text…
 .
 rp path
-<old>
+…old…
 ~
-<new>
+…new…
 .
-ps <powershell>`
+ps powershell`

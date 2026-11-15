@@ -9,6 +9,9 @@ use tauri::AppHandle;
 use tauri::Manager;
 
 const SKIP: &[&str] = &["node_modules", ".git", "dist", "target", ".next"];
+/// File search and the command palette share this walk. The cap is high enough for a real repo
+/// and still bounded so a giant tree cannot be read into the webview all at once.
+const MAX_FILES: usize = 20_000;
 
 #[derive(Serialize)]
 pub struct Entry {
@@ -85,9 +88,6 @@ pub fn workspace_list(root: String, dir: String) -> Result<Vec<Entry>, String> {
         });
     }
     entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
-    if entries.len() > 200 {
-        entries.truncate(200);
-    }
     Ok(entries)
 }
 
@@ -101,11 +101,11 @@ pub fn workspace_files(root: String) -> Result<Vec<Entry>, String> {
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<(), String> {
-    if out.len() >= 2000 {
+    if out.len() >= MAX_FILES {
         return Ok(());
     }
     for item in fs::read_dir(dir).map_err(|error| error.to_string())? {
-        if out.len() >= 2000 {
+        if out.len() >= MAX_FILES {
             break;
         }
         let item = item.map_err(|error| error.to_string())?;
@@ -176,21 +176,28 @@ pub struct ExecOut {
     output: String,
 }
 
+/// Runs off the UI thread. A sync command would freeze the webview for the whole PowerShell call.
 #[tauri::command]
-pub fn workspace_exec(cwd: String, command: String) -> Result<ExecOut, String> {
-    let cwd = PathBuf::from(&cwd);
+pub async fn workspace_exec(cwd: String, command: String) -> Result<ExecOut, String> {
+    tauri::async_runtime::spawn_blocking(move || run_exec(&cwd, &command))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn run_exec(cwd: &str, command: &str) -> Result<ExecOut, String> {
+    let cwd = PathBuf::from(cwd);
     if !cwd.is_dir() {
         return Err("not a directory".into());
     }
-    let mut child = shell(&cwd, &command)
+    let mut child = shell(&cwd, command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| error.to_string())?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
-    let out_thread = thread::spawn(move || read_limited(&mut stdout, 120_000));
-    let err_thread = thread::spawn(move || read_limited(&mut stderr, 40_000));
+    let out_thread = thread::spawn(move || read_capped(&mut stdout, 120_000));
+    let err_thread = thread::spawn(move || read_capped(&mut stderr, 40_000));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
@@ -199,22 +206,25 @@ pub fn workspace_exec(cwd: String, command: String) -> Result<ExecOut, String> {
         if started.elapsed() > Duration::from_secs(20) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("timeout".into());
+            let output = combine(out_thread.join().unwrap_or_default(), err_thread.join().unwrap_or_default());
+            return Err(if output.is_empty() { "timeout".into() } else { format!("timeout\n{output}") });
         }
         thread::sleep(Duration::from_millis(30));
     };
-    let mut output = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
+    Ok(ExecOut {
+        code: status.code().unwrap_or(1),
+        output: combine(out_thread.join().unwrap_or_default(), err_thread.join().unwrap_or_default()),
+    })
+}
+
+fn combine(mut output: String, err: String) -> String {
     if !err.is_empty() {
         if !output.is_empty() {
             output.push('\n');
         }
         output.push_str(&err);
     }
-    Ok(ExecOut {
-        code: status.code().unwrap_or(1),
-        output,
-    })
+    output
 }
 
 fn shell(cwd: &Path, command: &str) -> Command {
@@ -231,19 +241,76 @@ fn shell(cwd: &Path, command: &str) -> Command {
     cmd
 }
 
-fn read_limited(reader: &mut dyn Read, max: usize) -> String {
-    let mut buffer = [0u8; 4096];
+/// Keep reading after the cap so a chatty command can exit. Stopping early fills the pipe and the
+/// process blocks until the 20s timeout, which used to throw away the output we already had.
+fn read_capped(reader: &mut dyn Read, max: usize) -> String {
+    let mut buffer = [0u8; 8192];
     let mut out = Vec::new();
-    while out.len() < max {
+    let mut extra = 0usize;
+    loop {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(size) => {
-                let take = size.min(max - out.len());
-                out.extend_from_slice(&buffer[..take]);
+                if out.len() < max {
+                    let take = size.min(max - out.len());
+                    out.extend_from_slice(&buffer[..take]);
+                    extra += size - take;
+                } else {
+                    extra += size;
+                }
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if extra > 0 {
+        text.push_str(&format!("\n# +{extra}b"));
+    }
+    text
+}
+
+/// Create an empty project directory. Refuses an existing destination and writes no sample files.
+#[tauri::command]
+pub fn workspace_create_project(parent: String, name: String) -> Result<String, String> {
+    let name = validate_project_name(&name)?;
+    let parent = PathBuf::from(&parent);
+    if !parent.is_dir() {
+        return Err("parent missing".into());
+    }
+    let dest = parent.join(&name);
+    if dest.exists() {
+        return Err("exists".into());
+    }
+    fs::create_dir(&dest).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "permission".into()
+        } else {
+            error.to_string()
+        }
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+fn validate_project_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("empty".into());
+    }
+    if trimmed.len() > 80 || trimmed == "." || trimmed == ".." || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("invalid".into());
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return Err("invalid".into());
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_lowercase();
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        return Err("invalid".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 #[tauri::command]
@@ -268,11 +335,61 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_rel;
+    use super::{normalize_rel, run_exec, workspace_create_project, workspace_list};
+    use std::fs;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn rejects_parent_escape() {
         assert!(normalize_rel("../secret").is_err());
         assert_eq!(normalize_rel("src/../src/duration.js").unwrap(), std::path::PathBuf::from("src/duration.js"));
+    }
+
+    #[test]
+    fn lists_every_file_in_a_large_directory() {
+        let dir = std::env::temp_dir().join(format!("super-agent-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..250 {
+            fs::write(dir.join(format!("f{index:03}.txt")), "x").unwrap();
+        }
+        let entries = workspace_list(dir.to_string_lossy().into(), String::new()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 250);
+    }
+
+    #[test]
+    fn large_command_output_is_clipped_instead_of_timing_out() {
+        let command = if cfg!(windows) {
+            "'a' * 200000"
+        } else {
+            "dd if=/dev/zero bs=200000 count=1 status=none | tr '\\0' a"
+        };
+        let started = Instant::now();
+        let result = run_exec(&std::env::temp_dir().to_string_lossy(), command).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15), "output should be drained, not blocked until timeout");
+        assert_eq!(result.code, 0);
+        assert!(result.output.contains('a'));
+        assert!(result.output.contains("# +"));
+    }
+
+    #[test]
+    fn creates_an_empty_project_and_refuses_to_overwrite() {
+        let parent = std::env::temp_dir().join(format!("super-agent-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&parent).unwrap();
+        let created = workspace_create_project(parent.to_string_lossy().into(), "notes".into()).unwrap();
+        let dest = parent.join("notes");
+        assert_eq!(created, dest.to_string_lossy());
+        assert!(dest.is_dir());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        let again = workspace_create_project(parent.to_string_lossy().into(), "notes".into());
+        assert!(again.unwrap_err().contains("exists"));
+        assert!(workspace_create_project(parent.to_string_lossy().into(), "../outside".into()).is_err());
+        assert!(workspace_create_project(parent.to_string_lossy().into(), "con".into()).is_err());
+        assert!(workspace_create_project(parent.join("missing").to_string_lossy().into(), "notes".into())
+            .unwrap_err()
+            .contains("parent missing"));
+        let _ = fs::remove_dir_all(&parent);
     }
 }

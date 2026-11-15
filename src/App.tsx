@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { AgentPanel } from './components/AgentPanel'
 import { CommandPalette } from './components/CommandPalette'
 import { EditorPane } from './components/EditorPane'
@@ -7,6 +7,8 @@ import { Sidebar } from './components/Sidebar'
 import { StatusBar } from './components/StatusBar'
 import { TerminalPane } from './components/TerminalPane'
 import { TitleBar } from './components/TitleBar'
+import { WorkspaceDialogs } from './components/WorkspaceDialogs'
+import { fitPanes } from './layout/panes'
 import { useIde } from './model/store'
 
 export default function App() {
@@ -18,6 +20,14 @@ export default function App() {
   const terminalHeight = useIde((state) => state.terminalHeight)
   const palette = useIde((state) => state.palette)
   const settingsOpen = useIde((state) => state.settingsOpen)
+  const [viewport, setViewport] = useState(() => window.innerWidth)
+  const fitted = fitPanes({ viewport, sidebarOpen, agentOpen, sidebarWidth, agentWidth })
+
+  useEffect(() => {
+    const onResize = () => setViewport(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     void useIde.getState().boot()
@@ -62,7 +72,9 @@ export default function App() {
         if (path) useIde.getState().closeTab(path)
       } else if (event.key === 'Escape') {
         const state = useIde.getState()
-        if (state.review) state.review.resolve(false)
+        if (state.projectPrompt) state.cancelProjectName()
+        else if (state.leavePrompt) state.answerLeave('cancel')
+        else if (state.review) state.review.resolve(false)
         else if (state.pendingPs) state.pendingPs.resolve(false)
         else if (state.palette) state.setPalette(null)
         else if (state.settingsOpen) state.setSettingsOpen(false)
@@ -77,19 +89,20 @@ export default function App() {
     <div className="shell">
       <TitleBar />
       <div className="work">
-        {sidebarOpen && <Sidebar width={sidebarWidth} />}
-        {sidebarOpen && <ColumnDrag origin={sidebarWidth} side="left" />}
+        {sidebarOpen && fitted.sidebar > 0 && <Sidebar width={fitted.sidebar} />}
+        {sidebarOpen && fitted.sidebar > 0 && <ColumnDrag origin={fitted.sidebar} side="left" />}
         <div className="stage">
           <EditorPane />
           {terminalOpen && <RowDrag origin={terminalHeight} />}
           {terminalOpen && <TerminalPane height={terminalHeight} />}
         </div>
-        {agentOpen && <ColumnDrag origin={agentWidth} side="right" />}
-        {agentOpen && <AgentPanel width={agentWidth} />}
+        {agentOpen && fitted.agent > 0 && <ColumnDrag origin={fitted.agent} side="right" />}
+        {agentOpen && fitted.agent > 0 && <AgentPanel width={fitted.agent} />}
       </div>
       <StatusBar />
       {palette && <CommandPalette />}
       {settingsOpen && <SettingsDialog />}
+      <WorkspaceDialogs />
     </div>
   )
 }
@@ -109,6 +122,7 @@ function ColumnDrag({ origin, side }: { origin: number; side: 'left' | 'right' }
         const up = () => {
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
+          useIde.getState().commitLayout()
         }
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
@@ -128,6 +142,7 @@ function RowDrag({ origin }: { origin: number }) {
         const up = () => {
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
+          useIde.getState().commitLayout()
         }
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)

@@ -251,6 +251,8 @@ async function stat(io: AxIo, path: string): Promise<string> {
   }
 }
 
+const RG_MAX_BYTES = 1_000_000
+
 async function rg(io: AxIo, cwd: string, pattern: string, regex: boolean, path?: string): Promise<string> {
   if (!pattern) throw new AxError('empty pattern')
   let source: RegExp
@@ -262,8 +264,12 @@ async function rg(io: AxIo, cwd: string, pattern: string, regex: boolean, path?:
   const files = await filesFor(io, cwd, path)
   const hits: string[] = []
   let hidden = 0
+  let skipped = 0
   for (const file of files) {
-    if (file.bytes > 200_000) continue
+    if (file.bytes > RG_MAX_BYTES) {
+      skipped += 1
+      continue
+    }
     let content = ''
     try {
       content = await io.read(file.path)
@@ -279,8 +285,9 @@ async function rg(io: AxIo, cwd: string, pattern: string, regex: boolean, path?:
       else hits.push(`${file.path}:${index + 1}:${clipLine(lines[index] ?? '')}`)
     }
   }
-  if (hits.length === 0) return '# none'
+  if (hits.length === 0) hits.push('# none')
   if (hidden > 0) hits.push(`# +${hidden}`)
+  if (skipped > 0) hits.push(`# skipped ${skipped} large`)
   return hits.join('\n')
 }
 

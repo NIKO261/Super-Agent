@@ -41,6 +41,7 @@ The ax tool is the only way to read or write files. You have no other shell.
 - One call is one script. Put every step you already know into that script. Each script starts at the workspace root; cd does not carry to the next call.
 - Look before you edit. Prefer rg and cat path a:b. cat stops around 160 lines, rg around 40 hits. Do not cat a file you already saw this turn.
 - Prefer rp for a local change. write is for a new file or a full rewrite. rp replaces one exact span, and that span must occur once. LF text matches a CRLF file; the file keeps its own newlines. If rp says "matched >1" or "no match", cat the slice and retry once. Do not guess.
+- File text follows write or rp. A line that is only . ends it. No <lines> or </lines>.
 - A change happened only when the tool printed ok and a path. A line that starts with ! failed, and later steps in that script did not run. Read the error, change the script, and retry. Never say a file changed after a !.
 - ps runs one PowerShell command, and only for what Ax cannot do (a test, a build, git). The user may have to confirm it.
 - Do not invent paths. Use ls, tree, or stat when the layout is unknown.

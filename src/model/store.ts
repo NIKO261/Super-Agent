@@ -10,10 +10,11 @@ import { parentPath } from '../lib/paths'
 import { pushTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
 import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/active'
-import { DesktopWorkspace, isDesktop, prepareSample } from '../workspace/desktop'
+import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
 import { MemoryWorkspace } from '../workspace/memory'
+import { dirtyPaths, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
 import { sampleFiles } from '../workspace/sample'
-import type { DirEntry } from '../workspace/types'
+import type { DirEntry, Workspace } from '../workspace/types'
 import { loadPersisted, savePersisted } from './persist'
 import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
@@ -55,6 +56,9 @@ type IdeState = {
   undo: UndoBatch[]
   closeArmed: string | null
   composer: TreeComposer | null
+  workspaceEpoch: number
+  leavePrompt: null | { paths: string[]; resolve: (choice: 'cancel' | 'discard') => void }
+  projectPrompt: null | { parentLabel: string; value: string; error: string; resolve: (name: string | null) => void }
   boot: () => Promise<void>
   refreshDir: (dir: string) => Promise<void>
   toggleDir: (dir: string) => Promise<void>
@@ -86,7 +90,13 @@ type IdeState = {
   focusAgent: () => void
   focusTerminal: () => void
   openFolder: () => Promise<void>
+  newProject: () => Promise<void>
   resetSample: () => Promise<void>
+  answerLeave: (choice: 'cancel' | 'discard') => void
+  setProjectName: (value: string) => void
+  submitProjectName: () => void
+  cancelProjectName: () => void
+  commitLayout: () => void
   createEntry: (kind: 'file' | 'dir', dir: string) => void
   startRename: (path: string) => void
   setComposerValue: (value: string) => void
@@ -193,6 +203,7 @@ async function executeCommand(command: string, signal: AbortSignal): Promise<{ c
 }
 
 function schedulePersist() {
+  if (typeof window === 'undefined') return
   if (persistTimer) window.clearTimeout(persistTimer)
   persistTimer = window.setTimeout(() => {
     persistTimer = 0
@@ -266,6 +277,9 @@ export const useIde = create<IdeState>((set, get) => ({
   undo: [],
   closeArmed: null,
   composer: null,
+  workspaceEpoch: 0,
+  leavePrompt: null,
+  projectPrompt: null,
   boot: async () => {
     const saved = loadPersisted()
     const initial = session()
@@ -279,7 +293,7 @@ export const useIde = create<IdeState>((set, get) => ({
         replaceWithSample()
       }
     } else if (saved?.files) {
-      setWorkspace(new MemoryWorkspace(saved.files, 'lumen'))
+      setWorkspace(new MemoryWorkspace(saved.files, settings.label || 'lumen'))
     }
     const sessions = saved?.sessions?.length ? saved.sessions : [initial]
     const activeSessionId = sessions.some((item) => item.id === saved?.activeSessionId) ? saved!.activeSessionId : sessions[0]!.id
@@ -306,11 +320,14 @@ export const useIde = create<IdeState>((set, get) => ({
       if (path) await get().refreshDir(path).catch(() => undefined)
     }
     const drafts = saved?.drafts ?? {}
-    if (!get().tabs.length) {
+    const openTabs = get().tabs
+    const currentPath = get().activePath
+    const active = currentPath && openTabs.includes(currentPath) ? currentPath : null
+    if (active) await get().openPath(active)
+    else if (openTabs.length) await get().openPath(openTabs[openTabs.length - 1]!)
+    else {
       const first = await currentWorkspace().read('src/duration.js').then(() => 'src/duration.js').catch(() => '')
       if (first) await get().openPath(first)
-    } else if (get().activePath) {
-      await get().openPath(get().activePath!)
     }
     if (Object.keys(drafts).length) {
       set((state) => {
@@ -321,6 +338,7 @@ export const useIde = create<IdeState>((set, get) => ({
         return { buffers, externalToken: state.externalToken + 1 }
       })
     }
+    set((state) => ({ workspaceEpoch: state.workspaceEpoch + 1 }))
   },
   refreshDir: async (dir) => {
     try {
@@ -564,35 +582,80 @@ export const useIde = create<IdeState>((set, get) => ({
   focusAgent: () => set((state) => ({ agentOpen: true, agentFocus: state.agentFocus + 1 })),
   focusTerminal: () => set((state) => ({ terminalOpen: true, terminalFocus: state.terminalFocus + 1 })),
   openFolder: async () => {
+    if (blockRunning()) return
     if (!isDesktop()) {
-      get().setStatus('打开文件夹只在 Windows 桌面版里可用')
+      get().setStatus('打开文件夹需要 Windows 桌面版。这里可以新建一个内存项目。')
       return
     }
-    const { open } = await import('@tauri-apps/plugin-dialog')
-    const picked = await open({ directory: true, multiple: false })
-    if (typeof picked !== 'string') return
-    setWorkspace(new DesktopWorkspace(picked))
-    set((state) => ({
-      settings: { ...state.settings, folder: picked },
-      tabs: [],
-      buffers: {},
-      activePath: null,
-      entries: {},
-      expanded: { '': true },
-      palette: null,
-    }))
-    await get().refreshDir('')
+    if (!(await confirmDiscard())) return
+    let picked: string | null
+    try {
+      picked = await pickDirectory('打开文件夹')
+    } catch (error) {
+      get().setStatus(error instanceof Error ? `打不开文件夹对话框：${error.message}` : '打不开文件夹对话框')
+      return
+    }
+    if (!picked) return
+    await adoptWorkspace(new DesktopWorkspace(picked, folderName(picked)), picked)
     get().setStatus(picked)
-    schedulePersist()
+  },
+  newProject: async () => {
+    if (blockRunning()) return
+    if (!(await confirmDiscard())) return
+    if (isDesktop()) {
+      let parent: string | null
+      try {
+        parent = await pickDirectory('选择新项目放在哪个文件夹')
+      } catch (error) {
+        get().setStatus(error instanceof Error ? `打不开文件夹对话框：${error.message}` : '打不开文件夹对话框')
+        return
+      }
+      if (!parent) return
+      let hint = ''
+      for (;;) {
+        const name = await askProjectName(folderName(parent), hint)
+        if (!name) return
+        try {
+          const folder = await createProjectFolder(parent, name)
+          await adoptWorkspace(new DesktopWorkspace(folder, name), folder)
+          get().setStatus(`已创建 ${name}`)
+          return
+        } catch (error) {
+          const message = createFailure(error)
+          if (message === projectNameMessage('exists')) {
+            hint = message
+            continue
+          }
+          get().setStatus(message)
+          return
+        }
+      }
+    }
+    const name = await askProjectName('浏览器预览', '')
+    if (!name) return
+    await adoptWorkspace(new MemoryWorkspace({}, name), null)
+    get().setStatus(`已创建 ${name}。浏览器里的项目只在内存中，打开磁盘文件夹需要 Windows 桌面版。`)
   },
   resetSample: async () => {
+    if (blockRunning()) return
+    if (!(await confirmDiscard())) return
     if (isDesktop()) {
       const folder = await prepareSample(sampleFiles, true)
       setWorkspace(new DesktopWorkspace(folder, 'lumen'))
-      set((state) => ({ settings: { ...state.settings, folder }, tabs: [], buffers: {}, activePath: null, entries: {}, expanded: { '': true, src: true, tests: true } }))
+      set((state) => ({
+        settings: { ...state.settings, folder, label: 'lumen' },
+        ...freshEditorState(),
+        expanded: { '': true, src: true, tests: true },
+        workspaceEpoch: state.workspaceEpoch + 1,
+      }))
     } else {
       replaceWithSample()
-      set({ tabs: [], buffers: {}, activePath: null, entries: {}, expanded: { '': true, src: true, tests: true } })
+      set((state) => ({
+        settings: { ...state.settings, folder: null, label: 'lumen' },
+        ...freshEditorState(),
+        expanded: { '': true, src: true, tests: true },
+        workspaceEpoch: state.workspaceEpoch + 1,
+      }))
     }
     await get().refreshDir('')
     await get().refreshDir('src')
@@ -600,6 +663,31 @@ export const useIde = create<IdeState>((set, get) => ({
     await get().openPath('src/duration.js')
     get().setStatus('已重置示例项目 lumen')
   },
+  answerLeave: (choice) => {
+    const prompt = get().leavePrompt
+    if (!prompt) return
+    set({ leavePrompt: null })
+    prompt.resolve(choice)
+  },
+  setProjectName: (value) => set((state) => (state.projectPrompt ? { projectPrompt: { ...state.projectPrompt, value, error: '' } } : {})),
+  submitProjectName: () => {
+    const prompt = get().projectPrompt
+    if (!prompt) return
+    const reason = projectNameError(prompt.value)
+    if (reason) {
+      set({ projectPrompt: { ...prompt, error: projectNameMessage(reason) } })
+      return
+    }
+    set({ projectPrompt: null })
+    prompt.resolve(prompt.value.trim())
+  },
+  cancelProjectName: () => {
+    const prompt = get().projectPrompt
+    if (!prompt) return
+    set({ projectPrompt: null })
+    prompt.resolve(null)
+  },
+  commitLayout: () => schedulePersist(),
   createEntry: (kind, dir) => set({ composer: { kind, dir, value: kind === 'file' ? 'untitled.js' : 'folder' } }),
   startRename: (path) => set({ composer: { kind: 'rename', dir: parentPath(path), from: path, value: path.split('/').pop() ?? path } }),
   setComposerValue: (value) => set((state) => (state.composer ? { composer: { ...state.composer, value } } : {})),
@@ -642,6 +730,7 @@ export const useIde = create<IdeState>((set, get) => ({
   clearDiff: () => set({ diff: null, review: null }),
   setStatus: (status) => {
     set({ status })
+    if (typeof window === 'undefined') return
     window.setTimeout(() => {
       if (get().status === status) set({ status: '' })
     }, 2600)
@@ -671,4 +760,53 @@ function renameBuffer(buffers: Record<string, BufferState>, from: string, to: st
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
+}
+
+function blockRunning(): boolean {
+  if (!useIde.getState().running) return false
+  useIde.getState().setStatus('Agent 还在运行，先停掉再换项目')
+  return true
+}
+
+async function confirmDiscard(): Promise<boolean> {
+  const dirty = dirtyPaths(useIde.getState().buffers)
+  if (switchGate({ running: false, dirty, choice: null }) === 'proceed') return true
+  const choice = await new Promise<'cancel' | 'discard'>((resolve) => {
+    useIde.setState({ leavePrompt: { paths: dirty, resolve } })
+  })
+  useIde.setState({ leavePrompt: null })
+  return switchGate({ running: false, dirty, choice }) === 'proceed'
+}
+
+function askProjectName(parentLabel: string, error: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    useIde.setState({ projectPrompt: { parentLabel, value: '', error, resolve } })
+  })
+}
+
+async function adoptWorkspace(workspace: Workspace, folder: string | null) {
+  const state = useIde.getState()
+  state.review?.resolve(false)
+  state.pendingPs?.resolve(false)
+  setWorkspace(workspace)
+  useIde.setState((current) => ({
+    settings: { ...current.settings, folder, label: workspace.label },
+    ...freshEditorState(),
+    review: null,
+    pendingPs: null,
+    palette: null,
+    externalToken: current.externalToken + 1,
+    workspaceEpoch: current.workspaceEpoch + 1,
+  }))
+  await useIde.getState().refreshDir('')
+  schedulePersist()
+}
+
+function createFailure(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error)
+  if (text.includes('exists')) return projectNameMessage('exists')
+  if (text.includes('permission')) return projectNameMessage('permission')
+  if (text.includes('parent')) return projectNameMessage('parent')
+  if (text.includes('invalid') || text.includes('empty')) return projectNameMessage('invalid')
+  return `没能创建项目：${text}`
 }

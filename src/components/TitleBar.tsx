@@ -2,9 +2,10 @@ import { Minus, Square, X } from 'lucide-react'
 import { formatTokens } from '../agent/usage'
 import { isDesktop } from '../workspace/desktop'
 import { useIde } from '../model/store'
+import { workspaceTitle } from '../workspace/project'
 
 export function TitleBar() {
-  const label = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
+  const label = useIde((state) => workspaceTitle(state.settings))
   const model = useIde((state) => state.settings.model)
   const contextWindow = useIde((state) => state.settings.contextWindow ?? 32768)
   return (
@@ -18,6 +19,10 @@ export function TitleBar() {
         <span>{label}</span>
       </div>
       <div className="drag" data-tauri-drag-region />
+      <div className="project-actions">
+        <button type="button" onClick={() => void useIde.getState().newProject()}>新建项目</button>
+        <button type="button" onClick={() => void useIde.getState().openFolder()}>打开文件夹</button>
+      </div>
       <button type="button" className="model-chip" onClick={() => useIde.getState().setSettingsOpen(true)} title="模型设置">
         <span>{model}</span>
         <em>{formatTokens(contextWindow)}</em>

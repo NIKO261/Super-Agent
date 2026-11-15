@@ -7,6 +7,8 @@ export type IdeSettings = Settings & {
   autoApply: boolean
   confirmTerminal: boolean
   folder: string | null
+  /** Display name. Empty means the folder's last path segment, or lumen. */
+  label: string
 }
 
 export type UiMessage = {
@@ -64,6 +66,7 @@ export const defaultSettings: IdeSettings = {
   autoApply: true,
   confirmTerminal: false,
   folder: null,
+  label: '',
 }
 
 export type Persisted = {

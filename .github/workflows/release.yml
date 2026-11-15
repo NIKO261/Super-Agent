@@ -30,13 +30,13 @@ jobs:
           Write-Host "No release named $tag yet."
           exit 0
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Enable long paths
         shell: pwsh
         run: git config --global core.longpaths true
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -77,7 +77,7 @@ jobs:
           }
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Super Agent ${{ github.ref_name }}
           body_path: .github/release-notes/${{ github.ref_name }}.md

@@ -30,6 +30,7 @@ describe('ax', () => {
     expect(AX_HELP.length).toBeLessThan(320)
     expect(AX_HELP).toContain('rp path')
     expect(AX_HELP).not.toContain('PowerShell prints')
+    expect(AX_HELP).not.toContain('<lines>')
   })
 
   it('lists and slices without decoration', async () => {
@@ -85,6 +86,17 @@ describe('ax', () => {
     const files = await runAx('ls **/*.test.js', io(workspace))
     expect(files.output).toContain('f tests/duration.test.js')
     expect(files.output).not.toContain('duration.js ')
+  })
+
+  it('searches past 200kb and says when a file was too large', async () => {
+    const workspace = new MemoryWorkspace({
+      'mid.txt': `${'x'.repeat(250_000)}NEEDLE`,
+      'huge.txt': `${'y'.repeat(1_000_001)}NEEDLE`,
+    })
+    const result = await runAx('rg NEEDLE', io(workspace))
+    expect(result.output).toContain('mid.txt:1:')
+    expect(result.output).not.toContain('huge.txt:1:')
+    expect(result.output).toContain('# skipped 1 large')
   })
 
   it('caps a long read', async () => {

@@ -16,6 +16,7 @@ describe('system prompt', () => {
     expect(prompt).toContain('rp')
     expect(prompt).toContain('Do not weaken or delete a test')
     expect(prompt).toContain('starts with !')
+    expect(prompt).toContain('No <lines> or </lines>')
   })
 
   it('stays short until the user is building UI', () => {

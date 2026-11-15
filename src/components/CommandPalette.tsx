@@ -38,6 +38,7 @@ export function CommandPalette() {
     { id: 'new', title: '新的 Agent 对话', hint: '', run: () => useIde.getState().newSession() },
     { id: 'undo', title: '撤销 Agent 的上一轮修改', hint: '', run: () => void useIde.getState().undoAgent() },
     { id: 'settings', title: '模型设置', hint: '', run: () => useIde.getState().setSettingsOpen(true) },
+    { id: 'new-project', title: '新建项目', hint: '', run: () => void useIde.getState().newProject() },
     { id: 'folder', title: '打开文件夹', hint: '', run: () => void useIde.getState().openFolder() },
     { id: 'reset', title: '重置示例项目 lumen', hint: '', run: () => void useIde.getState().resetSample() },
   ], [])

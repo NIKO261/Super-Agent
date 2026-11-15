@@ -24,17 +24,19 @@ stat path
 cd path | pwd
 mkdir path | rm path | mv a b | cp a b
 write path
-<lines>
+…text…
 .
 rp path
-<old>
+…old…
 ~
-<new>
+…new…
 .
-ps <powershell>
+ps powershell
 ```
 
-`rp` 的旧文本必须整段只出现一次。文件是 CRLF（Windows 常见）时，Agent 写的 LF 文本也能匹配，写回去仍是 CRLF；`write` 覆盖已有文件时同样保留它的换行风格。`ps` 才把剩下的那一行交给 PowerShell。Agent 的每次调用都从工作区根目录开始。
+`write` 和 `rp` 后面的行就是文件内容，单独一个 `.` 结束。`<lines>`、`</lines>` 不是语法。`rp` 的旧文本必须整段只出现一次。文件是 CRLF（Windows 常见）时，Agent 写的 LF 文本也能匹配，写回去仍是 CRLF；`write` 覆盖已有文件时同样保留它的换行风格。`ps` 才把剩下的那一行交给 PowerShell。Agent 的每次调用都从工作区根目录开始。
+
+标题栏、欢迎页和命令面板里都有「新建项目」和「打开文件夹」。新建项目会先选父文件夹再写名字，只创建一个空目录：同名文件夹已存在时不会覆盖，也不会把示例项目写进去。打开文件夹会换成那个目录，文件树、编辑器和终端（包括 PowerShell 的工作目录）一起跟着走。有未保存的修改，或 Agent 还在跑时，不会直接切走。浏览器预览里可以新建一个只存在内存中的项目；系统文件夹对话框只在 Windows 桌面版里出现。
 
 终端上方可以在 Ax 和 PowerShell 之间切换。浏览器预览里 PowerShell 不可用，Ax 仍然能改示例项目。
 
@@ -94,3 +96,4 @@ npm run desktop:build
 | Ctrl+` | 终端 |
 | Ctrl+S | 保存 |
 | Ctrl+Enter | 发送给 Agent |
+| 新建项目 / 打开文件夹 | 标题栏、欢迎页、命令面板 |

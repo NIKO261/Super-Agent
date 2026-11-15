@@ -1,13 +1,14 @@
 import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useIde } from '../model/store'
+import { workspaceTitle } from '../workspace/project'
 import type { DirEntry } from '../workspace/types'
 
 const emptyEntries: DirEntry[] = []
 
 export function Sidebar({ width }: { width: number }) {
   const composer = useIde((state) => state.composer)
-  const label = useIde((state) => state.settings.folder?.split(/[/\\]/).pop() || 'lumen')
+  const label = useIde((state) => workspaceTitle(state.settings))
   const [menu, setMenu] = useState<{ x: number; y: number; entry: DirEntry } | null>(null)
 
   useEffect(() => {

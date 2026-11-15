@@ -1,4 +1,5 @@
 import { baseName } from '../lib/paths'
+import { pickedFolder } from './project'
 import type { DirEntry, ExecResult, Workspace } from './types'
 
 export function isDesktop(): boolean {
@@ -52,6 +53,16 @@ export class DesktopWorkspace implements Workspace {
   exec(command: string, _signal: AbortSignal): Promise<ExecResult> {
     return invoke('workspace_exec', { cwd: this.root, command })
   }
+}
+
+export async function pickDirectory(title: string): Promise<string | null> {
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const picked = await open({ directory: true, multiple: false, title })
+  return pickedFolder(picked)
+}
+
+export async function createProjectFolder(parent: string, name: string): Promise<string> {
+  return invoke('workspace_create_project', { parent, name })
 }
 
 export async function prepareSample(files: Record<string, string>, force = false): Promise<string> {

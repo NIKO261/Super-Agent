@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { wantsFrontend } from '../agent/prompt'
+import { draftToSend } from '../model/draft'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { currentWorkspace } from '../workspace/active'
@@ -121,11 +122,12 @@ export function AgentPanel({ width }: { width: number }) {
         className="agent-compose"
         onSubmit={(event) => {
           event.preventDefault()
-          const value = text
-          setText('')
+          const draft = draftToSend(text, useIde.getState().running)
+          if (!draft.outgoing) return
+          setText(draft.next)
           setMentions([])
           setAt(null)
-          void useIde.getState().send(value, mentions, frontend ? 'frontend' : undefined)
+          void useIde.getState().send(draft.outgoing, mentions, frontend ? 'frontend' : undefined)
         }}
       >
         {(mentions.length > 0 || selection) && (
