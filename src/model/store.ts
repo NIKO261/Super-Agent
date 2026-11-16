@@ -57,7 +57,7 @@ type IdeState = {
   closeArmed: string | null
   composer: TreeComposer | null
   workspaceEpoch: number
-  leavePrompt: null | { paths: string[]; resolve: (choice: 'cancel' | 'discard') => void }
+  leavePrompt: null | { paths: string[]; reason: 'switch' | 'quit'; resolve: (choice: 'cancel' | 'discard') => void }
   projectPrompt: null | { parentLabel: string; value: string; error: string; resolve: (name: string | null) => void }
   boot: () => Promise<void>
   refreshDir: (dir: string) => Promise<void>
@@ -93,6 +93,8 @@ type IdeState = {
   newProject: () => Promise<void>
   resetSample: () => Promise<void>
   answerLeave: (choice: 'cancel' | 'discard') => void
+  askToLeave: (paths: string[], reason: 'switch' | 'quit') => Promise<'cancel' | 'discard'>
+  discardUnsaved: () => void
   setProjectName: (value: string) => void
   submitProjectName: () => void
   cancelProjectName: () => void
@@ -207,13 +209,26 @@ function schedulePersist() {
   if (persistTimer) window.clearTimeout(persistTimer)
   persistTimer = window.setTimeout(() => {
     persistTimer = 0
-    const state = useIde.getState()
-    const drafts: Record<string, string> = {}
-    for (const [path, buffer] of Object.entries(state.buffers)) {
-      if (buffer.content !== buffer.saved) drafts[path] = buffer.content
-    }
-    const memory = currentWorkspace()
-    const data: Persisted = {
+    writePersist()
+  }, 250)
+}
+
+function flushPersist() {
+  if (typeof window === 'undefined') return
+  if (persistTimer) window.clearTimeout(persistTimer)
+  persistTimer = 0
+  writePersist()
+}
+
+function writePersist() {
+  if (typeof window === 'undefined') return
+  const state = useIde.getState()
+  const drafts: Record<string, string> = {}
+  for (const [path, buffer] of Object.entries(state.buffers)) {
+    if (buffer.content !== buffer.saved) drafts[path] = buffer.content
+  }
+  const memory = currentWorkspace()
+  const data: Persisted = {
       version: 1,
       settings: state.settings,
       sessions: state.sessions.slice(-30).map(withoutEdits),
@@ -231,8 +246,7 @@ function schedulePersist() {
       terminalOpen: state.terminalOpen,
       wrap: state.wrap,
     }
-    savePersisted(data)
-  }, 250)
+  savePersisted(data)
 }
 
 function patchSession(id: string, recipe: (session: Session) => Session) {
@@ -669,6 +683,19 @@ export const useIde = create<IdeState>((set, get) => ({
     set({ leavePrompt: null })
     prompt.resolve(choice)
   },
+  askToLeave: (paths, reason) => new Promise((resolve) => {
+    set({ leavePrompt: { paths, reason, resolve } })
+  }),
+  discardUnsaved: () => {
+    set((state) => {
+      const buffers = { ...state.buffers }
+      for (const [path, buffer] of Object.entries(buffers)) {
+        if (buffer.content !== buffer.saved) buffers[path] = { ...buffer, content: buffer.saved }
+      }
+      return { buffers, externalToken: state.externalToken + 1, closeArmed: null }
+    })
+    flushPersist()
+  },
   setProjectName: (value) => set((state) => (state.projectPrompt ? { projectPrompt: { ...state.projectPrompt, value, error: '' } } : {})),
   submitProjectName: () => {
     const prompt = get().projectPrompt
@@ -771,9 +798,7 @@ function blockRunning(): boolean {
 async function confirmDiscard(): Promise<boolean> {
   const dirty = dirtyPaths(useIde.getState().buffers)
   if (switchGate({ running: false, dirty, choice: null }) === 'proceed') return true
-  const choice = await new Promise<'cancel' | 'discard'>((resolve) => {
-    useIde.setState({ leavePrompt: { paths: dirty, resolve } })
-  })
+  const choice = await useIde.getState().askToLeave(dirty, 'switch')
   useIde.setState({ leavePrompt: null })
   return switchGate({ running: false, dirty, choice }) === 'proceed'
 }

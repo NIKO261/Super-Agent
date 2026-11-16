@@ -1,4 +1,5 @@
 import { useIde } from '../model/store'
+import { leaveCopy, type LeaveReason } from '../window/close-guard'
 import { Button } from './ui/button'
 
 export function WorkspaceDialogs() {
@@ -7,19 +8,7 @@ export function WorkspaceDialogs() {
   if (!leave && !project) return null
   return (
     <div className="palette-backdrop">
-      {leave && (
-        <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="leave-title">
-          <h2 id="leave-title">这些文件还没保存</h2>
-          <p>换项目会丢掉下面的修改。可以留下继续编辑，或放弃修改再继续。</p>
-          <ul>
-            {leave.paths.map((path) => <li key={path}>{path}</li>)}
-          </ul>
-          <div className="sheet-actions">
-            <Button type="button" variant="outline" onClick={() => useIde.getState().answerLeave('cancel')}>留下</Button>
-            <Button type="button" onClick={() => useIde.getState().answerLeave('discard')}>放弃修改</Button>
-          </div>
-        </div>
-      )}
+      {leave && <LeaveSheet paths={leave.paths} reason={leave.reason} />}
       {project && (
         <form
           className="sheet"
@@ -49,6 +38,23 @@ export function WorkspaceDialogs() {
           </div>
         </form>
       )}
+    </div>
+  )
+}
+
+function LeaveSheet({ paths, reason }: { paths: string[]; reason: LeaveReason }) {
+  const copy = leaveCopy(reason)
+  return (
+    <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="leave-title">
+      <h2 id="leave-title">{copy.title}</h2>
+      <p>{copy.body}</p>
+      <ul>
+        {paths.map((path) => <li key={path}>{path}</li>)}
+      </ul>
+      <div className="sheet-actions">
+        <Button type="button" variant="outline" onClick={() => useIde.getState().answerLeave('cancel')}>留下</Button>
+        <Button type="button" onClick={() => useIde.getState().answerLeave('discard')}>{copy.confirm}</Button>
+      </div>
     </div>
   )
 }

@@ -1,0 +1,97 @@
+import { describe, expect, it } from 'vitest'
+import { closeGuardDecision, installCloseGuard, leaveCopy } from './close-guard'
+
+describe('leave copy', () => {
+  it('uses different words for quitting and for switching projects', () => {
+    expect(leaveCopy('quit').confirm).toBe('放弃并退出')
+    expect(leaveCopy('quit').title).toContain('退出')
+    expect(leaveCopy('switch').confirm).toBe('放弃修改')
+  })
+})
+
+describe('close guard', () => {
+  it('closes immediately when nothing is dirty', () => {
+    expect(closeGuardDecision([], null)).toBe('close')
+  })
+
+  it('stays open until the user discards', () => {
+    expect(closeGuardDecision(['a.js'], null)).toBe('ask')
+    expect(closeGuardDecision(['a.js'], 'cancel')).toBe('stay')
+    expect(closeGuardDecision(['a.js'], 'discard')).toBe('close')
+  })
+
+  it('does not install a listener outside the desktop app', async () => {
+    let listened = false
+    await installCloseGuard({
+      isDesktop: false,
+      dirtyPaths: () => ['a.js'],
+      ask: async () => 'discard',
+      discard: () => undefined,
+      close: async () => undefined,
+      listen: async () => {
+        listened = true
+        return () => undefined
+      },
+    })
+    expect(listened).toBe(false)
+  })
+
+  it('asks once, drops the edits, then lets the window close', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    const prevented: number[] = []
+    let discarded = 0
+    let closes = 0
+    let release: (choice: 'cancel' | 'discard') => void = () => undefined
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => ['src/a.js'],
+      ask: () => new Promise((resolve) => {
+        release = resolve
+      }),
+      discard: () => {
+        discarded += 1
+      },
+      close: async () => {
+        closes += 1
+        await handler({ preventDefault: () => prevented.push(3) })
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    const first = handler({ preventDefault: () => prevented.push(1) })
+    const second = handler({ preventDefault: () => prevented.push(2) })
+    expect(prevented).toEqual([1, 2])
+    release('discard')
+    await first
+    await second
+    expect(discarded).toBe(1)
+    expect(closes).toBe(1)
+    expect(prevented).toEqual([1, 2])
+  })
+
+  it('keeps the window open when the user stays', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    let closed = false
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => ['a.js'],
+      ask: async () => 'cancel',
+      discard: () => undefined,
+      close: async () => {
+        closed = true
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    let prevented = false
+    await handler({ preventDefault: () => {
+      prevented = true
+    } })
+    expect(prevented).toBe(true)
+    expect(closed).toBe(false)
+  })
+})

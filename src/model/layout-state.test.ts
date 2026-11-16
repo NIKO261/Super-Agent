@@ -66,4 +66,15 @@ describe('layout and the open file', () => {
     expect(useIde.getState().status).toContain('运行')
     useIde.setState({ running: false, status: '' })
   })
+
+  it('forgets unsaved text when the user discards it to quit', () => {
+    useIde.setState({
+      buffers: { 'a.js': { content: 'dirty', saved: 'clean' } },
+      closeArmed: 'a.js',
+      externalToken: 1,
+    })
+    useIde.getState().discardUnsaved()
+    expect(useIde.getState().buffers['a.js']).toEqual({ content: 'clean', saved: 'clean' })
+    expect(useIde.getState().closeArmed).toBeNull()
+  })
 })

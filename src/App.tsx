@@ -10,6 +10,9 @@ import { TitleBar } from './components/TitleBar'
 import { WorkspaceDialogs } from './components/WorkspaceDialogs'
 import { fitPanes } from './layout/panes'
 import { useIde } from './model/store'
+import { isDesktop } from './workspace/desktop'
+import { dirtyPaths } from './workspace/project'
+import { installCloseGuard } from './window/close-guard'
 
 export default function App() {
   const sidebarOpen = useIde((state) => state.sidebarOpen)
@@ -31,6 +34,35 @@ export default function App() {
 
   useEffect(() => {
     void useIde.getState().boot()
+  }, [])
+
+  useEffect(() => {
+    let stop: () => void = () => undefined
+    let dead = false
+    void installCloseGuard({
+      isDesktop: isDesktop(),
+      dirtyPaths: () => dirtyPaths(useIde.getState().buffers),
+      ask: (paths) => useIde.getState().askToLeave(paths, 'quit'),
+      discard: () => {
+        useIde.getState().stop()
+        useIde.getState().discardUnsaved()
+      },
+      close: async () => {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window')
+        await getCurrentWindow().close()
+      },
+      listen: async (handler) => {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window')
+        return getCurrentWindow().onCloseRequested(handler)
+      },
+    }).then((unlisten) => {
+      if (dead) unlisten()
+      else stop = unlisten
+    })
+    return () => {
+      dead = true
+      stop()
+    }
   }, [])
 
   useEffect(() => {
