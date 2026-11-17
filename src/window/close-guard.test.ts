@@ -1,11 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { closeGuardDecision, installCloseGuard, leaveCopy } from './close-guard'
+import { closeGuardDecision, installCloseGuard, leaveActions, leaveCopy } from './close-guard'
 
 describe('leave copy', () => {
   it('uses different words for quitting and for switching projects', () => {
     expect(leaveCopy('quit').confirm).toBe('放弃并退出')
+    expect(leaveCopy('quit').save).toBe('保存并退出')
     expect(leaveCopy('quit').title).toContain('退出')
     expect(leaveCopy('switch').confirm).toBe('放弃修改')
+    expect(leaveCopy('switch').save).toBe('保存后继续')
+  })
+
+  it('puts save last as the primary action', () => {
+    const quit = leaveActions('quit')
+    const switching = leaveActions('switch')
+    expect(quit.map((action) => action.label)).toEqual(['留下', '放弃并退出', '保存并退出'])
+    expect(quit.map((action) => action.choice)).toEqual(['cancel', 'discard', 'save'])
+    expect(quit.find((action) => action.primary)?.choice).toBe('save')
+    expect(switching.map((action) => action.label)).toEqual(['留下', '放弃修改', '保存后继续'])
+    expect(switching.find((action) => action.choice === 'save')?.primary).toBe(true)
   })
 })
 
@@ -18,6 +30,13 @@ describe('close guard', () => {
     expect(closeGuardDecision(['a.js'], null)).toBe('ask')
     expect(closeGuardDecision(['a.js'], 'cancel')).toBe('stay')
     expect(closeGuardDecision(['a.js'], 'discard')).toBe('close')
+  })
+
+  it('closes after a successful save and stays when the save fails or is cancelled', () => {
+    expect(closeGuardDecision(['a.js'], 'save', true)).toBe('close')
+    expect(closeGuardDecision(['a.js'], 'save', false)).toBe('stay')
+    expect(closeGuardDecision(['a.js'], 'save', null)).toBe('stay')
+    expect(closeGuardDecision(['a.js'], 'save')).toBe('stay')
   })
 
   it('does not install a listener outside the desktop app', async () => {
@@ -103,6 +122,91 @@ describe('close guard', () => {
     expect(prevented).toBe(true)
     expect(closed).toBe(false)
     expect(released).toBe(false)
+  })
+
+  it('saves and then closes without discarding the edits', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    const order: string[] = []
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => ['src/a.js'],
+      ask: async () => 'save',
+      discard: () => order.push('discard'),
+      save: async () => {
+        order.push('save')
+        return true
+      },
+      shutdown: async () => {
+        order.push('shutdown')
+      },
+      close: async () => {
+        order.push('close')
+        await handler({ preventDefault: () => order.push('reenter') })
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    await handler({ preventDefault: () => order.push('prevent') })
+    expect(order).toEqual(['prevent', 'save', 'shutdown', 'close'])
+  })
+
+  it('stays open when the save fails', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    let discarded = false
+    let released = false
+    let closed = false
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => ['a.js'],
+      ask: async () => 'save',
+      discard: () => {
+        discarded = true
+      },
+      save: async () => false,
+      shutdown: async () => {
+        released = true
+      },
+      close: async () => {
+        closed = true
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    let prevented = false
+    await handler({ preventDefault: () => {
+      prevented = true
+    } })
+    expect(prevented).toBe(true)
+    expect(discarded).toBe(false)
+    expect(released).toBe(false)
+    expect(closed).toBe(false)
+  })
+
+  it('stays open when saving throws', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    let closed = false
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => ['a.js'],
+      ask: async () => 'save',
+      discard: () => undefined,
+      save: async () => {
+        throw new Error('disk full')
+      },
+      close: async () => {
+        closed = true
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    await handler({ preventDefault: () => undefined })
+    expect(closed).toBe(false)
   })
 
   it('kills exec and the pty when a clean window closes', async () => {

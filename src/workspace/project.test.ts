@@ -39,6 +39,9 @@ describe('leaving a workspace', () => {
     expect(switchGate({ running: false, dirty: ['src/a.js'], choice: null })).toBe('ask')
     expect(switchGate({ running: false, dirty: ['src/a.js'], choice: 'cancel' })).toBe('cancel')
     expect(switchGate({ running: false, dirty: ['src/a.js'], choice: 'discard' })).toBe('proceed')
+    expect(switchGate({ running: false, dirty: ['src/a.js'], choice: 'save', saved: true })).toBe('proceed')
+    expect(switchGate({ running: false, dirty: ['src/a.js'], choice: 'save', saved: false })).toBe('cancel')
+    expect(switchGate({ running: false, dirty: ['src/a.js'], choice: 'save' })).toBe('cancel')
     expect(switchGate({ running: false, dirty: [], choice: null })).toBe('proceed')
   })
 

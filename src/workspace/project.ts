@@ -1,5 +1,6 @@
 import type { EditRecord } from '../ax/run'
 import type { BufferState, SelectionState, TreeComposer } from '../model/types'
+import type { LeaveChoice } from '../window/close-guard'
 import type { DirEntry } from './types'
 
 const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
@@ -44,11 +45,12 @@ export function dirtyPaths(buffers: Record<string, BufferState>): string[] {
 
 export type SwitchGate = 'running' | 'ask' | 'cancel' | 'proceed'
 
-/** Unsaved buffers and a running agent block a workspace change until the user decides. */
-export function switchGate(input: { running: boolean; dirty: string[]; choice: 'cancel' | 'discard' | null }): SwitchGate {
+/** Unsaved buffers and a running agent block a workspace change until the user decides. A failed save does not proceed. */
+export function switchGate(input: { running: boolean; dirty: string[]; choice: LeaveChoice | null; saved?: boolean }): SwitchGate {
   if (input.running) return 'running'
   if (input.dirty.length === 0) return 'proceed'
   if (input.choice === 'discard') return 'proceed'
+  if (input.choice === 'save') return input.saved ? 'proceed' : 'cancel'
   if (input.choice === 'cancel') return 'cancel'
   return 'ask'
 }

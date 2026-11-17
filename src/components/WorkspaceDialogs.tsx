@@ -1,5 +1,5 @@
 import { useIde } from '../model/store'
-import { leaveCopy, type LeaveReason } from '../window/close-guard'
+import { leaveActions, leaveCopy, type LeaveChoice, type LeaveReason } from '../window/close-guard'
 import { Button } from './ui/button'
 
 export function WorkspaceDialogs() {
@@ -8,7 +8,13 @@ export function WorkspaceDialogs() {
   if (!leave && !project) return null
   return (
     <div className="palette-backdrop">
-      {leave && <LeaveSheet paths={leave.paths} reason={leave.reason} />}
+      {leave && (
+        <LeaveSheet
+          paths={leave.paths}
+          reason={leave.reason}
+          onLeave={(choice) => useIde.getState().answerLeave(choice)}
+        />
+      )}
       {project && (
         <form
           className="sheet"
@@ -42,7 +48,7 @@ export function WorkspaceDialogs() {
   )
 }
 
-function LeaveSheet({ paths, reason }: { paths: string[]; reason: LeaveReason }) {
+export function LeaveSheet({ paths, reason, onLeave }: { paths: string[]; reason: LeaveReason; onLeave: (choice: LeaveChoice) => void }) {
   const copy = leaveCopy(reason)
   return (
     <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="leave-title">
@@ -52,8 +58,16 @@ function LeaveSheet({ paths, reason }: { paths: string[]; reason: LeaveReason })
         {paths.map((path) => <li key={path}>{path}</li>)}
       </ul>
       <div className="sheet-actions">
-        <Button type="button" variant="outline" onClick={() => useIde.getState().answerLeave('cancel')}>留下</Button>
-        <Button type="button" onClick={() => useIde.getState().answerLeave('discard')}>{copy.confirm}</Button>
+        {leaveActions(reason).map((action) => (
+          <Button
+            key={action.choice}
+            type="button"
+            variant={action.primary ? 'default' : 'outline'}
+            onClick={() => onLeave(action.choice)}
+          >
+            {action.label}
+          </Button>
+        ))}
       </div>
     </div>
   )
