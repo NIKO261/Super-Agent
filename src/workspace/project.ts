@@ -62,7 +62,6 @@ export function freshEditorState(): {
   undo: EditRecord[][]
   selection: SelectionState | null
   diff: null
-  closeArmed: null
   composer: TreeComposer | null
   entries: Record<string, DirEntry[]>
   expanded: Record<string, boolean>
@@ -74,7 +73,6 @@ export function freshEditorState(): {
     undo: [],
     selection: null,
     diff: null,
-    closeArmed: null,
     composer: null,
     entries: {},
     expanded: { '': true },

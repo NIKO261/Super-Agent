@@ -72,12 +72,11 @@ describe('layout and the open file', () => {
   it('forgets unsaved text when the user discards it to quit', () => {
     useIde.setState({
       buffers: { 'a.js': { content: 'dirty', saved: 'clean' } },
-      closeArmed: 'a.js',
       externalToken: 1,
     })
     useIde.getState().discardUnsaved()
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'clean', saved: 'clean' })
-    expect(useIde.getState().closeArmed).toBeNull()
+    expect(useIde.getState().externalToken).toBe(2)
   })
 
   it('saves every dirty file and then continues', async () => {
