@@ -9,7 +9,7 @@ import { TerminalPane } from './components/TerminalPane'
 import { TitleBar } from './components/TitleBar'
 import { WorkspaceDialogs } from './components/WorkspaceDialogs'
 import { fitPanes } from './layout/panes'
-import { useIde } from './model/store'
+import { flushPersistedState, useIde } from './model/store'
 import { cancelAllExec, isDesktop, ptyKill, releaseDesktopProcesses } from './workspace/desktop'
 import { dirtyPaths } from './workspace/project'
 import { installCloseGuard } from './window/close-guard'
@@ -54,6 +54,9 @@ export default function App() {
           killPty: () => ptyKill(),
         }),
       close: async () => {
+        // Last keystrokes sit behind a 250ms debounce. Write them before the webview goes away.
+        // Discard has already put dirty buffers back, so this flush does not resurrect them.
+        flushPersistedState()
         const { getCurrentWindow } = await import('@tauri-apps/api/window')
         await getCurrentWindow().close()
       },

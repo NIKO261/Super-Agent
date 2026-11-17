@@ -220,6 +220,56 @@ function flushPersist() {
   writePersist()
 }
 
+/** Write now. The 250ms debounce would otherwise drop the last keystrokes on close or hide. */
+export function flushPersistedState() {
+  flushPersist()
+}
+
+let persistWindow: unknown = null
+
+function bindUnloadPersist() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  if (persistWindow === window) return
+  persistWindow = window
+  window.addEventListener('pagehide', flushPersist)
+  document.addEventListener('visibilitychange', flushWhenHidden)
+}
+
+function flushWhenHidden() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') return
+  flushPersist()
+}
+
+/**
+ * Lay each draft over the file's saved text.
+ * A path that cannot be read is skipped so one missing file does not drop the rest.
+ */
+export function applyDrafts(
+  buffers: Record<string, BufferState>,
+  drafts: Record<string, string>,
+  baseline: ReadonlyMap<string, string>,
+): { buffers: Record<string, BufferState>; loaded: string[]; missing: string[] } {
+  const next: Record<string, BufferState> = { ...buffers }
+  const loaded: string[] = []
+  const missing: string[] = []
+  for (const [path, content] of Object.entries(drafts)) {
+    const saved = baseline.get(path)
+    if (saved === undefined) {
+      missing.push(path)
+      continue
+    }
+    next[path] = { content, saved }
+    loaded.push(path)
+  }
+  return { buffers: next, loaded, missing }
+}
+
+async function activePathAfterDrafts(previous: string | null, tabs: string[], fallback: string | null): Promise<string | null> {
+  if (!previous || !tabs.includes(previous)) return fallback
+  const readable = await currentWorkspace().read(previous).then(() => true, () => false)
+  return readable ? previous : fallback
+}
+
 function writePersist() {
   if (typeof window === 'undefined') return
   const state = useIde.getState()
@@ -335,24 +385,39 @@ export const useIde = create<IdeState>((set, get) => ({
     }
     const drafts = saved?.drafts ?? {}
     const openTabs = get().tabs
-    const currentPath = get().activePath
-    const active = currentPath && openTabs.includes(currentPath) ? currentPath : null
+    const previousActive = get().activePath
+    const active = previousActive && openTabs.includes(previousActive) ? previousActive : null
     if (active) await get().openPath(active)
     else if (openTabs.length) await get().openPath(openTabs[openTabs.length - 1]!)
-    else {
+    else if (Object.keys(drafts).length === 0) {
       const first = await currentWorkspace().read('src/duration.js').then(() => 'src/duration.js').catch(() => '')
       if (first) await get().openPath(first)
     }
+    // Inactive tabs have no buffer yet. Read every draft so a later click cannot replace it with the saved file.
     if (Object.keys(drafts).length) {
-      set((state) => {
-        const buffers = { ...state.buffers }
-        for (const [path, content] of Object.entries(drafts)) {
-          if (buffers[path]) buffers[path] = { ...buffers[path], content }
-        }
-        return { buffers, externalToken: state.externalToken + 1 }
-      })
+      const baseline = new Map<string, string>()
+      const workspace = currentWorkspace()
+      for (const path of Object.keys(drafts)) {
+        const disk = await workspace.read(path).catch(() => undefined)
+        if (disk !== undefined) baseline.set(path, disk)
+      }
+      const restored = applyDrafts(get().buffers, drafts, baseline)
+      let tabs = get().tabs
+      for (const path of restored.loaded) {
+        if (!tabs.includes(path)) tabs = [...tabs, path]
+      }
+      const activePath = await activePathAfterDrafts(previousActive, openTabs, get().activePath)
+      set((state) => ({
+        buffers: restored.buffers,
+        tabs,
+        activePath,
+        externalToken: restored.loaded.length ? state.externalToken + 1 : state.externalToken,
+      }))
+      if (restored.missing.length) get().setStatus(`未恢复 ${restored.missing.join('、')}，文件已经不在`)
     }
     set((state) => ({ workspaceEpoch: state.workspaceEpoch + 1 }))
+    bindUnloadPersist()
+    flushPersist()
   },
   refreshDir: async (dir) => {
     try {
