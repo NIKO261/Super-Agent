@@ -13,6 +13,7 @@ import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/
 import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
 import { MemoryWorkspace } from '../workspace/memory'
 import { dirtyPaths, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
+import type { LeaveChoice, LeaveReason } from '../window/close-guard'
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
 import { loadPersisted, savePersisted } from './persist'
@@ -57,7 +58,7 @@ type IdeState = {
   closeArmed: string | null
   composer: TreeComposer | null
   workspaceEpoch: number
-  leavePrompt: null | { paths: string[]; reason: 'switch' | 'quit'; resolve: (choice: 'cancel' | 'discard') => void }
+  leavePrompt: null | { paths: string[]; reason: LeaveReason; resolve: (choice: LeaveChoice) => void }
   projectPrompt: null | { parentLabel: string; value: string; error: string; resolve: (name: string | null) => void }
   boot: () => Promise<void>
   refreshDir: (dir: string) => Promise<void>
@@ -65,6 +66,7 @@ type IdeState = {
   openPath: (path: string) => Promise<void>
   closeTab: (path: string) => void
   save: () => Promise<void>
+  saveAll: () => Promise<boolean>
   onUserEdit: (path: string, content: string) => void
   setCursor: (line: number, column: number) => void
   setSelection: (selection: SelectionState | null) => void
@@ -92,8 +94,8 @@ type IdeState = {
   openFolder: () => Promise<void>
   newProject: () => Promise<void>
   resetSample: () => Promise<void>
-  answerLeave: (choice: 'cancel' | 'discard') => void
-  askToLeave: (paths: string[], reason: 'switch' | 'quit') => Promise<'cancel' | 'discard'>
+  answerLeave: (choice: LeaveChoice) => void
+  askToLeave: (paths: string[], reason: LeaveReason) => Promise<LeaveChoice>
   discardUnsaved: () => void
   setProjectName: (value: string) => void
   submitProjectName: () => void
@@ -473,19 +475,29 @@ export const useIde = create<IdeState>((set, get) => ({
     const path = get().activePath
     const buffer = path ? get().buffers[path] : undefined
     if (!path || !buffer) return
-    try {
-      await currentWorkspace().write(path, buffer.content)
-    } catch (error) {
-      get().setStatus(error instanceof Error ? `没保存成功：${error.message}` : '没保存成功')
+    const result = await writeBufferSnapshot(path, buffer.content)
+    if (!result.ok) {
+      get().setStatus(result.error instanceof Error ? `没保存成功：${result.error.message}` : '没保存成功')
       return
     }
-    // The user may have kept typing while the write was in flight, so only mark what was written as saved.
-    set((state) => {
-      const latest = state.buffers[path]
-      return latest ? { buffers: { ...state.buffers, [path]: { ...latest, saved: buffer.content } } } : {}
-    })
     get().setStatus('已保存')
     schedulePersist()
+  },
+  saveAll: async () => {
+    const paths = dirtyPaths(get().buffers)
+    for (const path of paths) {
+      const buffer = get().buffers[path]
+      if (!buffer || buffer.content === buffer.saved) continue
+      const result = await writeBufferSnapshot(path, buffer.content)
+      if (!result.ok) {
+        get().setStatus(leaveSaveStatus(result.error, path))
+        schedulePersist()
+        return false
+      }
+    }
+    schedulePersist()
+    get().setStatus('已保存')
+    return true
   },
   onUserEdit: (path, content) => {
     const buffer = get().buffers[path]
@@ -865,7 +877,33 @@ async function confirmDiscard(): Promise<boolean> {
   if (switchGate({ running: false, dirty, choice: null }) === 'proceed') return true
   const choice = await useIde.getState().askToLeave(dirty, 'switch')
   useIde.setState({ leavePrompt: null })
+  if (choice === 'save') {
+    const saved = await useIde.getState().saveAll()
+    return switchGate({ running: false, dirty, choice, saved }) === 'proceed'
+  }
   return switchGate({ running: false, dirty, choice }) === 'proceed'
+}
+
+type SnapshotWrite = { ok: true } | { ok: false; error: unknown }
+
+/** Write one snapshot. Later keystrokes stay dirty, matching save(). */
+async function writeBufferSnapshot(path: string, snapshot: string): Promise<SnapshotWrite> {
+  try {
+    await currentWorkspace().write(path, snapshot)
+  } catch (error) {
+    return { ok: false, error }
+  }
+  // The user may have kept typing while the write was in flight, so only mark what was written as saved.
+  useIde.setState((state) => {
+    const latest = state.buffers[path]
+    return latest ? { buffers: { ...state.buffers, [path]: { ...latest, saved: snapshot } } } : {}
+  })
+  return { ok: true }
+}
+
+function leaveSaveStatus(error: unknown, path: string): string {
+  const detail = error instanceof Error ? error.message : ''
+  return detail ? `没保存成功：${path}，${detail}。修改还在。` : `没保存成功：${path}。修改还在。`
 }
 
 function askProjectName(parentLabel: string, error: string): Promise<string | null> {

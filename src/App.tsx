@@ -47,6 +47,7 @@ export default function App() {
         useIde.getState().stop()
         useIde.getState().discardUnsaved()
       },
+      save: () => useIde.getState().saveAll(),
       shutdown: () =>
         releaseDesktopProcesses({
           stop: () => useIde.getState().stop(),
@@ -56,6 +57,7 @@ export default function App() {
       close: async () => {
         // Last keystrokes sit behind a 250ms debounce. Write them before the webview goes away.
         // Discard has already put dirty buffers back, so this flush does not resurrect them.
+        // Save has written that snapshot; keystrokes that landed during the write stay drafts.
         flushPersistedState()
         const { getCurrentWindow } = await import('@tauri-apps/api/window')
         await getCurrentWindow().close()
