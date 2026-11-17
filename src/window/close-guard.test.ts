@@ -13,11 +13,28 @@ describe('leave copy', () => {
   it('puts save last as the primary action', () => {
     const quit = leaveActions('quit')
     const switching = leaveActions('switch')
+    const tab = leaveActions('tab')
     expect(quit.map((action) => action.label)).toEqual(['留下', '放弃并退出', '保存并退出'])
     expect(quit.map((action) => action.choice)).toEqual(['cancel', 'discard', 'save'])
     expect(quit.find((action) => action.primary)?.choice).toBe('save')
     expect(switching.map((action) => action.label)).toEqual(['留下', '放弃修改', '保存后继续'])
     expect(switching.find((action) => action.choice === 'save')?.primary).toBe(true)
+    expect(tab.map((action) => action.label)).toEqual(['留下', '放弃修改', '保存并关闭'])
+    expect(tab.map((action) => action.choice)).toEqual(['cancel', 'discard', 'save'])
+    expect(tab.find((action) => action.primary)?.choice).toBe('save')
+  })
+
+  it('talks about closing this file, not quitting or switching projects', () => {
+    const copy = leaveCopy('tab')
+    expect(copy.title).toBe('这个文件还没保存')
+    expect(copy.body).toContain('保存后关闭')
+    expect(copy.body).toContain('留下继续编辑')
+    expect(copy.body).toContain('放弃')
+    expect(copy.title).not.toContain('退出')
+    expect(copy.body).not.toContain('退出')
+    expect(copy.body).not.toContain('换项目')
+    expect(copy.confirm).toBe('放弃修改')
+    expect(copy.save).toBe('保存并关闭')
   })
 })
 

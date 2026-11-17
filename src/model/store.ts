@@ -13,7 +13,7 @@ import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/
 import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
 import { MemoryWorkspace } from '../workspace/memory'
 import { dirtyPaths, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
-import type { LeaveChoice, LeaveReason } from '../window/close-guard'
+import { closeGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
 import { loadPersisted, savePersisted } from './persist'
@@ -55,7 +55,6 @@ type IdeState = {
   diff: { path: string; before: string; after: string } | null
   pendingPs: PendingCommand | null
   undo: UndoBatch[]
-  closeArmed: string | null
   composer: TreeComposer | null
   workspaceEpoch: number
   leavePrompt: null | { paths: string[]; reason: LeaveReason; resolve: (choice: LeaveChoice) => void }
@@ -64,7 +63,7 @@ type IdeState = {
   refreshDir: (dir: string) => Promise<void>
   toggleDir: (dir: string) => Promise<void>
   openPath: (path: string) => Promise<void>
-  closeTab: (path: string) => void
+  closeTab: (path: string) => Promise<void>
   save: () => Promise<void>
   saveAll: () => Promise<boolean>
   onUserEdit: (path: string, content: string) => void
@@ -114,6 +113,8 @@ type IdeState = {
 
 let inflight: AbortController | null = null
 let persistTimer = 0
+/** One dirty-tab prompt at a time. A second close while it is open, or while its save is still writing, must not discard. */
+const tabCloseInflight = new Set<string>()
 
 function session(): Session {
   return { id: crypto.randomUUID(), title: '新对话', messages: [], transcript: [], updatedAt: Date.now() }
@@ -341,7 +342,6 @@ export const useIde = create<IdeState>((set, get) => ({
   diff: null,
   pendingPs: null,
   undo: [],
-  closeArmed: null,
   composer: null,
   workspaceEpoch: 0,
   leavePrompt: null,
@@ -455,21 +455,43 @@ export const useIde = create<IdeState>((set, get) => ({
       get().setStatus(`打不开 ${path}`)
     }
   },
-  closeTab: (path) => {
+  closeTab: async (path) => {
     const buffer = get().buffers[path]
-    if (buffer && buffer.content !== buffer.saved && get().closeArmed !== path) {
-      set({ closeArmed: path })
-      get().setStatus('未保存。再关一次会丢弃修改')
+    if (!buffer || buffer.content === buffer.saved) {
+      removeOpenTab(path)
+      schedulePersist()
       return
     }
-    set((state) => {
-      const tabs = state.tabs.filter((item) => item !== path)
-      const buffers = { ...state.buffers }
-      delete buffers[path]
-      const activePath = state.activePath === path ? (tabs[tabs.length - 1] ?? null) : state.activePath
-      return { tabs, buffers, activePath, closeArmed: null }
-    })
-    schedulePersist()
+    // A quit, project switch, or another tab close already owns the sheet. Do not stack a second one.
+    if (get().leavePrompt || tabCloseInflight.has(path)) return
+    tabCloseInflight.add(path)
+    try {
+      const choice = await get().askToLeave([path], 'tab')
+      if (choice === 'save') {
+        const current = get().buffers[path]
+        if (!current) return
+        const result = await writeBufferSnapshot(path, current.content)
+        if (!result.ok) {
+          get().setStatus(leaveSaveStatus(result.error, path))
+          schedulePersist()
+          return
+        }
+        get().setStatus('已保存')
+        const latest = get().buffers[path]
+        const clean = Boolean(latest && latest.content === latest.saved)
+        if (closeGuardDecision([path], choice, clean) !== 'close') {
+          schedulePersist()
+          return
+        }
+      } else if (closeGuardDecision([path], choice) !== 'close') {
+        return
+      }
+      removeOpenTab(path)
+      // Write immediately so a restart cannot bring this closed file's draft back.
+      flushPersist()
+    } finally {
+      tabCloseInflight.delete(path)
+    }
   },
   save: async () => {
     const path = get().activePath
@@ -502,7 +524,7 @@ export const useIde = create<IdeState>((set, get) => ({
   onUserEdit: (path, content) => {
     const buffer = get().buffers[path]
     if (!buffer || buffer.content === content) return
-    set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, content } }, closeArmed: null }))
+    set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, content } } }))
     schedulePersist()
   },
   setCursor: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
@@ -769,7 +791,7 @@ export const useIde = create<IdeState>((set, get) => ({
       for (const [path, buffer] of Object.entries(buffers)) {
         if (buffer.content !== buffer.saved) buffers[path] = { ...buffer, content: buffer.saved }
       }
-      return { buffers, externalToken: state.externalToken + 1, closeArmed: null }
+      return { buffers, externalToken: state.externalToken + 1 }
     })
     flushPersist()
   },
@@ -870,6 +892,17 @@ function blockRunning(): boolean {
   if (!useIde.getState().running) return false
   useIde.getState().setStatus('Agent 还在运行，先停掉再换项目')
   return true
+}
+
+function removeOpenTab(path: string) {
+  useIde.setState((state) => {
+    const tabs = state.tabs.filter((item) => item !== path)
+    if (tabs.length === state.tabs.length && !state.buffers[path]) return {}
+    const buffers = { ...state.buffers }
+    delete buffers[path]
+    const activePath = state.activePath === path ? (tabs[tabs.length - 1] ?? null) : state.activePath
+    return { tabs, buffers, activePath }
+  })
 }
 
 async function confirmDiscard(): Promise<boolean> {

@@ -99,7 +99,6 @@ afterEach(() => {
     buffers: {},
     status: '',
     running: false,
-    closeArmed: null,
     leavePrompt: null,
     projectPrompt: null,
   })

@@ -7,6 +7,7 @@ describe('leave dialog', () => {
   it('exposes save for quitting and for switching projects', () => {
     expect(labels('quit')).toEqual(['留下', '放弃并退出', '保存并退出'])
     expect(labels('switch')).toEqual(['留下', '放弃修改', '保存后继续'])
+    expect(labels('tab')).toEqual(['留下', '放弃修改', '保存并关闭'])
     let choice: LeaveChoice | null = null
     const save = buttons(LeaveSheet({ paths: ['src/a.js'], reason: 'quit', onLeave: (value) => {
       choice = value

@@ -1,4 +1,4 @@
-export type LeaveReason = 'switch' | 'quit'
+export type LeaveReason = 'switch' | 'quit' | 'tab'
 export type LeaveChoice = 'cancel' | 'discard' | 'save'
 
 export function leaveCopy(reason: LeaveReason): { title: string; body: string; confirm: string; save: string } {
@@ -8,6 +8,14 @@ export function leaveCopy(reason: LeaveReason): { title: string; body: string; c
       body: '可以保存后退出，留下继续编辑，或放弃这些修改。',
       confirm: '放弃并退出',
       save: '保存并退出',
+    }
+  }
+  if (reason === 'tab') {
+    return {
+      title: '这个文件还没保存',
+      body: '可以保存后关闭，留下继续编辑，或放弃这些修改。',
+      confirm: '放弃修改',
+      save: '保存并关闭',
     }
   }
   return {
