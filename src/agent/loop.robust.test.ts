@@ -51,6 +51,59 @@ describe('agent loop robustness', () => {
     expect(result.edits).toHaveLength(1)
   })
 
+  it('kills an in-flight ps when the user stops and does not start the next tool', async () => {
+    const workspace = new MemoryWorkspace({})
+    const controller = new AbortController()
+    const commands: string[] = []
+    const two = [
+      sse({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'a', function: { name: 'ax', arguments: JSON.stringify({ script: 'ps sleep 30' }) } },
+                { index: 1, id: 'b', function: { name: 'ax', arguments: JSON.stringify({ script: 'write x.txt\n1\n.' }) } },
+              ],
+            },
+          },
+        ],
+      }),
+      'data: [DONE]\n\n',
+    ]
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse(two))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: 'go',
+      signal: controller.signal,
+      io: {
+        ...ioFor(workspace),
+        exec: (command, signal) => {
+          commands.push(command)
+          return new Promise((resolve) => {
+            const finish = () => resolve({ code: 1, output: 'aborted' })
+            if (signal.aborted) {
+              finish()
+              return
+            }
+            signal.addEventListener('abort', finish, { once: true })
+            controller.abort()
+          })
+        },
+      },
+      onUpdate: () => undefined,
+    })
+    expect(commands).toEqual(['sleep 30'])
+    expect(result.stopped).toBe('aborted')
+    expect(result.tools[0]?.output).toContain('aborted')
+    expect(result.tools[0]?.status).toBe('error')
+    expect(result.tools[1]?.status).toBe('error')
+    expect(result.tools[1]?.output).toContain('aborted')
+    await expect(workspace.read('x.txt')).rejects.toThrow()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('answers every tool call even if the user stops between two calls', async () => {
     const workspace = new MemoryWorkspace({})
     const controller = new AbortController()

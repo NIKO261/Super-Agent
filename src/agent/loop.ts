@@ -87,7 +87,7 @@ export async function runTurn(options: {
           view.output = '! aborted'
           view.status = 'error'
         } else {
-          const outcome = await runCall(call, options.io)
+          const outcome = await runCall(call, options.io, options.signal)
           view.output = outcome.output
           view.status = outcome.ok ? 'ok' : 'error'
           if (outcome.edits.length) view.edits = outcome.edits
@@ -113,12 +113,12 @@ export async function runTurn(options: {
   return result()
 }
 
-async function runCall(call: OaiToolCall, io: AxIo): Promise<AxRun> {
+async function runCall(call: OaiToolCall, io: AxIo, signal: AbortSignal): Promise<AxRun> {
   if (call.function.name !== 'ax') {
     return { ok: false, output: `! unknown tool ${call.function.name}`, cwd: '', edits: [] }
   }
   try {
-    return await runAx(scriptOf(call), io)
+    return await runAx(scriptOf(call), io, '', signal)
   } catch (error) {
     const message = error instanceof Error ? error.message : 'error'
     return { ok: false, output: `! ${message}`, cwd: '', edits: [] }

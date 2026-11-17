@@ -1,3 +1,4 @@
+use crate::proc::kill_tree;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::Mutex;
@@ -6,8 +7,7 @@ use tauri::{AppHandle, Emitter};
 struct Session {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    /// Held so the shell is not reaped when the command returns.
-    #[allow(dead_code)]
+    /// Killed explicitly when the session is torn down. Dropping the master is not enough.
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -53,6 +53,18 @@ pub fn pty_start(app: AppHandle, cwd: String, cols: u16, rows: u16) -> Result<()
     Ok(())
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Dropping the pty master does not reliably kill powershell.exe, and on Windows
+        // TerminateProcess leaves grandchildren running. Kill the tree, then reap.
+        if let Some(pid) = self.child.process_id() {
+            kill_tree(pid);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[tauri::command]
 pub fn pty_write(data: String) -> Result<(), String> {
     let mut guard = PTY.lock().map_err(|_| "pty busy")?;
@@ -74,6 +86,7 @@ pub fn pty_resize(cols: u16, rows: u16) -> Result<(), String> {
 #[tauri::command]
 pub fn pty_kill() -> Result<(), String> {
     let mut guard = PTY.lock().map_err(|_| "pty busy")?;
+    // Session::drop kills the shell. Clearing the slot is what tears it down.
     *guard = None;
     Ok(())
 }

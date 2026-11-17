@@ -40,6 +40,7 @@ describe('close guard', () => {
     let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
     const prevented: number[] = []
     let discarded = 0
+    let released = 0
     let closes = 0
     let release: (choice: 'cancel' | 'discard') => void = () => undefined
     await installCloseGuard({
@@ -50,6 +51,9 @@ describe('close guard', () => {
       }),
       discard: () => {
         discarded += 1
+      },
+      shutdown: async () => {
+        released += 1
       },
       close: async () => {
         closes += 1
@@ -67,6 +71,7 @@ describe('close guard', () => {
     await first
     await second
     expect(discarded).toBe(1)
+    expect(released).toBe(1)
     expect(closes).toBe(1)
     expect(prevented).toEqual([1, 2])
   })
@@ -74,11 +79,15 @@ describe('close guard', () => {
   it('keeps the window open when the user stays', async () => {
     let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
     let closed = false
+    let released = false
     await installCloseGuard({
       isDesktop: true,
       dirtyPaths: () => ['a.js'],
       ask: async () => 'cancel',
       discard: () => undefined,
+      shutdown: async () => {
+        released = true
+      },
       close: async () => {
         closed = true
       },
@@ -93,5 +102,33 @@ describe('close guard', () => {
     } })
     expect(prevented).toBe(true)
     expect(closed).toBe(false)
+    expect(released).toBe(false)
+  })
+
+  it('kills exec and the pty when a clean window closes', async () => {
+    let handler: (event: { preventDefault: () => void }) => void | Promise<void> = () => undefined
+    const order: string[] = []
+    await installCloseGuard({
+      isDesktop: true,
+      dirtyPaths: () => [],
+      ask: async () => {
+        throw new Error('should not ask')
+      },
+      discard: () => order.push('discard'),
+      shutdown: async () => {
+        order.push('exec')
+        order.push('pty')
+      },
+      close: async () => {
+        order.push('close')
+        await handler({ preventDefault: () => order.push('reenter') })
+      },
+      listen: async (fn) => {
+        handler = fn
+        return () => undefined
+      },
+    })
+    await handler({ preventDefault: () => order.push('prevent') })
+    expect(order).toEqual(['prevent', 'exec', 'pty', 'close'])
   })
 })

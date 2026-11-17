@@ -36,6 +36,6 @@ export function ioFor(workspace: MemoryWorkspace): AxIo {
     remove: (path) => workspace.remove(path),
     rename: (from, to) => workspace.rename(from, to),
     mkdir: (path) => workspace.mkdir(path),
-    exec: (command) => workspace.exec(command, new AbortController().signal),
+    exec: (command, signal) => workspace.exec(command, signal),
   }
 }

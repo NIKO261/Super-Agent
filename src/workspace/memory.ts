@@ -91,7 +91,8 @@ export class MemoryWorkspace implements Workspace {
     this.ensureDir(key)
   }
 
-  async exec(_command: string, _signal: AbortSignal): Promise<ExecResult> {
+  async exec(_command: string, signal: AbortSignal): Promise<ExecResult> {
+    if (signal.aborted) return { code: 1, output: 'aborted' }
     return {
       code: 127,
       output: 'ps needs the Windows app',

@@ -45,7 +45,7 @@ describe('agent loop', () => {
           remove: (path) => workspace.remove(path),
           rename: (from, to) => workspace.rename(from, to),
           mkdir: (path) => workspace.mkdir(path),
-          exec: (command) => workspace.exec(command, new AbortController().signal),
+          exec: (command, signal) => workspace.exec(command, signal),
         },
         onUpdate: () => undefined,
       })
@@ -85,7 +85,7 @@ describe('agent loop', () => {
           remove: (path) => workspace.remove(path),
           rename: (from, to) => workspace.rename(from, to),
           mkdir: (path) => workspace.mkdir(path),
-          exec: (command) => workspace.exec(command, new AbortController().signal),
+          exec: (command, signal) => workspace.exec(command, signal),
         },
         onUpdate: (update) => {
           if (update.settled) settled.push(update.settled)

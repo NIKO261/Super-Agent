@@ -77,7 +77,8 @@ export function TerminalPane({ height }: { height: number }) {
         useIde.getState().setTerminalMode('ps')
         return
       }
-      const result = await runAx(script, workspaceIo(new AbortController().signal), replRef.current.cwd)
+      const controller = new AbortController()
+      const result = await runAx(script, workspaceIo(controller.signal), replRef.current.cwd, controller.signal)
       replRef.current = { ...replRef.current, cwd: result.cwd }
       if (result.output) term.write(`${toTerm(colorize(result.output))}\r\n`)
       if (modeRef.current === 'ax') writePrompt()

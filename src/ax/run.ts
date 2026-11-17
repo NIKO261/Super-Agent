@@ -27,7 +27,7 @@ export type AxIo = {
   remove(path: string): Promise<void>
   rename(from: string, to: string): Promise<void>
   mkdir(path: string): Promise<void>
-  exec(command: string): Promise<{ code: number; output: string }>
+  exec(command: string, signal: AbortSignal): Promise<{ code: number; output: string }>
 }
 
 export type AxRun = {
@@ -37,7 +37,7 @@ export type AxRun = {
   edits: EditRecord[]
 }
 
-export async function runAx(script: string, io: AxIo, cwd = ''): Promise<AxRun> {
+export async function runAx(script: string, io: AxIo, cwd = '', signal: AbortSignal = new AbortController().signal): Promise<AxRun> {
   let statements: Statement[]
   try {
     statements = parseAx(script)
@@ -48,14 +48,18 @@ export async function runAx(script: string, io: AxIo, cwd = ''): Promise<AxRun> 
   const edits: EditRecord[] = []
   let current = cwd
   for (const statement of statements) {
+    if (signal.aborted) {
+      chunks.push('! aborted')
+      return { ok: false, output: chunks.join('\n'), cwd: current, edits }
+    }
     try {
-      const step = await runStatement(statement, io, current)
+      const step = await runStatement(statement, io, current, signal)
       current = step.cwd
       if (step.edit) edits.push(step.edit)
       if (step.edits) edits.push(...step.edits)
       if (step.text) chunks.push(step.text)
     } catch (error) {
-      chunks.push(bang(error))
+      chunks.push(signal.aborted ? '! aborted' : bang(error))
       return { ok: false, output: chunks.join('\n'), cwd: current, edits }
     }
   }
@@ -66,7 +70,7 @@ type Step = { text: string; cwd: string; edit?: EditRecord; edits?: EditRecord[]
 
 const MAX_TRACKED_DELETES = 200
 
-async function runStatement(statement: Statement, io: AxIo, cwd: string): Promise<Step> {
+async function runStatement(statement: Statement, io: AxIo, cwd: string, signal: AbortSignal): Promise<Step> {
   switch (statement.op) {
     case 'help':
       return { text: AX_HELP, cwd }
@@ -135,7 +139,8 @@ async function runStatement(statement: Statement, io: AxIo, cwd: string): Promis
       return { text: `ok ${path}`, cwd, edit: { path, before, after } }
     }
     case 'ps': {
-      const result = await io.exec(statement.command)
+      const result = await io.exec(statement.command, signal)
+      if (signal.aborted) throw new AxError('aborted')
       const output = clipBlock(result.output, AX_LIMITS.psLines, AX_LIMITS.psChars)
       if (result.code !== 0) throw new AxError([output, `exit ${result.code}`].filter(Boolean).join('\n'))
       return { text: output, cwd }
