@@ -50,9 +50,68 @@ export class DesktopWorkspace implements Workspace {
     return invoke('workspace_mkdir', { root: this.root, path })
   }
 
-  exec(command: string, _signal: AbortSignal): Promise<ExecResult> {
-    return invoke('workspace_exec', { cwd: this.root, command })
+  exec(command: string, signal: AbortSignal): Promise<ExecResult> {
+    return cancellableExec(command, signal, {
+      run: (id, cmd) => invoke('workspace_exec', { cwd: this.root, command: cmd, id }),
+      cancel: (id) => invoke('workspace_exec_cancel', { id }),
+    })
   }
+}
+
+export type ExecTransport = {
+  run: (id: string, command: string) => Promise<ExecResult>
+  cancel: (id: string) => Promise<void>
+}
+
+/**
+ * Tauri commands cannot see an AbortSignal. The id lets abort kill that one child
+ * instead of waiting out the 20s timeout.
+ */
+export async function cancellableExec(command: string, signal: AbortSignal, transport: ExecTransport): Promise<ExecResult> {
+  if (signal.aborted) return { code: 1, output: 'aborted' }
+  const id = crypto.randomUUID()
+  let cancelTask: Promise<void> | null = null
+  const onAbort = () => {
+    cancelTask ??= transport.cancel(id).then(
+      () => undefined,
+      () => undefined,
+    )
+  }
+  signal.addEventListener('abort', onAbort)
+  if (signal.aborted) onAbort()
+  try {
+    const result = await transport.run(id, command)
+    if (signal.aborted) return { code: 1, output: 'aborted' }
+    return result
+  } catch (error) {
+    if (signal.aborted || isAbortError(error)) return { code: 1, output: 'aborted' }
+    throw error
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    if (cancelTask) await cancelTask
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return message.toLowerCase().includes('aborted')
+}
+
+/** Stop the agent, kill in-flight exec, and tear down the PowerShell session. */
+export async function releaseDesktopProcesses(actions: {
+  stop: () => void
+  cancelExec: () => Promise<void>
+  killPty: () => Promise<void>
+}): Promise<void> {
+  try {
+    actions.stop()
+  } finally {
+    await Promise.allSettled([actions.cancelExec(), actions.killPty()])
+  }
+}
+
+export function cancelAllExec(): Promise<void> {
+  return invoke('workspace_exec_cancel_all')
 }
 
 export async function pickDirectory(title: string): Promise<string | null> {

@@ -21,7 +21,7 @@ function io(workspace: MemoryWorkspace) {
     remove: (path: string) => workspace.remove(path),
     rename: (from: string, to: string) => workspace.rename(from, to),
     mkdir: (path: string) => workspace.mkdir(path),
-    exec: (command: string) => workspace.exec(command, new AbortController().signal),
+    exec: (command: string, signal: AbortSignal) => workspace.exec(command, signal),
   }
 }
 
@@ -138,6 +138,28 @@ describe('ax', () => {
     expect(result.ok).toBe(true)
     expect(result.output).toBe('ok src/duration.js')
     expect(await passes(workspace.snapshot())).toBe(true)
+  })
+
+  it('aborts an in-flight ps and does not run the rest of the script', async () => {
+    const workspace = new MemoryWorkspace({})
+    const controller = new AbortController()
+    const hooked = {
+      ...io(workspace),
+      exec: (_command: string, signal: AbortSignal) =>
+        new Promise<{ code: number; output: string }>((resolve) => {
+          if (signal.aborted) {
+            resolve({ code: 1, output: 'aborted' })
+            return
+          }
+          signal.addEventListener('abort', () => resolve({ code: 1, output: 'aborted' }), { once: true })
+          controller.abort()
+        }),
+    }
+    const result = await runAx(['ps sleep 30', 'write a.txt', 'nope', '.'].join('\n'), hooked, '', controller.signal)
+    expect(result.ok).toBe(false)
+    expect(result.output).toContain('aborted')
+    expect(result.output).not.toContain('ok a.txt')
+    await expect(workspace.read('a.txt')).rejects.toThrow()
   })
 })
 

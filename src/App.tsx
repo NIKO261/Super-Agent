@@ -10,7 +10,7 @@ import { TitleBar } from './components/TitleBar'
 import { WorkspaceDialogs } from './components/WorkspaceDialogs'
 import { fitPanes } from './layout/panes'
 import { useIde } from './model/store'
-import { isDesktop } from './workspace/desktop'
+import { cancelAllExec, isDesktop, ptyKill, releaseDesktopProcesses } from './workspace/desktop'
 import { dirtyPaths } from './workspace/project'
 import { installCloseGuard } from './window/close-guard'
 
@@ -47,6 +47,12 @@ export default function App() {
         useIde.getState().stop()
         useIde.getState().discardUnsaved()
       },
+      shutdown: () =>
+        releaseDesktopProcesses({
+          stop: () => useIde.getState().stop(),
+          cancelExec: () => cancelAllExec(),
+          killPty: () => ptyKill(),
+        }),
       close: async () => {
         const { getCurrentWindow } = await import('@tauri-apps/api/window')
         await getCurrentWindow().close()

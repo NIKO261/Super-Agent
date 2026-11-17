@@ -135,7 +135,7 @@ export function workspaceIo(signal: AbortSignal): AxIo {
       await workspace.mkdir(path)
       await useIde.getState().refreshDir(parentPath(path))
     },
-    exec: (command) => executeCommand(command, signal),
+    exec: (command, execSignal = signal) => executeCommand(command, execSignal),
   }
 }
 

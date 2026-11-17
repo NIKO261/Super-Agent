@@ -1,8 +1,12 @@
+use crate::proc::kill_tree;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -170,24 +174,149 @@ pub fn workspace_mkdir(root: String, path: String) -> Result<(), String> {
     fs::create_dir_all(full).map_err(|error| error.to_string())
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ExecOut {
     code: i32,
     output: String,
 }
 
-/// Runs off the UI thread. A sync command would freeze the webview for the whole PowerShell call.
-#[tauri::command]
-pub async fn workspace_exec(cwd: String, command: String) -> Result<ExecOut, String> {
-    tauri::async_runtime::spawn_blocking(move || run_exec(&cwd, &command))
-        .await
-        .map_err(|error| error.to_string())?
+#[derive(Debug)]
+struct ExecJob {
+    cancel: AtomicBool,
+    pid: AtomicU32,
 }
 
+struct ExecTable {
+    running: HashMap<String, Arc<ExecJob>>,
+    /// Cancels that arrived before the command registered. The timestamp lets stale ids expire.
+    early: HashMap<String, Instant>,
+    /// Set once the window is gone, so a command cannot start during process exit.
+    closed: bool,
+}
+
+fn exec_table() -> &'static Mutex<ExecTable> {
+    static TABLE: OnceLock<Mutex<ExecTable>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        Mutex::new(ExecTable {
+            running: HashMap::new(),
+            early: HashMap::new(),
+            closed: false,
+        })
+    })
+}
+
+fn lock_table() -> MutexGuard<'static, ExecTable> {
+    exec_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn register_exec(id: &str) -> Result<Arc<ExecJob>, String> {
+    let mut table = lock_table();
+    if table.closed {
+        return Err("aborted".into());
+    }
+    let now = Instant::now();
+    table
+        .early
+        .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
+    if table.early.remove(id).is_some() {
+        return Err("aborted".into());
+    }
+    let job = Arc::new(ExecJob {
+        cancel: AtomicBool::new(false),
+        pid: AtomicU32::new(0),
+    });
+    table.running.insert(id.to_string(), Arc::clone(&job));
+    Ok(job)
+}
+
+fn unregister_exec(id: &str) {
+    lock_table().running.remove(id);
+}
+
+fn request_cancel(job: &ExecJob) {
+    job.cancel.store(true, Ordering::SeqCst);
+    let pid = job.pid.load(Ordering::SeqCst);
+    if pid != 0 {
+        kill_tree(pid);
+    }
+}
+
+fn cancel_exec(id: &str) {
+    let mut table = lock_table();
+    if let Some(job) = table.running.get(id).cloned() {
+        drop(table);
+        request_cancel(&job);
+        return;
+    }
+    let now = Instant::now();
+    table
+        .early
+        .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
+    if table.early.len() > 64 {
+        table.early.clear();
+    }
+    table.early.insert(id.to_string(), now);
+}
+
+fn cancel_all_execs() {
+    let jobs: Vec<Arc<ExecJob>> = lock_table().running.values().cloned().collect();
+    for job in jobs {
+        request_cancel(&job);
+    }
+}
+
+/// The window is gone. Refuse new commands and kill the ones still running.
+pub fn shutdown_execs() {
+    let jobs = {
+        let mut table = lock_table();
+        table.closed = true;
+        table.running.values().cloned().collect::<Vec<_>>()
+    };
+    for job in jobs {
+        request_cancel(&job);
+    }
+}
+
+/// Runs off the UI thread. A sync command would freeze the webview for the whole PowerShell call.
+/// `id` is how the webview aborts this call: Tauri commands cannot observe an AbortSignal.
+#[tauri::command]
+pub async fn workspace_exec(cwd: String, command: String, id: String) -> Result<ExecOut, String> {
+    let job = register_exec(&id)?;
+    let job_run = Arc::clone(&job);
+    let outcome =
+        tauri::async_runtime::spawn_blocking(move || run_exec_job(&cwd, &command, &job_run)).await;
+    unregister_exec(&id);
+    outcome.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn workspace_exec_cancel(id: String) {
+    cancel_exec(&id);
+}
+
+#[tauri::command]
+pub fn workspace_exec_cancel_all() {
+    cancel_all_execs();
+}
+
+#[cfg(test)]
 fn run_exec(cwd: &str, command: &str) -> Result<ExecOut, String> {
+    let job = ExecJob {
+        cancel: AtomicBool::new(false),
+        pid: AtomicU32::new(0),
+    };
+    run_exec_job(cwd, command, &job)
+}
+
+fn run_exec_job(cwd: &str, command: &str, job: &ExecJob) -> Result<ExecOut, String> {
     let cwd = PathBuf::from(cwd);
     if !cwd.is_dir() {
         return Err("not a directory".into());
+    }
+    if job.cancel.load(Ordering::SeqCst) {
+        return Err("aborted".into());
     }
     let mut child = shell(&cwd, command)
         .stdout(Stdio::piped())
@@ -198,22 +327,75 @@ fn run_exec(cwd: &str, command: &str) -> Result<ExecOut, String> {
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
     let out_thread = thread::spawn(move || read_capped(&mut stdout, 120_000));
     let err_thread = thread::spawn(move || read_capped(&mut stderr, 40_000));
+    // Publish the pid before checking the flag so a cancel that landed mid-spawn still finds it.
+    job.pid.store(child.id(), Ordering::SeqCst);
+    if job.cancel.load(Ordering::SeqCst) {
+        return reap_cancelled(&mut child, out_thread, err_thread);
+    }
     let started = Instant::now();
     let status = loop {
+        if job.cancel.load(Ordering::SeqCst) {
+            return reap_cancelled(&mut child, out_thread, err_thread);
+        }
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
         }
         if started.elapsed() > Duration::from_secs(20) {
             let _ = child.kill();
             let _ = child.wait();
-            let output = combine(out_thread.join().unwrap_or_default(), err_thread.join().unwrap_or_default());
-            return Err(if output.is_empty() { "timeout".into() } else { format!("timeout\n{output}") });
+            let output = combine(
+                out_thread.join().unwrap_or_default(),
+                err_thread.join().unwrap_or_default(),
+            );
+            return Err(if output.is_empty() {
+                "timeout".into()
+            } else {
+                format!("timeout\n{output}")
+            });
         }
         thread::sleep(Duration::from_millis(30));
     };
     Ok(ExecOut {
         code: status.code().unwrap_or(1),
-        output: combine(out_thread.join().unwrap_or_default(), err_thread.join().unwrap_or_default()),
+        output: combine(
+            out_thread.join().unwrap_or_default(),
+            err_thread.join().unwrap_or_default(),
+        ),
+    })
+}
+
+fn reap_cancelled(
+    child: &mut std::process::Child,
+    out_thread: thread::JoinHandle<String>,
+    err_thread: thread::JoinHandle<String>,
+) -> Result<ExecOut, String> {
+    kill_tree(child.id());
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut exited = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    // A surviving grandchild keeps the pipe open. Don't block the caller on it.
+    if !exited {
+        return Err("aborted".into());
+    }
+    let output = combine(
+        out_thread.join().unwrap_or_default(),
+        err_thread.join().unwrap_or_default(),
+    );
+    Err(if output.is_empty() {
+        "aborted".into()
+    } else {
+        format!("aborted\n{output}")
     })
 }
 
@@ -238,6 +420,12 @@ fn shell(cwd: &Path, command: &str) -> Command {
         cmd
     };
     cmd.current_dir(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group, so cancelling this command does not signal the app.
+        cmd.process_group(0);
+    }
     cmd
 }
 
@@ -335,8 +523,13 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_rel, run_exec, workspace_create_project, workspace_list};
+    use super::{
+        cancel_all_execs, cancel_exec, normalize_rel, register_exec, run_exec, run_exec_job,
+        unregister_exec, workspace_create_project, workspace_list,
+    };
     use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -391,5 +584,130 @@ mod tests {
             .unwrap_err()
             .contains("parent missing"));
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn unique(label: &str) -> String {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // A zombie is not running. kill(pid, 0) still reports it until init reaps it.
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(end) = stat.rfind(')') {
+                if stat[end + 1..].split_whitespace().next() == Some("Z") {
+                    return false;
+                }
+            }
+        }
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    #[test]
+    fn cancel_before_start_aborts_that_slot_only() {
+        let _guard = test_lock();
+        let id = unique("pre");
+        cancel_exec(&id);
+        assert!(register_exec(&id).unwrap_err().contains("aborted"));
+        let job = register_exec(&id).unwrap();
+        assert!(!job.cancel.load(Ordering::SeqCst));
+        unregister_exec(&id);
+    }
+
+    #[test]
+    fn cancel_marks_a_running_command() {
+        let _guard = test_lock();
+        let id = unique("live");
+        let job = register_exec(&id).unwrap();
+        cancel_exec(&id);
+        assert!(job.cancel.load(Ordering::SeqCst));
+        unregister_exec(&id);
+    }
+
+    #[test]
+    fn cancel_all_marks_every_running_command() {
+        let _guard = test_lock();
+        let id = unique("all");
+        let job = register_exec(&id).unwrap();
+        cancel_all_execs();
+        assert!(job.cancel.load(Ordering::SeqCst));
+        unregister_exec(&id);
+    }
+
+    #[test]
+    fn abort_kills_a_running_command_before_the_timeout() {
+        let _guard = test_lock();
+        let dir = std::env::temp_dir().join(format!("super-agent-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_path = dir.join("sleep.pid");
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 30".to_string()
+        } else {
+            format!("sleep 30 & echo $! > '{}'; wait", pid_path.display())
+        };
+        let id = unique("abort");
+        let job = register_exec(&id).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let job_run = Arc::clone(&job);
+        let worker = std::thread::spawn(move || run_exec_job(&cwd, &command, &job_run));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            let published = job.pid.load(Ordering::SeqCst) != 0;
+            let file_ready = cfg!(windows) || pid_path.exists();
+            if published && file_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(job.pid.load(Ordering::SeqCst), 0, "pid was not published");
+        #[cfg(unix)]
+        assert!(pid_path.exists(), "grandchild did not start");
+        let marked = Instant::now();
+        cancel_exec(&id);
+        let error = worker
+            .join()
+            .expect("exec thread")
+            .expect_err("cancel should fail the command");
+        let elapsed = marked.elapsed();
+        unregister_exec(&id);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancel took {elapsed:?}: {error}"
+        );
+        assert!(error.contains("aborted"), "{error}");
+        assert!(!error.contains("timeout"), "{error}");
+        #[cfg(unix)]
+        {
+            let shell_pid = job.pid.load(Ordering::SeqCst);
+            let sleep_pid: u32 = fs::read_to_string(&pid_path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (pid_alive(shell_pid) || pid_alive(sleep_pid)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!pid_alive(shell_pid), "shell {shell_pid} still running");
+            assert!(
+                !pid_alive(sleep_pid),
+                "grandchild {sleep_pid} still running"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
