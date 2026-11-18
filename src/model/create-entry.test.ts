@@ -175,6 +175,175 @@ describe('creating and renaming an entry', () => {
     expect(useIde.getState().status).toBe('这个名字已经在了，没有覆盖')
   })
 
+  it('renames a.js to A.js when that name is free and keeps the dirty buffer', async () => {
+    const workspace = new MemoryWorkspace({ 'a.js': 'saved' })
+    setWorkspace(workspace)
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'a.js', value: 'A.js' },
+      tabs: ['a.js'],
+      activePath: 'a.js',
+      buffers: { 'a.js': { content: 'dirty', saved: 'saved' } },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(useIde.getState().composer).toBeNull()
+    expect(useIde.getState().status).toBe('')
+    expect(useIde.getState().tabs).toEqual(['A.js'])
+    expect(useIde.getState().activePath).toBe('A.js')
+    expect(useIde.getState().buffers['A.js']).toEqual({ content: 'dirty', saved: 'saved' })
+    expect(useIde.getState().buffers['a.js']).toBeUndefined()
+    expect(await workspace.read('A.js')).toBe('saved')
+    await expect(workspace.read('a.js')).rejects.toThrow()
+    expect((await workspace.list('')).map((entry) => entry.name)).toEqual(['A.js'])
+    expect(useIde.getState().entries['']?.map((entry) => entry.name)).toEqual(['A.js'])
+  })
+
+  it('does not rename a.js onto a distinct A.js', async () => {
+    const workspace = new MemoryWorkspace({ 'a.js': 'A', 'A.js': 'OTHER' })
+    setWorkspace(workspace)
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'a.js', value: 'A.js' },
+      tabs: ['a.js'],
+      activePath: 'a.js',
+      buffers: { 'a.js': { content: 'dirty', saved: 'A' } },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(await workspace.read('a.js')).toBe('A')
+    expect(await workspace.read('A.js')).toBe('OTHER')
+    expect(useIde.getState().buffers['a.js']).toEqual({ content: 'dirty', saved: 'A' })
+    expect(useIde.getState().buffers['A.js']).toBeUndefined()
+    expect(useIde.getState().tabs).toEqual(['a.js'])
+    expect(useIde.getState().activePath).toBe('a.js')
+    expect(useIde.getState().composer).toMatchObject({ kind: 'rename', from: 'a.js', value: 'A.js' })
+    expect(useIde.getState().status).toBe('这个名字已经在了，没有覆盖')
+  })
+
+  it('does not rename onto an open buffer that differs only by case', async () => {
+    const workspace = new MemoryWorkspace({ 'a.js': 'A' })
+    setWorkspace(workspace)
+    const rename = vi.spyOn(workspace, 'rename')
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'a.js', value: 'A.js' },
+      tabs: ['a.js', 'A.js'],
+      activePath: 'a.js',
+      buffers: {
+        'a.js': { content: 'dirty', saved: 'A' },
+        'A.js': { content: 'other dirty', saved: 'other' },
+      },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(rename).not.toHaveBeenCalled()
+    expect(await workspace.read('a.js')).toBe('A')
+    expect(useIde.getState().buffers['a.js']).toEqual({ content: 'dirty', saved: 'A' })
+    expect(useIde.getState().buffers['A.js']).toEqual({ content: 'other dirty', saved: 'other' })
+    expect(useIde.getState().tabs).toEqual(['a.js', 'A.js'])
+    expect(useIde.getState().composer).toMatchObject({ from: 'a.js', value: 'A.js' })
+    expect(useIde.getState().status).toBe('这个名字已经在了，没有覆盖')
+  })
+
+  it('renames a folder case and keeps child dirty buffers', async () => {
+    const workspace = new MemoryWorkspace({ 'src/a.js': 'saved', 'keep.js': 'stay' })
+    setWorkspace(workspace)
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'src', value: 'Src' },
+      tabs: ['src/a.js', 'keep.js'],
+      activePath: 'src/a.js',
+      buffers: {
+        'src/a.js': { content: 'dirty', saved: 'saved' },
+        'keep.js': { content: 'stay', saved: 'stay' },
+      },
+      expanded: { '': true, src: true },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(useIde.getState().composer).toBeNull()
+    expect(useIde.getState().tabs).toEqual(['Src/a.js', 'keep.js'])
+    expect(useIde.getState().activePath).toBe('Src/a.js')
+    expect(useIde.getState().buffers['Src/a.js']).toEqual({ content: 'dirty', saved: 'saved' })
+    expect(useIde.getState().buffers['src/a.js']).toBeUndefined()
+    expect(useIde.getState().buffers['keep.js']).toEqual({ content: 'stay', saved: 'stay' })
+    expect(useIde.getState().expanded.Src).toBe(true)
+    expect(await workspace.read('Src/a.js')).toBe('saved')
+    await expect(workspace.read('src/a.js')).rejects.toThrow()
+    expect(await workspace.read('keep.js')).toBe('stay')
+    const names = (await workspace.list('')).map((entry) => entry.name)
+    expect(names).toContain('Src')
+    expect(names).not.toContain('src')
+    expect(useIde.getState().entries['']?.map((entry) => entry.name)).toEqual(expect.arrayContaining(['Src', 'keep.js']))
+  })
+
+  it('renames only the case when exists() already sees the source', async () => {
+    const workspace = new MemoryWorkspace({ 'app.tsx': 'saved', 'src/a.js': 'nested' })
+    const realExists = workspace.exists.bind(workspace)
+    workspace.exists = async (path) => {
+      const folded = path.toLowerCase()
+      const files = Object.keys(workspace.snapshot())
+      if (files.some((item) => item.toLowerCase() === folded || item.toLowerCase().startsWith(`${folded}/`))) return true
+      return realExists(path)
+    }
+    setWorkspace(workspace)
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'app.tsx', value: 'App.tsx' },
+      tabs: ['app.tsx', 'src/a.js'],
+      activePath: 'app.tsx',
+      buffers: {
+        'app.tsx': { content: 'dirty', saved: 'saved' },
+        'src/a.js': { content: 'nested-dirty', saved: 'nested' },
+      },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(useIde.getState().status).toBe('')
+    expect(useIde.getState().composer).toBeNull()
+    expect(useIde.getState().tabs).toEqual(['App.tsx', 'src/a.js'])
+    expect(useIde.getState().activePath).toBe('App.tsx')
+    expect(useIde.getState().buffers['App.tsx']).toEqual({ content: 'dirty', saved: 'saved' })
+    expect(useIde.getState().buffers['app.tsx']).toBeUndefined()
+    expect(await workspace.read('App.tsx')).toBe('saved')
+    expect((await workspace.list('')).map((entry) => entry.name)).toContain('App.tsx')
+
+    useIde.setState({ composer: { kind: 'rename', dir: '', from: 'src', value: 'Src' }, status: '' })
+    await useIde.getState().commitComposer()
+    expect(useIde.getState().status).toBe('')
+    expect(useIde.getState().composer).toBeNull()
+    expect(useIde.getState().tabs).toEqual(['App.tsx', 'Src/a.js'])
+    expect(useIde.getState().activePath).toBe('App.tsx')
+    expect(useIde.getState().buffers['Src/a.js']).toEqual({ content: 'nested-dirty', saved: 'nested' })
+    expect(useIde.getState().buffers['src/a.js']).toBeUndefined()
+    expect(await workspace.read('Src/a.js')).toBe('nested')
+    const names = (await workspace.list('')).map((entry) => entry.name)
+    expect(names).toContain('Src')
+    expect(names).not.toContain('src')
+
+    useIde.setState({ composer: { kind: 'file', dir: '', value: 'APP.tsx' }, status: '' })
+    await useIde.getState().commitComposer()
+    expect(await workspace.read('App.tsx')).toBe('saved')
+    expect(useIde.getState().status).toBe('这个名字已经在了，没有覆盖')
+    expect(useIde.getState().composer?.value).toBe('APP.tsx')
+  })
+
+  it('closes the composer when the rename name is unchanged', async () => {
+    const workspace = new MemoryWorkspace({ 'a.js': 'saved' })
+    setWorkspace(workspace)
+    const rename = vi.spyOn(workspace, 'rename')
+    useIde.setState({
+      composer: { kind: 'rename', dir: '', from: 'a.js', value: 'a.js' },
+      tabs: ['a.js'],
+      activePath: 'a.js',
+      buffers: { 'a.js': { content: 'dirty', saved: 'saved' } },
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(rename).not.toHaveBeenCalled()
+    expect(useIde.getState().composer).toBeNull()
+    expect(useIde.getState().status).toBe('')
+    expect(useIde.getState().tabs).toEqual(['a.js'])
+    expect(useIde.getState().buffers['a.js']).toEqual({ content: 'dirty', saved: 'saved' })
+    expect(await workspace.read('a.js')).toBe('saved')
+  })
+
   it('renames a dirty buffer onto a free name and keeps the edits', async () => {
     const workspace = new MemoryWorkspace({ 'a.js': 'saved', 'src/a.js': 'nested' })
     setWorkspace(workspace)

@@ -199,7 +199,14 @@ pub fn workspace_rename(root: String, from: String, to: String) -> Result<(), St
     let root = PathBuf::from(root);
     let source = resolve(&root, &from)?;
     let target = resolve(&root, &to)?;
+    // resolve() canonicalizes a path that is already there. On Windows that makes
+    // Foo.js and foo.js the same path, and a direct rename keeps the old casing.
     if source == target {
+        if case_only_change(&from, &to)? {
+            let desired = relative_parts(&to)?;
+            let name = desired.last().ok_or_else(|| "bad path".to_string())?;
+            return rename_case_only(&source, name);
+        }
         return Ok(());
     }
     // fs::rename replaces an existing file. Creating or renaming must not.
@@ -210,6 +217,85 @@ pub fn workspace_rename(root: String, from: String, to: String) -> Result<(), St
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     fs::rename(source, target).map_err(|error| error.to_string())
+}
+
+/// Components of a workspace-relative path. `..` and other escapes are already rejected.
+fn relative_parts(input: &str) -> Result<Vec<String>, String> {
+    Ok(normalize_rel(input)?
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// True when the relative names are not identical but match under case folding.
+fn case_only_change(from: &str, to: &str) -> Result<bool, String> {
+    let left = relative_parts(from)?;
+    let right = relative_parts(to)?;
+    if left.is_empty() || left.len() != right.len() {
+        return Ok(false);
+    }
+    let mut differs = false;
+    for (left_part, right_part) in left.iter().zip(right.iter()) {
+        if left_part == right_part {
+            continue;
+        }
+        if left_part.to_lowercase() != right_part.to_lowercase() {
+            return Ok(false);
+        }
+        differs = true;
+    }
+    Ok(differs)
+}
+
+/// Change the directory-entry casing of `source` to `desired_name`.
+///
+/// A rename whose source and destination are the same file does not change casing on Windows.
+/// Move to a temporary sibling, then to the requested name, and put the temporary name back
+/// if the second step fails. The parent is the already-resolved source parent, so this stays
+/// inside the workspace. `desired_name` is one normalized component, not a canonical path.
+fn rename_case_only(source: &Path, desired_name: &str) -> Result<(), String> {
+    if source.file_name().and_then(|name| name.to_str()) == Some(desired_name) {
+        return Ok(());
+    }
+    let parent = source
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "bad path".to_string())?;
+    let desired = parent.join(desired_name);
+    let temp = temporary_sibling(parent)?;
+    fs::rename(source, &temp).map_err(|error| error.to_string())?;
+    // The source was this same file. If another entry now holds the desired name, do not replace it.
+    if desired.exists() {
+        return restore_temp(&temp, source, "exists");
+    }
+    if let Err(error) = fs::rename(&temp, &desired) {
+        return restore_temp(&temp, source, &error.to_string());
+    }
+    Ok(())
+}
+
+fn restore_temp(temp: &Path, source: &Path, error: &str) -> Result<(), String> {
+    match fs::rename(temp, source) {
+        Ok(()) => Err(error.to_string()),
+        Err(rollback) => Err(format!("{error} (temporary name left at {}: {rollback})", temp.display())),
+    }
+}
+
+fn temporary_sibling(parent: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for index in 0..1000u32 {
+        let candidate = parent.join(format!(".super-agent-case-{stamp}-{index}.tmp"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("could not pick a temporary name".into())
 }
 
 #[tauri::command]
@@ -571,8 +657,8 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_all_execs, cancel_exec, normalize_rel, register_exec, run_exec, run_exec_job,
-        unregister_exec, workspace_create_file, workspace_create_project, workspace_exists, workspace_list,
+        cancel_all_execs, cancel_exec, case_only_change, normalize_rel, register_exec, rename_case_only, run_exec,
+        run_exec_job, unregister_exec, workspace_create_file, workspace_create_project, workspace_exists, workspace_list,
         workspace_mkdir, workspace_read, workspace_rename, workspace_write,
     };
     use std::fs;
@@ -674,6 +760,140 @@ mod tests {
         workspace_rename(root.clone(), "a.js".into(), "c.js".into()).unwrap();
         assert_eq!(workspace_read(root.clone(), "c.js".into()).unwrap(), "A");
         assert!(workspace_read(root.clone(), "a.js".into()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn directory_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn case_only_helpers_match_capitalization_and_not_a_different_name() {
+        assert!(case_only_change("a.js", "A.js").unwrap());
+        assert!(case_only_change("src/a.js", "src/A.js").unwrap());
+        assert!(case_only_change("src/a.js", "Src/A.js").unwrap());
+        assert!(!case_only_change("a.js", "a.js").unwrap());
+        assert!(!case_only_change("a.js", "b.js").unwrap());
+        assert!(!case_only_change("src/a.js", "a.js").unwrap());
+        assert!(!case_only_change("", "A").unwrap());
+    }
+
+    #[test]
+    fn rename_to_a_different_case_changes_the_directory_entry() {
+        let _guard = test_lock();
+        let dir = std::env::temp_dir().join(unique("case"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        // On a case-sensitive volume this is an ordinary rename. It must not be a no-op.
+        workspace_write(root.clone(), "Foo.js".into(), "body".into()).unwrap();
+        workspace_rename(root.clone(), "Foo.js".into(), "foo.js".into()).unwrap();
+        let names = directory_names(&dir);
+        assert!(names.iter().any(|name| name == "foo.js"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "Foo.js"), "{names:?}");
+        assert_eq!(fs::read_to_string(dir.join("foo.js")).unwrap(), "body");
+
+        workspace_rename(root.clone(), "foo.js".into(), "foo.js".into()).unwrap();
+        assert_eq!(directory_names(&dir), vec!["foo.js".to_string()]);
+        assert_eq!(workspace_read(root.clone(), "foo.js".into()).unwrap(), "body");
+
+        workspace_write(root.clone(), "a.js".into(), "A".into()).unwrap();
+        workspace_write(root.clone(), "b.js".into(), "B".into()).unwrap();
+        assert!(workspace_rename(root.clone(), "a.js".into(), "b.js".into())
+            .unwrap_err()
+            .contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "a.js".into()).unwrap(), "A");
+        assert_eq!(workspace_read(root.clone(), "b.js".into()).unwrap(), "B");
+        assert!(directory_names(&dir).iter().all(|name| !name.starts_with(".super-agent-case-")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_rename_uses_a_temporary_name_and_leaves_no_temp_behind() {
+        let _guard = test_lock();
+        let dir = std::env::temp_dir().join(unique("case-step"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.tsx");
+        fs::write(&file, "body").unwrap();
+        rename_case_only(&file, "App.tsx").unwrap();
+        let names = directory_names(&dir);
+        assert!(names.iter().any(|name| name == "App.tsx"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "app.tsx"), "{names:?}");
+        assert_eq!(fs::read_to_string(dir.join("App.tsx")).unwrap(), "body");
+
+        let folder = dir.join("src");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.js"), "child").unwrap();
+        rename_case_only(&folder, "Src").unwrap();
+        let names = directory_names(&dir);
+        assert!(names.iter().any(|name| name == "Src"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "src"), "{names:?}");
+        assert_eq!(fs::read_to_string(dir.join("Src").join("a.js")).unwrap(), "child");
+        assert!(directory_names(&dir).iter().all(|name| !name.starts_with(".super-agent-case-")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_rename_restores_the_source_when_the_new_name_is_taken() {
+        let _guard = test_lock();
+        let dir = std::env::temp_dir().join(unique("case-rollback"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.tsx");
+        fs::write(&file, "body").unwrap();
+        fs::create_dir(dir.join("App.tsx")).unwrap();
+        let error = rename_case_only(&file, "App.tsx").unwrap_err();
+        assert!(error.contains("exists"), "{error}");
+        assert!(file.is_file(), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "body");
+        assert!(dir.join("App.tsx").is_dir());
+        assert!(directory_names(&dir).iter().all(|name| !name.starts_with(".super-agent-case-")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_only_rename_changes_directory_entry_casing() {
+        let _guard = test_lock();
+        let dir = std::env::temp_dir().join(unique("win-case"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        workspace_write(root.clone(), "app.tsx".into(), "body".into()).unwrap();
+        workspace_rename(root.clone(), "app.tsx".into(), "App.tsx".into()).unwrap();
+        let names = directory_names(&dir);
+        assert!(names.iter().any(|name| name == "App.tsx"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "app.tsx"), "{names:?}");
+        assert_eq!(fs::read_to_string(dir.join("App.tsx")).unwrap(), "body");
+
+        workspace_mkdir(root.clone(), "src".into()).unwrap();
+        workspace_write(root.clone(), "src/a.js".into(), "child".into()).unwrap();
+        workspace_rename(root.clone(), "src".into(), "Src".into()).unwrap();
+        let names = directory_names(&dir);
+        assert!(names.iter().any(|name| name == "Src"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "src"), "{names:?}");
+        assert_eq!(fs::read_to_string(dir.join("Src").join("a.js")).unwrap(), "child");
+
+        workspace_rename(root.clone(), "App.tsx".into(), "App.tsx".into()).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("App.tsx")).unwrap(), "body");
+
+        workspace_write(root.clone(), "a.js".into(), "A".into()).unwrap();
+        workspace_write(root.clone(), "b.js".into(), "B".into()).unwrap();
+        assert!(workspace_rename(root.clone(), "a.js".into(), "b.js".into())
+            .unwrap_err()
+            .contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "a.js".into()).unwrap(), "A");
+        assert_eq!(workspace_read(root.clone(), "b.js".into()).unwrap(), "B");
+        assert!(directory_names(&dir).iter().all(|name| !name.starts_with(".super-agent-case-")));
         let _ = fs::remove_dir_all(&dir);
     }
 

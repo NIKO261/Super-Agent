@@ -47,4 +47,20 @@ describe('memory workspace create and rename', () => {
     await workspace.mkdir('fresh')
     expect(await workspace.exists('fresh')).toBe(true)
   })
+
+  it('renames a different case and still refuses when both names exist', async () => {
+    const workspace = new MemoryWorkspace({ 'a.js': 'A', 'src/a.js': 'child' })
+    await workspace.rename('a.js', 'A.js')
+    expect(await workspace.read('A.js')).toBe('A')
+    await expect(workspace.read('a.js')).rejects.toThrow()
+    expect((await workspace.list('')).map((entry) => entry.name)).toContain('A.js')
+    await workspace.rename('src', 'Src')
+    expect(await workspace.read('Src/a.js')).toBe('child')
+    await expect(workspace.read('src/a.js')).rejects.toThrow()
+
+    await workspace.write('a.js', 'lower')
+    await expect(workspace.rename('a.js', 'A.js')).rejects.toThrow('exists')
+    expect(await workspace.read('A.js')).toBe('A')
+    expect(await workspace.read('a.js')).toBe('lower')
+  })
 })
