@@ -3,6 +3,7 @@ export type ShortcutId =
   | 'save-all'
   | 'command-palette'
   | 'files'
+  | 'find'
   | 'agent'
   | 'sidebar'
   | 'agent-panel'
@@ -23,6 +24,7 @@ export function matchShortcut(event: KeyEvent): Shortcut | null {
   if (meta && key === 's' && event.shiftKey) return { id: 'save-all', stop: true }
   if (meta && key === 's') return { id: 'save', stop: true }
   if (meta && event.shiftKey && key === 'p') return { id: 'command-palette', stop: true }
+  if (meta && event.shiftKey && key === 'f') return { id: 'find', stop: true }
   if (meta && key === 'p') return { id: 'files', stop: true }
   if (meta && key === 'l') return { id: 'agent', stop: false }
   if (meta && key === 'b') return { id: 'sidebar', stop: false }
