@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useIde } from '../model/store'
-import { workspaceTitle } from '../workspace/project'
+import { dirtyUnder, workspaceTitle } from '../workspace/project'
 import type { DirEntry } from '../workspace/types'
 
 const emptyEntries: DirEntry[] = []
@@ -46,9 +46,18 @@ export function Sidebar({ width }: { width: number }) {
           <button
             type="button"
             onClick={() => {
-              const what = menu.entry.kind === 'dir' ? `文件夹 ${menu.entry.path} 和里面的所有内容` : menu.entry.path
-              if (window.confirm(`删除 ${what}？这不能撤销。`)) void useIde.getState().deletePath(menu.entry.path)
+              const path = menu.entry.path
               setMenu(null)
+              // A quit, switch, tab, or delete sheet already owns the decision.
+              if (useIde.getState().leavePrompt) return
+              const dirty = dirtyUnder(useIde.getState().buffers, path)
+              // Dirty deletes use only the in-app leave sheet. Clean deletes use only this confirm.
+              if (dirty.length > 0) {
+                void useIde.getState().deletePath(path)
+                return
+              }
+              const what = menu.entry.kind === 'dir' ? `文件夹 ${path} 和里面的所有内容` : path
+              if (window.confirm(`删除 ${what}？这不能撤销。`)) void useIde.getState().deletePath(path)
             }}
           >
             <Trash2 size={13} /> 删除

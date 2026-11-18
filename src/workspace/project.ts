@@ -43,6 +43,12 @@ export function dirtyPaths(buffers: Record<string, BufferState>): string[] {
   return Object.keys(buffers).filter((path) => buffers[path]!.content !== buffers[path]!.saved).sort()
 }
 
+/** Dirty buffers for this exact file, or for every open dirty buffer inside this folder. */
+export function dirtyUnder(buffers: Record<string, BufferState>, target: string): string[] {
+  const prefix = `${target}/`
+  return dirtyPaths(buffers).filter((path) => path === target || path.startsWith(prefix))
+}
+
 export type SwitchGate = 'running' | 'ask' | 'cancel' | 'proceed'
 
 /** Unsaved buffers and a running agent block a workspace change until the user decides. A failed save does not proceed. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { dirtyPaths, freshEditorState, pickedFolder, planCreate, projectNameError, switchGate, workspaceTitle } from './project'
+import { dirtyPaths, dirtyUnder, freshEditorState, pickedFolder, planCreate, projectNameError, switchGate, workspaceTitle } from './project'
 
 describe('project names', () => {
   it('accepts a normal folder name', () => {
@@ -32,6 +32,19 @@ describe('leaving a workspace', () => {
 
   it('lists only unsaved files', () => {
     expect(dirtyPaths(buffers)).toEqual(['src/a.js'])
+  })
+
+  it('collects dirty buffers for a file or a folder, and not a sibling prefix', () => {
+    const tree = {
+      ...buffers,
+      'src/nested/c.js': { content: 'c1', saved: 'c0' },
+      'src2/a.js': { content: 's1', saved: 's0' },
+      'other.js': { content: 'o1', saved: 'o0' },
+    }
+    expect(dirtyUnder(tree, 'src/a.js')).toEqual(['src/a.js'])
+    expect(dirtyUnder(tree, 'src')).toEqual(['src/a.js', 'src/nested/c.js'])
+    expect(dirtyUnder(tree, 'src2')).toEqual(['src2/a.js'])
+    expect(dirtyUnder(tree, 'missing.js')).toEqual([])
   })
 
   it('asks before discarding edits, and a running agent always stays', () => {

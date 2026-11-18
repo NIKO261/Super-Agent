@@ -1,4 +1,4 @@
-export type LeaveReason = 'switch' | 'quit' | 'tab'
+export type LeaveReason = 'switch' | 'quit' | 'tab' | 'delete'
 export type LeaveChoice = 'cancel' | 'discard' | 'save'
 
 export function leaveCopy(reason: LeaveReason): { title: string; body: string; confirm: string; save: string } {
@@ -18,6 +18,14 @@ export function leaveCopy(reason: LeaveReason): { title: string; body: string; c
       save: '保存并关闭',
     }
   }
+  if (reason === 'delete') {
+    return {
+      title: '删除会丢掉未保存的修改',
+      body: '删除会丢掉这些修改，而且不能撤销。可以留下继续编辑，或放弃并删除。',
+      confirm: '放弃并删除',
+      save: '',
+    }
+  }
   return {
     title: '这些文件还没保存',
     body: '可以保存后继续，留下继续编辑，或放弃修改再换项目。',
@@ -28,14 +36,32 @@ export function leaveCopy(reason: LeaveReason): { title: string; body: string; c
 
 export type LeaveAction = { choice: LeaveChoice; label: string; primary: boolean }
 
-/** Stay, discard, then save. Save is the primary action. */
+/**
+ * Stay, discard, then save. Save is the primary action.
+ * Delete has no save: writing the file and then deleting it is not a choice.
+ * Stay is primary so a misclick keeps the edits.
+ */
 export function leaveActions(reason: LeaveReason): LeaveAction[] {
   const copy = leaveCopy(reason)
+  if (reason === 'delete') {
+    return [
+      { choice: 'cancel', label: '留下', primary: true },
+      { choice: 'discard', label: copy.confirm, primary: false },
+    ]
+  }
   return [
     { choice: 'cancel', label: '留下', primary: false },
     { choice: 'discard', label: copy.confirm, primary: false },
     { choice: 'save', label: copy.save, primary: true },
   ]
+}
+
+/**
+ * Sidebar delete of a dirty file or folder.
+ * Only an explicit discard deletes. Save, cancel, and a missing choice all stay.
+ */
+export function deleteGuardDecision(choice: LeaveChoice | null): 'delete' | 'stay' {
+  return choice === 'discard' ? 'delete' : 'stay'
 }
 
 /**

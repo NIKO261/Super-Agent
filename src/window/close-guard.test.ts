@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { closeGuardDecision, installCloseGuard, leaveActions, leaveCopy } from './close-guard'
+import { closeGuardDecision, deleteGuardDecision, installCloseGuard, leaveActions, leaveCopy } from './close-guard'
 
 describe('leave copy', () => {
   it('uses different words for quitting and for switching projects', () => {
@@ -22,6 +22,27 @@ describe('leave copy', () => {
     expect(tab.map((action) => action.label)).toEqual(['留下', '放弃修改', '保存并关闭'])
     expect(tab.map((action) => action.choice)).toEqual(['cancel', 'discard', 'save'])
     expect(tab.find((action) => action.primary)?.choice).toBe('save')
+  })
+
+  it('does not offer save when deleting, and only an explicit discard deletes', () => {
+    const copy = leaveCopy('delete')
+    expect(copy.title).toContain('删除')
+    expect(copy.title).toContain('未保存')
+    expect(copy.body).toContain('丢掉')
+    expect(copy.body).toContain('不能撤销')
+    expect(copy.body).toContain('留下')
+    expect(copy.confirm).toBe('放弃并删除')
+    expect(copy.title).not.toContain('退出')
+    expect(copy.body).not.toContain('保存')
+    const actions = leaveActions('delete')
+    expect(actions.map((action) => action.label)).toEqual(['留下', '放弃并删除'])
+    expect(actions.map((action) => action.choice)).toEqual(['cancel', 'discard'])
+    expect(actions.some((action) => action.choice === 'save')).toBe(false)
+    expect(actions.find((action) => action.primary)?.choice).toBe('cancel')
+    expect(deleteGuardDecision('discard')).toBe('delete')
+    expect(deleteGuardDecision('cancel')).toBe('stay')
+    expect(deleteGuardDecision('save')).toBe('stay')
+    expect(deleteGuardDecision(null)).toBe('stay')
   })
 
   it('talks about closing this file, not quitting or switching projects', () => {
