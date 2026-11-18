@@ -13,8 +13,8 @@ import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/
 import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
 import { childNames, entryName, NAME_TAKEN } from '../workspace/entry'
 import { MemoryWorkspace } from '../workspace/memory'
-import { dirtyPaths, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
-import { closeGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
+import { dirtyPaths, dirtyUnder, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
+import { closeGuardDecision, deleteGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
 import { loadPersisted, savePersisted } from './persist'
@@ -116,6 +116,8 @@ let inflight: AbortController | null = null
 let persistTimer = 0
 /** One dirty-tab prompt at a time. A second close while it is open, or while its save is still writing, must not discard. */
 const tabCloseInflight = new Set<string>()
+/** One sidebar delete at a time. A second delete while the sheet is open must not delete or discard. */
+let deleteInflight = false
 
 function session(): Session {
   return { id: crypto.randomUUID(), title: '新对话', messages: [], transcript: [], updatedAt: Date.now() }
@@ -794,9 +796,13 @@ export const useIde = create<IdeState>((set, get) => ({
     set({ leavePrompt: null })
     prompt.resolve(choice)
   },
-  askToLeave: (paths, reason) => new Promise((resolve) => {
-    set({ leavePrompt: { paths, reason, resolve } })
-  }),
+  askToLeave: (paths, reason) => {
+    // One sheet at a time. Replacing the open prompt would drop its resolver and could discard under it.
+    if (get().leavePrompt) return Promise.resolve('cancel')
+    return new Promise((resolve) => {
+      set({ leavePrompt: { paths, reason, resolve } })
+    })
+  },
   discardUnsaved: () => {
     set((state) => {
       const buffers = { ...state.buffers }
@@ -895,10 +901,26 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   cancelComposer: () => set({ composer: null }),
   deletePath: async (path) => {
+    // Sidebar only. Agent and Ax rm call removeThrough so their undo still applies.
+    if (get().leavePrompt || deleteInflight) return
+    const dirty = dirtyUnder(get().buffers, path)
+    if (dirty.length === 0) {
+      await deleteNow(path)
+      return
+    }
+    deleteInflight = true
     try {
-      await removeThrough(path)
-    } catch (error) {
-      get().setStatus(error instanceof Error ? `删不掉：${error.message}` : '删不掉')
+      let choice: LeaveChoice
+      try {
+        choice = await get().askToLeave(dirty, 'delete')
+      } catch {
+        return
+      }
+      // Save is not offered. If it arrives anyway, keep the file and the edits.
+      if (deleteGuardDecision(choice) !== 'delete') return
+      await deleteNow(path)
+    } finally {
+      deleteInflight = false
     }
   },
   showDiff: (diff) => set({ diff }),
@@ -953,6 +975,14 @@ function blockRunning(): boolean {
   return true
 }
 
+async function deleteNow(path: string) {
+  try {
+    await removeThrough(path)
+  } catch (error) {
+    useIde.getState().setStatus(error instanceof Error ? `删不掉：${error.message}` : '删不掉')
+  }
+}
+
 function removeOpenTab(path: string) {
   useIde.setState((state) => {
     const tabs = state.tabs.filter((item) => item !== path)
@@ -965,6 +995,8 @@ function removeOpenTab(path: string) {
 }
 
 async function confirmDiscard(): Promise<boolean> {
+  // A delete, quit, or tab sheet already owns the decision. Do not stack another one or clear it.
+  if (useIde.getState().leavePrompt || deleteInflight) return false
   const dirty = dirtyPaths(useIde.getState().buffers)
   if (switchGate({ running: false, dirty, choice: null }) === 'proceed') return true
   const choice = await useIde.getState().askToLeave(dirty, 'switch')
