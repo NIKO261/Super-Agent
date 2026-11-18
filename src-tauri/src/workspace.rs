@@ -1,21 +1,26 @@
 use crate::proc::kill_tree;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri::Manager;
 
-const SKIP: &[&str] = &["node_modules", ".git", "dist", "target", ".next"];
-/// File search and the command palette share this walk. The cap is high enough for a real repo
-/// and still bounded so a giant tree cannot be read into the webview all at once.
+/// Keep this list aligned with `SKIP_DIRS` in `src/search/skip.ts`.
+const SKIP: &[&str] = &[
+    "node_modules", ".git", "dist", "build", "target", ".next", "coverage", "out",
+];
+/// File search and the command palette share this walk. Past the cap the caller is told
+/// the index was cut off, instead of looking like those files were never there.
 const MAX_FILES: usize = 20_000;
+const HARD_MAX_MATCHES: usize = 2_000;
+const HARD_MAX_MILLIS: u64 = 30_000;
 
 #[derive(Serialize)]
 pub struct Entry {
@@ -95,33 +100,72 @@ pub fn workspace_list(root: String, dir: String) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
-#[tauri::command]
-pub fn workspace_files(root: String) -> Result<Vec<Entry>, String> {
-    let root = PathBuf::from(root);
-    let mut entries = Vec::new();
-    walk(&root, &root, &mut entries)?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileList {
+    files: Vec<Entry>,
+    truncated: bool,
+    limit: usize,
+    unreadable: u32,
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<(), String> {
-    if out.len() >= MAX_FILES {
+struct WalkState {
+    files: Vec<Entry>,
+    truncated: bool,
+    unreadable: u32,
+}
+
+#[tauri::command]
+pub fn workspace_files(root: String) -> Result<FileList, String> {
+    collect_files(&PathBuf::from(root), MAX_FILES)
+}
+
+fn collect_files(root: &Path, limit: usize) -> Result<FileList, String> {
+    let mut out = WalkState { files: Vec::new(), truncated: false, unreadable: 0 };
+    walk(root, root, &mut out, limit, 0)?;
+    out.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(FileList { files: out.files, truncated: out.truncated, limit, unreadable: out.unreadable })
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut WalkState, limit: usize, depth: usize) -> Result<(), String> {
+    if out.files.len() >= limit {
+        out.truncated = true;
         return Ok(());
     }
-    for item in fs::read_dir(dir).map_err(|error| error.to_string())? {
-        if out.len() >= MAX_FILES {
+    if depth > 64 {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if dir == root {
+                return Err(error.to_string());
+            }
+            out.unreadable += 1;
+            return Ok(());
+        }
+    };
+    for item in entries {
+        if out.files.len() >= limit {
+            out.truncated = true;
             break;
         }
-        let item = item.map_err(|error| error.to_string())?;
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => {
+                out.unreadable += 1;
+                continue;
+            }
+        };
         let name = item.file_name().to_string_lossy().to_string();
-        if SKIP.contains(&name.as_str()) {
-            continue;
-        }
         let path = item.path();
         if path.is_dir() {
-            walk(root, &path, out)?;
+            if SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            walk(root, &path, out, limit, depth + 1)?;
         } else {
-            out.push(Entry {
+            out.files.push(Entry {
                 path: rel_string(root, &path),
                 name,
                 kind: "file".into(),
@@ -654,6 +698,327 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
     Ok(dir.to_string_lossy().into_owned())
 }
 
+static SEARCH_NEXT: AtomicU64 = AtomicU64::new(1);
+static SEARCH_CANCELLED_UP_TO: AtomicU64 = AtomicU64::new(0);
+
+#[tauri::command]
+pub fn workspace_search_begin() -> u64 {
+    SEARCH_NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Cancels this search and any older one still walking the tree.
+#[tauri::command]
+pub fn workspace_search_cancel(token: u64) {
+    let mut current = SEARCH_CANCELLED_UP_TO.load(Ordering::SeqCst);
+    while token > current {
+        match SEARCH_CANCELLED_UP_TO.compare_exchange(current, token, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn search_cancelled(token: u64) -> bool {
+    token <= SEARCH_CANCELLED_UP_TO.load(Ordering::SeqCst)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentHit {
+    path: String,
+    line: u32,
+    column: u32,
+    length: u32,
+    line_text: String,
+    text_offset: u32,
+    clipped_after: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSearch {
+    hits: Vec<ContentHit>,
+    scanned: u32,
+    truncated_matches: bool,
+    truncated_files: bool,
+    file_limit: u32,
+    timed_out: bool,
+    cancelled: bool,
+    skipped_large: u32,
+    skipped_binary: u32,
+    skipped_unreadable: u32,
+    bad_regex: bool,
+    failed: Option<String>,
+}
+
+fn empty_search(file_limit: u32) -> ContentSearch {
+    ContentSearch {
+        hits: Vec::new(),
+        scanned: 0,
+        truncated_matches: false,
+        truncated_files: false,
+        file_limit,
+        timed_out: false,
+        cancelled: false,
+        skipped_large: 0,
+        skipped_binary: 0,
+        skipped_unreadable: 0,
+        bad_regex: false,
+        failed: None,
+    }
+}
+
+#[tauri::command]
+pub async fn workspace_search(
+    root: String,
+    token: u64,
+    pattern: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    exclude: Vec<String>,
+    max_matches: usize,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_millis: u64,
+) -> Result<ContentSearch, String> {
+    let max_matches = max_matches.clamp(1, HARD_MAX_MATCHES);
+    let max_files = max_files.clamp(1, MAX_FILES);
+    let max_millis = max_millis.clamp(1, HARD_MAX_MILLIS);
+    let exclude: HashSet<String> = exclude.into_iter().collect();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        run_search(
+            &PathBuf::from(root),
+            &pattern,
+            case_sensitive,
+            whole_word,
+            regex,
+            &exclude,
+            max_matches,
+            max_files,
+            max_file_bytes,
+            Instant::now() + Duration::from_millis(max_millis),
+            &|| search_cancelled(token),
+        )
+    })
+    .await;
+    outcome.map_err(|error| error.to_string())
+}
+
+/// Disk search. Match rules follow the TypeScript scanner: JavaScript regex, ASCII word
+/// boundaries, UTF-16 columns, and the same ignored directory names.
+fn run_search(
+    root: &Path,
+    pattern: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+    exclude: &HashSet<String>,
+    max_matches: usize,
+    max_files: usize,
+    max_file_bytes: u64,
+    deadline: Instant,
+    is_cancelled: &dyn Fn() -> bool,
+) -> ContentSearch {
+    let mut out = empty_search(max_files as u32);
+    if pattern.is_empty() {
+        return out;
+    }
+    let matcher = match build_matcher(pattern, case_sensitive, whole_word, regex_mode) {
+        Ok(matcher) => matcher,
+        Err(()) => {
+            out.bad_regex = true;
+            return out;
+        }
+    };
+    search_dir(
+        root,
+        root,
+        0,
+        &matcher,
+        exclude,
+        &mut out,
+        max_matches,
+        max_files,
+        max_file_bytes,
+        deadline,
+        is_cancelled,
+    );
+    out
+}
+
+fn build_matcher(pattern: &str, case_sensitive: bool, whole_word: bool, regex_mode: bool) -> Result<regex::Regex, ()> {
+    let body = if regex_mode { pattern.to_string() } else { regex::escape(pattern) };
+    let source = if whole_word { format!(r"\b(?:{body})\b") } else { body };
+    regex::RegexBuilder::new(&source)
+        .case_insensitive(!case_sensitive)
+        .unicode(false)
+        .build()
+        .map_err(|_| ())
+}
+
+fn search_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    matcher: &regex::Regex,
+    exclude: &HashSet<String>,
+    out: &mut ContentSearch,
+    max_matches: usize,
+    max_files: usize,
+    max_file_bytes: u64,
+    deadline: Instant,
+    is_cancelled: &dyn Fn() -> bool,
+) {
+    if out.cancelled || out.timed_out || out.truncated_matches || out.truncated_files {
+        return;
+    }
+    if is_cancelled() {
+        out.cancelled = true;
+        return;
+    }
+    if Instant::now() >= deadline {
+        out.timed_out = true;
+        return;
+    }
+    if depth > 64 {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            if dir != root {
+                out.skipped_unreadable += 1;
+            }
+            return;
+        }
+    };
+    for item in entries {
+        if out.hits.len() >= max_matches {
+            out.truncated_matches = true;
+            return;
+        }
+        if out.scanned >= max_files as u32 {
+            out.truncated_files = true;
+            return;
+        }
+        if is_cancelled() {
+            out.cancelled = true;
+            return;
+        }
+        if Instant::now() >= deadline {
+            out.timed_out = true;
+            return;
+        }
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => {
+                out.skipped_unreadable += 1;
+                continue;
+            }
+        };
+        let name = item.file_name().to_string_lossy().to_string();
+        let path = item.path();
+        if path.is_dir() {
+            if SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            search_dir(root, &path, depth + 1, matcher, exclude, out, max_matches, max_files, max_file_bytes, deadline, is_cancelled);
+            if out.cancelled || out.timed_out || out.truncated_matches || out.truncated_files {
+                return;
+            }
+            continue;
+        }
+        let rel = rel_string(root, &path);
+        if exclude.contains(&rel) {
+            continue;
+        }
+        let bytes = item.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if bytes > max_file_bytes {
+            out.skipped_large += 1;
+            out.scanned += 1;
+            continue;
+        }
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(_) => {
+                out.skipped_unreadable += 1;
+                out.scanned += 1;
+                continue;
+            }
+        };
+        let text = match String::from_utf8(data) {
+            Ok(text) if !text.contains('\0') => text,
+            _ => {
+                out.skipped_binary += 1;
+                out.scanned += 1;
+                continue;
+            }
+        };
+        push_hits(&rel, &text, matcher, out, max_matches);
+        out.scanned += 1;
+        if out.hits.len() >= max_matches {
+            out.truncated_matches = true;
+            return;
+        }
+    }
+}
+
+fn push_hits(path: &str, text: &str, matcher: &regex::Regex, out: &mut ContentSearch, max_matches: usize) {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for (index, raw) in lines.into_iter().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        for (column, length) in line_hits(matcher, line) {
+            if out.hits.len() >= max_matches {
+                out.truncated_matches = true;
+                return;
+            }
+            let (line_text, text_offset, clipped_after) = clip_match_line(line, column, length);
+            out.hits.push(ContentHit {
+                path: path.to_string(),
+                line: (index + 1) as u32,
+                column: column as u32,
+                length: length as u32,
+                line_text,
+                text_offset,
+                clipped_after,
+            });
+        }
+    }
+}
+
+fn line_hits(matcher: &regex::Regex, line: &str) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    for found in matcher.find_iter(line) {
+        if found.as_str().is_empty() {
+            continue;
+        }
+        let column = utf16_len(&line[..found.start()]) + 1;
+        let length = utf16_len(found.as_str());
+        hits.push((column, length));
+    }
+    hits
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn clip_match_line(line: &str, column: usize, length: usize) -> (String, u32, bool) {
+    let units: Vec<u16> = line.encode_utf16().collect();
+    if units.len() <= 240 {
+        return (line.to_string(), 0, false);
+    }
+    let start = column.saturating_sub(1);
+    let from = start.saturating_sub(80);
+    let to = (start + length + 120).min(units.len());
+    let text = String::from_utf16(&units[from..to]).unwrap_or_default();
+    (text, from as u32, to < units.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1020,5 +1385,182 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn search_at(dir: &std::path::Path, pattern: &str, case_sensitive: bool, whole_word: bool, regex_mode: bool) -> super::ContentSearch {
+        let exclude = std::collections::HashSet::new();
+        super::run_search(
+            dir,
+            pattern,
+            case_sensitive,
+            whole_word,
+            regex_mode,
+            &exclude,
+            50,
+            100,
+            1_000_000,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &|| false,
+        )
+    }
+
+    #[test]
+    fn file_index_says_when_the_cap_is_hit() {
+        let dir = std::env::temp_dir().join(unique("index-cap"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..4 {
+            fs::write(dir.join(format!("f{index}.txt")), "x").unwrap();
+        }
+        let listed = super::collect_files(&dir, 2).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(listed.truncated);
+        assert_eq!(listed.files.len(), 2);
+        assert_eq!(listed.limit, 2);
+        assert_eq!(listed.unreadable, 0);
+    }
+
+    #[test]
+    fn content_search_matches_columns_and_skips_heavy_directories() {
+        let dir = std::env::temp_dir().join(unique("search-hit"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("node_modules").join("pkg")).unwrap();
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(dir.join("src").join("a.js"), "a needle b\nsee 中文\n").unwrap();
+        fs::write(dir.join("node_modules").join("pkg").join("a.js"), "needle\n").unwrap();
+        fs::write(dir.join("build").join("out.js"), "needle\n").unwrap();
+        fs::write(dir.join("src").join("bin.js"), b"needle\0hidden").unwrap();
+
+        let found = search_at(&dir, "needle", false, false, false);
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].path, "src/a.js");
+        assert_eq!(found.hits[0].line, 1);
+        assert_eq!(found.hits[0].column, 3);
+        assert_eq!(found.hits[0].length, 6);
+        assert!(found.skipped_binary >= 1);
+
+        let word = search_at(&dir, "needle", false, true, false);
+        assert_eq!(word.hits.len(), 1);
+        fs::write(dir.join("src").join("a.js"), "needlepoint\n").unwrap();
+        let missed = search_at(&dir, "needle", false, true, false);
+        assert!(missed.hits.is_empty());
+
+        let cjk = search_at(&dir, "中文", false, false, false);
+        assert!(cjk.hits.is_empty() || cjk.hits[0].column > 0);
+        fs::write(dir.join("src").join("a.js"), "见中文。\n").unwrap();
+        let cjk = search_at(&dir, "中文", false, false, false);
+        assert_eq!(cjk.hits.len(), 1);
+        assert_eq!(cjk.hits[0].column, 2);
+        assert_eq!(cjk.hits[0].length, 2);
+
+        let sensitive = search_at(&dir, "Needle", true, false, false);
+        assert!(sensitive.hits.is_empty());
+        let insensitive = search_at(&dir, "中文", false, false, false);
+        assert_eq!(insensitive.hits.len(), 1);
+
+        let bad = search_at(&dir, "(", false, false, true);
+        assert!(bad.bad_regex);
+        assert!(bad.hits.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_search_reports_a_match_cap_and_a_cancelled_walk() {
+        let dir = std::env::temp_dir().join(unique("search-cap"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..4 {
+            fs::write(dir.join(format!("f{index}.txt")), "needle\n").unwrap();
+        }
+        let exclude = std::collections::HashSet::new();
+        let capped = super::run_search(
+            &dir,
+            "needle",
+            false,
+            false,
+            false,
+            &exclude,
+            2,
+            100,
+            1_000_000,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &|| false,
+        );
+        assert_eq!(capped.hits.len(), 2);
+        assert!(capped.truncated_matches);
+
+        let allow = std::cell::Cell::new(2);
+        let cancelled = super::run_search(
+            &dir,
+            "needle",
+            false,
+            false,
+            false,
+            &exclude,
+            50,
+            100,
+            1_000_000,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &|| {
+                let left = allow.get();
+                if left == 0 {
+                    return true;
+                }
+                allow.set(left - 1);
+                false
+            },
+        );
+        assert!(cancelled.cancelled);
+        assert!(cancelled.scanned < 4, "scanned {}", cancelled.scanned);
+
+        let timed = super::run_search(
+            &dir,
+            "needle",
+            false,
+            false,
+            false,
+            &exclude,
+            50,
+            100,
+            1_000_000,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+            &|| false,
+        );
+        assert!(timed.timed_out);
+        assert_eq!(timed.scanned, 0);
+
+        let token = super::workspace_search_begin();
+        super::workspace_search_cancel(token);
+        assert!(super::search_cancelled(token));
+        let later = super::workspace_search_begin();
+        assert!(!super::search_cancelled(later));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_does_not_hide_the_rest_of_the_index() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(unique("index-skip"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("secret")).unwrap();
+        fs::write(dir.join("secret").join("nope.txt"), "x").unwrap();
+        fs::write(dir.join("visible.txt"), "x").unwrap();
+        let mut perms = fs::metadata(dir.join("secret")).unwrap().permissions();
+        perms.set_mode(0);
+        fs::set_permissions(dir.join("secret"), perms).unwrap();
+        let listed = super::collect_files(&dir, 100).unwrap();
+        let mut restore = fs::metadata(dir.join("secret")).unwrap().permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(dir.join("secret"), restore).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(listed.files.iter().any(|file| file.path == "visible.txt"));
+        assert!(!listed.files.iter().any(|file| file.path.contains("nope")));
+        assert!(listed.unreadable >= 1);
+        assert!(!listed.truncated);
     }
 }

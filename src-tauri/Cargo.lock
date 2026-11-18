@@ -3147,6 +3147,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "regex",
  "serde",
  "serde_json",
  "tauri",

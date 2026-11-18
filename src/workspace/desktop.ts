@@ -1,6 +1,7 @@
 import { baseName } from '../lib/paths'
+import { emptyReport, type SearchReport } from '../search/report'
 import { pickedFolder } from './project'
-import type { DirEntry, ExecResult, Workspace } from './types'
+import type { ContentQuery, DirEntry, ExecResult, ListedFiles, Workspace } from './types'
 
 export function isDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -27,7 +28,15 @@ export class DesktopWorkspace implements Workspace {
   }
 
   listAll(): Promise<DirEntry[]> {
+    return this.listFiles().then((listed) => listed.files)
+  }
+
+  listFiles(): Promise<ListedFiles> {
     return invoke('workspace_files', { root: this.root })
+  }
+
+  searchContent(query: ContentQuery, signal: AbortSignal): Promise<SearchReport> {
+    return searchDesktop(this.root, query, signal)
   }
 
   read(path: string): Promise<string> {
@@ -63,6 +72,39 @@ export class DesktopWorkspace implements Workspace {
       run: (id, cmd) => invoke('workspace_exec', { cwd: this.root, command: cmd, id }),
       cancel: (id) => invoke('workspace_exec_cancel', { id }),
     })
+  }
+}
+
+async function searchDesktop(root: string, query: ContentQuery, signal: AbortSignal): Promise<SearchReport> {
+  const token = await invoke<number>('workspace_search_begin')
+  const cancel = () => invoke('workspace_search_cancel', { token }).then(() => undefined, () => undefined)
+  if (signal.aborted) {
+    await cancel()
+    return { ...emptyReport(query.maxFiles), cancelled: true }
+  }
+  const onAbort = () => { void cancel() }
+  signal.addEventListener('abort', onAbort)
+  try {
+    const result = await invoke<SearchReport>('workspace_search', {
+      root,
+      token,
+      pattern: query.pattern,
+      caseSensitive: query.caseSensitive,
+      wholeWord: query.wholeWord,
+      regex: query.regex,
+      exclude: query.exclude,
+      maxMatches: query.maxMatches,
+      maxFiles: query.maxFiles,
+      maxFileBytes: query.maxFileBytes,
+      maxMillis: query.maxMillis,
+    })
+    if (signal.aborted) return { ...result, cancelled: true }
+    return result
+  } catch (error) {
+    if (signal.aborted) return { ...emptyReport(query.maxFiles), cancelled: true }
+    throw error
+  } finally {
+    signal.removeEventListener('abort', onAbort)
   }
 }
 

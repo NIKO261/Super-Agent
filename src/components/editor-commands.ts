@@ -1,6 +1,7 @@
 /** Command palette rows. The palette renders these titles and hints. */
 export const paletteEntries = [
   { id: 'files', title: '打开文件', hint: 'Ctrl+P' },
+  { id: 'find', title: '在文件中查找', hint: 'Ctrl+Shift+F' },
   { id: 'save', title: '保存', hint: 'Ctrl+S' },
   { id: 'save-all', title: '全部保存', hint: 'Ctrl+Shift+S' },
   { id: 'close-tab', title: '关闭', hint: 'Ctrl+W' },

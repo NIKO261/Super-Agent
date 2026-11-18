@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AgentPanel } from './components/AgentPanel'
 import { CommandPalette } from './components/CommandPalette'
+import { FindPanel } from './components/FindPanel'
 import { EditorPane } from './components/EditorPane'
 import { SettingsDialog } from './components/SettingsDialog'
 import { Sidebar } from './components/Sidebar'
@@ -99,6 +100,7 @@ export default function App() {
       else if (shortcut.id === 'save-all') void ide.saveAll()
       else if (shortcut.id === 'command-palette') ide.setPalette('command')
       else if (shortcut.id === 'files') ide.setPalette('files')
+      else if (shortcut.id === 'find') ide.setPalette('find')
       else if (shortcut.id === 'agent') ide.focusAgent()
       else if (shortcut.id === 'sidebar') ide.toggleSidebar()
       else if (shortcut.id === 'agent-panel') ide.toggleAgent()
@@ -128,7 +130,8 @@ export default function App() {
         {agentOpen && fitted.agent > 0 && <AgentPanel width={fitted.agent} />}
       </div>
       <StatusBar />
-      {palette && <CommandPalette />}
+      {(palette === 'command' || palette === 'files') && <CommandPalette />}
+      {palette === 'find' && <FindPanel />}
       {settingsOpen && <SettingsDialog />}
       <WorkspaceDialogs />
     </div>

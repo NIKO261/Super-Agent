@@ -41,7 +41,8 @@ type IdeState = {
   sidebarWidth: number
   agentWidth: number
   terminalHeight: number
-  palette: null | 'command' | 'files'
+  palette: null | 'command' | 'files' | 'find'
+  reveal: null | { path: string; line: number; column: number; length: number; token: number }
   settingsOpen: boolean
   sessions: Session[]
   activeSessionId: string
@@ -63,7 +64,7 @@ type IdeState = {
   boot: () => Promise<void>
   refreshDir: (dir: string) => Promise<void>
   toggleDir: (dir: string) => Promise<void>
-  openPath: (path: string) => Promise<void>
+  openPath: (path: string, focus?: { keepPalette?: boolean; reveal?: { line: number; column: number; length: number } }) => Promise<void>
   closeTab: (path: string) => Promise<void>
   closeSavedTabs: () => Promise<void>
   closeOtherTabs: (path: string) => Promise<void>
@@ -347,6 +348,7 @@ export const useIde = create<IdeState>((set, get) => ({
   agentWidth: 400,
   terminalHeight: 230,
   palette: null,
+  reveal: null,
   settingsOpen: false,
   sessions: [],
   activeSessionId: '',
@@ -458,7 +460,7 @@ export const useIde = create<IdeState>((set, get) => ({
     if (open) await get().refreshDir(dir)
     schedulePersist()
   },
-  openPath: async (path) => {
+  openPath: async (path, focus) => {
     try {
       const existing = get().buffers[path]
       const content = existing?.content ?? (await currentWorkspace().read(path))
@@ -467,7 +469,10 @@ export const useIde = create<IdeState>((set, get) => ({
         buffers: { ...state.buffers, [path]: { content, saved } },
         tabs: state.tabs.includes(path) ? state.tabs : [...state.tabs, path],
         activePath: path,
-        palette: null,
+        palette: focus?.keepPalette ? state.palette : null,
+        reveal: focus?.reveal
+          ? { path, line: focus.reveal.line, column: focus.reveal.column, length: focus.reveal.length, token: (state.reveal?.token ?? 0) + 1 }
+          : state.reveal,
       }))
       schedulePersist()
     } catch {
@@ -1154,6 +1159,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
     review: null,
     pendingPs: null,
     palette: null,
+    reveal: null,
     externalToken: current.externalToken + 1,
     workspaceEpoch: current.workspaceEpoch + 1,
   }))

@@ -330,6 +330,46 @@ button { cursor: pointer; }
 .command-row kbd, .palette footer { color: var(--faint); font-family: var(--mono); font-size: 11px; }
 .command-row span { flex: 1; }
 .palette footer { padding: 8px 12px; border-top: 1px solid var(--line); }
+.palette-note, .command-row.note { height: auto; min-height: 32px; white-space: normal; line-height: 1.45; color: var(--muted); }
+.palette-note { padding: 8px 12px 0; font-size: 12px; }
+.command-row.note { align-items: flex-start; padding: 8px; }
+.find-panel footer { white-space: normal; line-height: 1.45; }
+.find-panel { width: min(720px, calc(100vw - 32px)); }
+.find-query { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--line); padding-right: 8px; }
+.find-query input { flex: 1; width: auto; border-bottom: 0; }
+.find-options { display: flex; gap: 4px; flex: none; }
+.find-options button {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.find-options button.on { color: var(--text); border-color: var(--line-strong); background: rgba(255,255,255,0.08); }
+.find-options button:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+.find-results { max-height: min(420px, 52vh); overflow: auto; padding: 4px 6px 8px; }
+.find-file, .find-hit {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.find-file { padding: 8px 8px 2px; color: var(--text); }
+.find-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.find-file em { margin-left: auto; font-style: normal; color: var(--faint); flex: none; }
+.find-hit { padding: 2px 8px 2px 16px; color: var(--muted); }
+.find-hit.on, .find-hit:hover, .find-file:hover { background: rgba(255,255,255,0.05); color: var(--text); }
+.find-loc { width: 3em; flex: none; text-align: right; color: var(--faint); }
+.find-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.find-line mark { background: rgba(255,255,255,0.16); color: var(--text); border-radius: 2px; padding: 0 1px; }
 .inline, .sel-float {
   position: absolute;
   z-index: 4;

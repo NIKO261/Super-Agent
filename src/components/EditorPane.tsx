@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { rewrite } from '../agent/openai'
 import { editorSurface } from '../editor/surface'
 import { ensureMonaco, monaco } from '../editor/setup'
+import { selectionForMatch } from '../search/open'
 import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
 import { workspaceTitle } from '../workspace/project'
@@ -140,6 +141,18 @@ export function EditorPane() {
     editor.layout()
   }, [activePath, token, bufferReady])
 
+  const reveal = useIde((state) => state.reveal)
+  useEffect(() => {
+    const editor = editorRef.current
+    if (!editor || !reveal || reveal.path !== activePath) return
+    const model = editor.getModel()
+    if (!model) return
+    const range = selectionForMatch(reveal, model.getLineCount(), (line) => model.getLineMaxColumn(line))
+    editor.setSelection(new monaco.Selection(range.startLine, range.startColumn, range.endLine, range.endColumn))
+    editor.revealLineInCenter(range.startLine)
+    editor.focus()
+  }, [reveal, activePath, bufferReady])
+
   useEffect(() => {
     if (!inlineRequest) return
     const editor = editorRef.current
@@ -254,6 +267,7 @@ export function EditorPane() {
           </div>
           <div className="keys">
             <b>Ctrl+P</b><span>打开文件</span>
+            <b>Ctrl+Shift+F</b><span>在文件中查找</span>
             <b>Ctrl+K</b><span>改写选中的代码</span>
             <b>Ctrl+L</b><span>交给 Agent</span>
             <b>Ctrl+`</b><span>终端</span>

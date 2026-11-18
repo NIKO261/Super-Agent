@@ -17,6 +17,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             workspace::workspace_list,
             workspace::workspace_files,
+            workspace::workspace_search_begin,
+            workspace::workspace_search_cancel,
+            workspace::workspace_search,
             workspace::workspace_read,
             workspace::workspace_exists,
             workspace::workspace_create_file,

@@ -18,6 +18,16 @@ describe('editor shortcuts', () => {
     expect(key({ key: 's', meta: true, shift: true })).toEqual({ id: 'save-all', stop: true })
   })
 
+  it('opens find in files on Ctrl+Shift+F without taking Ctrl+P or Ctrl+F', () => {
+    expect(key({ key: 'f', ctrl: true, shift: true })).toEqual({ id: 'find', stop: true })
+    expect(key({ key: 'F', ctrl: true, shift: true })).toEqual({ id: 'find', stop: true })
+    expect(key({ key: 'f', meta: true, shift: true })).toEqual({ id: 'find', stop: true })
+    expect(key({ key: 'p', ctrl: true })).toEqual({ id: 'files', stop: true })
+    expect(key({ key: 'p', ctrl: true, shift: true })).toEqual({ id: 'command-palette', stop: true })
+    expect(key({ key: 'f', ctrl: true })).toBeNull()
+    expect(key({ key: 'f', shift: true })).toBeNull()
+  })
+
   it('keeps Ctrl+S on the active file and Ctrl+W on the active tab', () => {
     expect(key({ key: 's', ctrl: true })).toEqual({ id: 'save', stop: true })
     expect(key({ key: 's', meta: true })).toEqual({ id: 'save', stop: true })

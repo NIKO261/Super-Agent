@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { AX_HELP } from '../ax/help'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
+import { fileListNote, type FileListPhase } from '../search/report'
 import { pushTerminal } from '../terminal/bus'
 import { currentWorkspace } from '../workspace/active'
 import { paletteEntries, type PaletteId } from './editor-commands'
@@ -13,6 +14,7 @@ function runPalette(id: PaletteId) {
   const path = ide.activePath
   const actions: Record<PaletteId, () => void> = {
     files: () => ide.setPalette('files'),
+    find: () => ide.setPalette('find'),
     save: () => void ide.save(),
     'save-all': () => void ide.saveAll(),
     'close-tab': () => { if (path) void ide.closeTab(path) },
@@ -42,16 +44,31 @@ export function CommandPalette() {
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const [files, setFiles] = useState<string[]>([])
+  const [listPhase, setListPhase] = useState<FileListPhase>('loading')
+  const [listMeta, setListMeta] = useState({ truncated: false, limit: 0, unreadable: 0 })
   const [seenMode, setSeenMode] = useState(mode)
   if (seenMode !== mode) {
     setSeenMode(mode)
     setQuery('')
     setIndex(0)
+    if (mode === 'files') setListPhase('loading')
   }
 
   useEffect(() => {
     if (mode !== 'files') return
-    void currentWorkspace().listAll().then((items) => setFiles(items.map((item) => item.path))).catch(() => setFiles([]))
+    let dead = false
+    void currentWorkspace().listFiles().then((listed) => {
+      if (dead) return
+      setFiles(listed.files.map((item) => item.path))
+      setListMeta({ truncated: listed.truncated, limit: listed.limit, unreadable: listed.unreadable })
+      setListPhase('ready')
+    }).catch(() => {
+      if (dead) return
+      setFiles([])
+      setListMeta({ truncated: false, limit: 0, unreadable: 0 })
+      setListPhase('error')
+    })
+    return () => { dead = true }
   }, [mode])
 
   const commands = useMemo<Row[]>(() => paletteEntries.map((entry) => ({
@@ -61,9 +78,13 @@ export function CommandPalette() {
     run: () => runPalette(entry.id),
   })), [])
 
-  const rows = mode === 'files'
-    ? rankFuzzy(query, files, (item) => item).slice(0, 40).map((path) => ({ id: path, title: path, hint: '', run: () => void useIde.getState().openPath(path) }))
-    : rankFuzzy(query, commands, (item) => item.title).slice(0, 20)
+  const rows = useMemo(() => {
+    if (mode !== 'files') return rankFuzzy(query, commands, (item) => item.title).slice(0, 20)
+    return rankFuzzy(query, files, (item) => item).slice(0, 40).map((path) => ({ id: path, title: path, hint: '', run: () => void useIde.getState().openPath(path) }))
+  }, [mode, query, files, commands])
+  const listNote = mode === 'files'
+    ? fileListNote({ phase: listPhase, ...listMeta, matchCount: rows.length, query })
+    : null
 
   function choose(row: Row | undefined) {
     if (!row) return
@@ -105,8 +126,9 @@ export function CommandPalette() {
               {row.hint && <kbd>{row.hint}</kbd>}
             </button>
           ))}
-          {rows.length === 0 && <div className="command-row">没有匹配</div>}
+          {rows.length === 0 && <div className="command-row note">{listNote ?? '没有匹配'}</div>}
         </div>
+        {listNote && rows.length > 0 && <div className="palette-note">{listNote}</div>}
         <footer>↑↓ 选择 · Enter 执行 · Esc 关闭</footer>
       </div>
     </>

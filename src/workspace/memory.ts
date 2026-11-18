@@ -1,7 +1,9 @@
 import { baseName, joinPath, normalizePath, parentPath } from '../lib/paths'
-import type { DirEntry, ExecResult, Workspace } from './types'
-
-const SKIP = new Set(['node_modules', '.git', 'dist', 'target', '.next'])
+import type { SearchQuery } from '../search/match'
+import { SEARCH_LIMITS, type SearchReport } from '../search/report'
+import { byteLength, scanFiles } from '../search/scan'
+import { FILE_INDEX_LIMIT, isSkippedPath } from '../search/skip'
+import type { ContentQuery, DirEntry, ExecResult, ListedFiles, Workspace } from './types'
 
 export class MemoryWorkspace implements Workspace {
   label: string
@@ -29,13 +31,46 @@ export class MemoryWorkspace implements Workspace {
   }
 
   async listAll(): Promise<DirEntry[]> {
-    const out: DirEntry[] = []
+    return (await this.listFiles()).files
+  }
+
+  async listFiles(): Promise<ListedFiles> {
+    const files: DirEntry[] = []
     for (const [path, content] of this.files) {
-      if (path.split('/').some((part) => SKIP.has(part))) continue
-      out.push({ name: baseName(path), path, kind: 'file', bytes: content.length })
+      if (isSkippedPath(path)) continue
+      files.push({ name: baseName(path), path, kind: 'file', bytes: content.length })
     }
-    out.sort((a, b) => a.path.localeCompare(b.path))
-    return out
+    files.sort((a, b) => a.path.localeCompare(b.path))
+    const truncated = files.length > FILE_INDEX_LIMIT
+    return { files: truncated ? files.slice(0, FILE_INDEX_LIMIT) : files, truncated, limit: FILE_INDEX_LIMIT, unreadable: 0 }
+  }
+
+  async searchContent(query: ContentQuery, signal: AbortSignal): Promise<SearchReport> {
+    const exclude = new Set(query.exclude)
+    const sorted = [...this.files.entries()].filter(([path]) => !exclude.has(path) && !isSkippedPath(path))
+    sorted.sort((a, b) => a[0].localeCompare(b[0]))
+    const files: { path: string; text: string; bytes: number }[] = []
+    let truncatedFiles = false
+    for (const [path, content] of sorted) {
+      if (files.length >= query.maxFiles) {
+        truncatedFiles = true
+        break
+      }
+      files.push({ path, text: content, bytes: byteLength(content) })
+    }
+    return scanFiles({
+      files,
+      query: toQuery(query),
+      signal,
+      limits: {
+        maxMatches: query.maxMatches,
+        maxFiles: query.maxFiles,
+        maxFileBytes: query.maxFileBytes,
+        maxMillis: query.maxMillis,
+        yieldEvery: SEARCH_LIMITS.yieldEvery,
+      },
+      listTruncated: truncatedFiles,
+    })
   }
 
   async read(path: string): Promise<string> {
@@ -157,4 +192,8 @@ export class MemoryWorkspace implements Workspace {
 
 export function resolveInput(cwd: string, input: string): string {
   return joinPath(cwd, input)
+}
+
+function toQuery(query: ContentQuery): SearchQuery {
+  return { text: query.pattern, caseSensitive: query.caseSensitive, wholeWord: query.wholeWord, regex: query.regex }
 }
