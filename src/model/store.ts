@@ -11,6 +11,7 @@ import { pushTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
 import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/active'
 import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
+import { childNames, entryName, NAME_TAKEN } from '../workspace/entry'
 import { MemoryWorkspace } from '../workspace/memory'
 import { dirtyPaths, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
 import { closeGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
@@ -100,7 +101,7 @@ type IdeState = {
   submitProjectName: () => void
   cancelProjectName: () => void
   commitLayout: () => void
-  createEntry: (kind: 'file' | 'dir', dir: string) => void
+  createEntry: (kind: 'file' | 'dir', dir: string) => Promise<void>
   startRename: (path: string) => void
   setComposerValue: (value: string) => void
   commitComposer: () => Promise<void>
@@ -814,7 +815,15 @@ export const useIde = create<IdeState>((set, get) => ({
     prompt.resolve(null)
   },
   commitLayout: () => schedulePersist(),
-  createEntry: (kind, dir) => set({ composer: { kind, dir, value: kind === 'file' ? 'untitled.js' : 'folder' } }),
+  createEntry: async (kind, dir) => {
+    const listed = await currentWorkspace().list(dir).catch(() => get().entries[dir] ?? [])
+    const taken = new Set<string>([
+      ...listed.map((item) => item.name),
+      ...childNames(dir, Object.keys(get().buffers)),
+      ...childNames(dir, get().tabs),
+    ])
+    set({ composer: { kind, dir, value: entryName(kind, taken) } })
+  },
   startRename: (path) => set({ composer: { kind: 'rename', dir: parentPath(path), from: path, value: path.split('/').pop() ?? path } }),
   setComposerValue: (value) => set((state) => (state.composer ? { composer: { ...state.composer, value } } : {})),
   commitComposer: async () => {
@@ -825,8 +834,21 @@ export const useIde = create<IdeState>((set, get) => ({
       get().setStatus('名字不合法')
       return
     }
-    const path = composer.kind === 'rename' ? `${composer.dir ? `${composer.dir}/` : ''}${name}` : `${composer.dir ? `${composer.dir}/` : ''}${name}`
+    const path = `${composer.dir ? `${composer.dir}/` : ''}${name}`
+    if (composer.kind === 'rename' && composer.from === path) {
+      set({ composer: null })
+      return
+    }
+    // write() replaces bytes on purpose. A new file, folder, or rename must not use that on a path that is already there.
+    if (editorHolds(path)) {
+      get().setStatus(NAME_TAKEN)
+      return
+    }
     try {
+      if (await currentWorkspace().exists(path)) {
+        get().setStatus(NAME_TAKEN)
+        return
+      }
       if (composer.kind === 'file') {
         await writeThrough(path, '')
         await get().openPath(path)
@@ -834,13 +856,17 @@ export const useIde = create<IdeState>((set, get) => ({
         await currentWorkspace().mkdir(path)
         await get().refreshDir(composer.dir)
         set((state) => ({ expanded: { ...state.expanded, [path]: true } }))
-      } else if (composer.from && composer.from !== path) {
+      } else if (composer.from) {
         await currentWorkspace().rename(composer.from, path)
         moveOpenFiles(composer.from, path)
         await get().refreshDir(composer.dir)
       }
       set({ composer: null })
     } catch (error) {
+      if (takenError(error)) {
+        get().setStatus(NAME_TAKEN)
+        return
+      }
       get().setStatus(error instanceof Error ? error.message : '没有完成')
     }
   },
@@ -886,6 +912,16 @@ function renameBuffer(buffers: Record<string, BufferState>, from: string, to: st
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
+}
+
+function editorHolds(path: string): boolean {
+  const state = useIde.getState()
+  return Boolean(state.buffers[path]) || state.tabs.includes(path)
+}
+
+function takenError(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : '').toLowerCase()
+  return message === 'exists' || message.includes('already exists') || message.includes('file exists')
 }
 
 function blockRunning(): boolean {

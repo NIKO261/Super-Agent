@@ -138,6 +138,13 @@ pub fn workspace_read(root: String, path: String) -> Result<String, String> {
     fs::read_to_string(full).map_err(|error| error.to_string())
 }
 
+/// True when `path` is already a file or directory. Uses the OS, so Windows treats another case as the same path.
+#[tauri::command]
+pub fn workspace_exists(root: String, path: String) -> Result<bool, String> {
+    let full = resolve(&PathBuf::from(root), &path)?;
+    Ok(full.exists())
+}
+
 #[tauri::command]
 pub fn workspace_write(root: String, path: String, content: String) -> Result<(), String> {
     let full = resolve(&PathBuf::from(root), &path)?;
@@ -162,6 +169,13 @@ pub fn workspace_rename(root: String, from: String, to: String) -> Result<(), St
     let root = PathBuf::from(root);
     let source = resolve(&root, &from)?;
     let target = resolve(&root, &to)?;
+    if source == target {
+        return Ok(());
+    }
+    // fs::rename replaces an existing file. Creating or renaming must not.
+    if target.exists() {
+        return Err("exists".into());
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -171,6 +185,9 @@ pub fn workspace_rename(root: String, from: String, to: String) -> Result<(), St
 #[tauri::command]
 pub fn workspace_mkdir(root: String, path: String) -> Result<(), String> {
     let full = resolve(&PathBuf::from(root), &path)?;
+    if full.exists() {
+        return Err("exists".into());
+    }
     fs::create_dir_all(full).map_err(|error| error.to_string())
 }
 
@@ -525,7 +542,8 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
 mod tests {
     use super::{
         cancel_all_execs, cancel_exec, normalize_rel, register_exec, run_exec, run_exec_job,
-        unregister_exec, workspace_create_project, workspace_list,
+        unregister_exec, workspace_create_project, workspace_exists, workspace_list, workspace_mkdir,
+        workspace_read, workspace_rename, workspace_write,
     };
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -584,6 +602,43 @@ mod tests {
             .unwrap_err()
             .contains("parent missing"));
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_and_rename_refuse_to_replace_an_existing_path() {
+        let dir = std::env::temp_dir().join(format!("super-agent-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        // Saving still replaces the file a person already has open.
+        workspace_write(root.clone(), "untitled.js".into(), "keep".into()).unwrap();
+        workspace_write(root.clone(), "untitled.js".into(), "edited".into()).unwrap();
+        assert_eq!(workspace_read(root.clone(), "untitled.js".into()).unwrap(), "edited");
+        assert!(workspace_exists(root.clone(), "untitled.js".into()).unwrap());
+        assert!(!workspace_exists(root.clone(), "fresh.js".into()).unwrap());
+
+        let file_as_dir = workspace_mkdir(root.clone(), "untitled.js".into());
+        assert!(file_as_dir.unwrap_err().contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "untitled.js".into()).unwrap(), "edited");
+
+        workspace_mkdir(root.clone(), "folder".into()).unwrap();
+        workspace_write(root.clone(), "folder/note.txt".into(), "inside".into()).unwrap();
+        assert!(workspace_mkdir(root.clone(), "folder".into()).unwrap_err().contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "folder/note.txt".into()).unwrap(), "inside");
+
+        workspace_write(root.clone(), "a.js".into(), "A".into()).unwrap();
+        workspace_write(root.clone(), "b.js".into(), "B".into()).unwrap();
+        assert!(workspace_rename(root.clone(), "a.js".into(), "b.js".into())
+            .unwrap_err()
+            .contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "a.js".into()).unwrap(), "A");
+        assert_eq!(workspace_read(root.clone(), "b.js".into()).unwrap(), "B");
+
+        workspace_rename(root.clone(), "a.js".into(), "c.js".into()).unwrap();
+        assert_eq!(workspace_read(root.clone(), "c.js".into()).unwrap(), "A");
+        assert!(workspace_read(root.clone(), "a.js".into()).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {

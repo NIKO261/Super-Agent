@@ -16,6 +16,8 @@ export interface Workspace {
   list(dir: string): Promise<DirEntry[]>
   listAll(): Promise<DirEntry[]>
   read(path: string): Promise<string>
+  /** True when `path` is already a file or a directory. Does not create anything. */
+  exists(path: string): Promise<boolean>
   write(path: string, content: string): Promise<void>
   remove(path: string): Promise<void>
   rename(from: string, to: string): Promise<void>
