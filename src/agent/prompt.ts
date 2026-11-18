@@ -16,7 +16,7 @@ export const AX_TOOL = {
   },
 } as const
 
-export type PromptMode = 'default' | 'frontend'
+export type PromptMode = 'default' | 'frontend' | 'readonly'
 
 /** Ink direction. The model retunes the values; the names stay. */
 export const FRONTEND_TOKENS = `:root {
@@ -88,6 +88,9 @@ Delivery. If the repo has no frontend stack, write one HTML file with a plain st
 
 ${FRONTEND_TOKENS}`
 
+const READONLY = `# Read only
+This turn is read-only. Do not write, rp, rm, mv, cp, or mkdir. Do not run ps if it would change files. Use cat, rg, ls, tree, or stat, then answer. Do not claim a file changed.`
+
 const SECTIONS = [ROLE, TOOLS, WORKING, CONTEXT, AX]
 
 /**
@@ -100,8 +103,8 @@ export function wantsFrontend(text: string): boolean {
 }
 
 export function systemPrompt(mode: PromptMode = 'default'): string {
-  const parts = mode === 'frontend' ? [...SECTIONS, INTERFACE] : SECTIONS
-  return parts.join('\n\n')
+  const extra = mode === 'frontend' ? INTERFACE : mode === 'readonly' ? READONLY : ''
+  return extra ? [...SECTIONS, extra].join('\n\n') : SECTIONS.join('\n\n')
 }
 
 export function rewriteSystem(file: string, instruction: string): string {
