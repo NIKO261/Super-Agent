@@ -868,13 +868,17 @@ export const useIde = create<IdeState>((set, get) => ({
       set({ composer: null })
       return
     }
+    // exists() follows the OS. On Windows, app.tsx and App.tsx are the same file, so the
+    // check below would see the source and refuse a case-only rename. A different exact
+    // path (the in-memory workspace can hold both a.js and A.js) still refuses.
+    const renamingCase = composer.kind === 'rename' && !!composer.from && caseOnlyChange(composer.from, path)
     // write() replaces bytes on purpose. A new file, folder, or rename must not use that on a path that is already there.
     if (editorHolds(path)) {
       get().setStatus(NAME_TAKEN)
       return
     }
     try {
-      if (await currentWorkspace().exists(path)) {
+      if (!renamingCase && await currentWorkspace().exists(path)) {
         get().setStatus(NAME_TAKEN)
         return
       }
@@ -962,6 +966,11 @@ function clamp(value: number, min: number, max: number) {
 function editorHolds(path: string): boolean {
   const state = useIde.getState()
   return Boolean(state.buffers[path]) || state.tabs.includes(path)
+}
+
+/** Same path with different capitalization, such as `src/app.tsx` and `src/App.tsx`. */
+function caseOnlyChange(from: string, to: string): boolean {
+  return from !== to && from.toLowerCase() === to.toLowerCase()
 }
 
 function takenError(error: unknown): boolean {
