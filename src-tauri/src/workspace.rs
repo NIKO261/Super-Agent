@@ -2,7 +2,7 @@ use crate::proc::kill_tree;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -143,6 +143,36 @@ pub fn workspace_read(root: String, path: String) -> Result<String, String> {
 pub fn workspace_exists(root: String, path: String) -> Result<bool, String> {
     let full = resolve(&PathBuf::from(root), &path)?;
     Ok(full.exists())
+}
+
+/// Create a file that is not already there. `create_new` is atomic, so a path that appears after the
+/// exists check is left untouched. Saving an open file still goes through `workspace_write`.
+#[tauri::command]
+pub fn workspace_create_file(root: String, path: String, content: String) -> Result<(), String> {
+    let full = resolve(&PathBuf::from(&root), &path)?;
+    if full.exists() {
+        return Err("exists".into());
+    }
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "exists".into()
+            } else {
+                error.to_string()
+            }
+        })?;
+    if let Err(error) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&full);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -542,8 +572,8 @@ pub fn workspace_prepare_sample(app: AppHandle, files: std::collections::HashMap
 mod tests {
     use super::{
         cancel_all_execs, cancel_exec, normalize_rel, register_exec, run_exec, run_exec_job,
-        unregister_exec, workspace_create_project, workspace_exists, workspace_list, workspace_mkdir,
-        workspace_read, workspace_rename, workspace_write,
+        unregister_exec, workspace_create_file, workspace_create_project, workspace_exists, workspace_list,
+        workspace_mkdir, workspace_read, workspace_rename, workspace_write,
     };
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -615,8 +645,14 @@ mod tests {
         workspace_write(root.clone(), "untitled.js".into(), "keep".into()).unwrap();
         workspace_write(root.clone(), "untitled.js".into(), "edited".into()).unwrap();
         assert_eq!(workspace_read(root.clone(), "untitled.js".into()).unwrap(), "edited");
+        assert!(workspace_create_file(root.clone(), "untitled.js".into(), String::new())
+            .unwrap_err()
+            .contains("exists"));
+        assert_eq!(workspace_read(root.clone(), "untitled.js".into()).unwrap(), "edited");
+        workspace_create_file(root.clone(), "fresh.js".into(), String::new()).unwrap();
+        assert_eq!(workspace_read(root.clone(), "fresh.js".into()).unwrap(), "");
         assert!(workspace_exists(root.clone(), "untitled.js".into()).unwrap());
-        assert!(!workspace_exists(root.clone(), "fresh.js".into()).unwrap());
+        assert!(workspace_exists(root.clone(), "fresh.js".into()).unwrap());
 
         let file_as_dir = workspace_mkdir(root.clone(), "untitled.js".into());
         assert!(file_as_dir.unwrap_err().contains("exists"));

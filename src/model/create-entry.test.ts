@@ -84,6 +84,36 @@ describe('creating and renaming an entry', () => {
     expect(useIde.getState().composer).toEqual({ kind: 'dir', dir: '', value: 'folder-2' })
   })
 
+  it('skips a default the workspace treats as the same path', async () => {
+    const workspace = new MemoryWorkspace({ 'UNTITLED.JS': 'keep' })
+    workspace.exists = async (path) => Object.keys(workspace.snapshot()).some((item) => item.toLowerCase() === path.toLowerCase())
+      || (await MemoryWorkspace.prototype.exists.call(workspace, path))
+    setWorkspace(workspace)
+    await useIde.getState().createEntry('file', '')
+    expect(useIde.getState().composer).toEqual({ kind: 'file', dir: '', value: 'untitled-2.js' })
+    expect(await workspace.read('UNTITLED.JS')).toBe('keep')
+  })
+
+  it('does not truncate a file that appears after the existence check', async () => {
+    const workspace = new MemoryWorkspace({ 'untitled.js': 'keep' })
+    workspace.exists = async () => false
+    const write = vi.spyOn(workspace, 'write')
+    setWorkspace(workspace)
+    useIde.setState({
+      composer: { kind: 'file', dir: '', value: 'untitled.js' },
+      tabs: [],
+      buffers: {},
+      activePath: null,
+      status: '',
+    })
+    await useIde.getState().commitComposer()
+    expect(write).not.toHaveBeenCalled()
+    expect(await workspace.read('untitled.js')).toBe('keep')
+    expect(useIde.getState().buffers['untitled.js']).toBeUndefined()
+    expect(useIde.getState().composer?.value).toBe('untitled.js')
+    expect(useIde.getState().status).toBe('这个名字已经在了，没有覆盖')
+  })
+
   it('skips untitled.js when that name is only an open buffer', async () => {
     setWorkspace(new MemoryWorkspace({}))
     useIde.setState({

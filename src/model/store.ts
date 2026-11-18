@@ -185,6 +185,17 @@ async function removeThrough(path: string) {
   schedulePersist()
 }
 
+async function createFileThrough(path: string, content: string) {
+  await currentWorkspace().createFile(path, content)
+  const state = useIde.getState()
+  const buffers = { ...state.buffers }
+  if (buffers[path] || state.tabs.includes(path)) buffers[path] = { content, saved: content }
+  useIde.setState({ buffers, externalToken: state.externalToken + 1 })
+  await state.refreshDir(parentPath(path))
+  if (parentPath(path) !== '') await state.refreshDir('')
+  schedulePersist()
+}
+
 async function writeThrough(path: string, content: string) {
   await currentWorkspace().write(path, content)
   const state = useIde.getState()
@@ -822,7 +833,19 @@ export const useIde = create<IdeState>((set, get) => ({
       ...childNames(dir, Object.keys(get().buffers)),
       ...childNames(dir, get().tabs),
     ])
-    set({ composer: { kind, dir, value: entryName(kind, taken) } })
+    const prefix = dir ? `${dir}/` : ''
+    let value = entryName(kind, taken)
+    // exists() follows the filesystem, so Windows treats UNTITLED.JS and untitled.js as one path.
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const path = `${prefix}${value}`
+      const occupied = editorHolds(path) || await currentWorkspace().exists(path).catch(() => false)
+      if (!occupied) break
+      taken.add(value)
+      const next = entryName(kind, taken)
+      if (next === value) break
+      value = next
+    }
+    set({ composer: { kind, dir, value } })
   },
   startRename: (path) => set({ composer: { kind: 'rename', dir: parentPath(path), from: path, value: path.split('/').pop() ?? path } }),
   setComposerValue: (value) => set((state) => (state.composer ? { composer: { ...state.composer, value } } : {})),
@@ -850,7 +873,7 @@ export const useIde = create<IdeState>((set, get) => ({
         return
       }
       if (composer.kind === 'file') {
-        await writeThrough(path, '')
+        await createFileThrough(path, '')
         await get().openPath(path)
       } else if (composer.kind === 'dir') {
         await currentWorkspace().mkdir(path)

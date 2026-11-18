@@ -51,7 +51,17 @@ export class MemoryWorkspace implements Workspace {
     return this.files.has(key) || this.dirs.has(key)
   }
 
-  /** Replaces an existing file. Saves, the agent, and Ax rely on that. Creating a path must check exists() first. */
+  /** Fails when the path is already a file or a directory. Does not replace those bytes. */
+  async createFile(path: string, content: string): Promise<void> {
+    const key = normalizePath(path)
+    if (!key) throw new Error('bad path')
+    if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
+    this.ensureDir(parentPath(key))
+    if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
+    this.files.set(key, content)
+  }
+
+  /** Replaces an existing file. Saves, the agent, and Ax rely on that. */
   async write(path: string, content: string): Promise<void> {
     const key = normalizePath(path)
     if (!key) throw new Error('bad path')
