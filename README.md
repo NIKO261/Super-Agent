@@ -95,5 +95,6 @@ npm run desktop:build
 | Ctrl+L | 聚焦 Agent |
 | Ctrl+` | 终端 |
 | Ctrl+S | 保存 |
+| Ctrl+Shift+S | 全部保存 |
 | Ctrl+Enter | 发送给 Agent |
 | 新建项目 / 打开文件夹 | 标题栏、欢迎页、命令面板 |

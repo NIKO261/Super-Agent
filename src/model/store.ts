@@ -65,6 +65,9 @@ type IdeState = {
   toggleDir: (dir: string) => Promise<void>
   openPath: (path: string) => Promise<void>
   closeTab: (path: string) => Promise<void>
+  closeSavedTabs: () => Promise<void>
+  closeOtherTabs: (path: string) => Promise<void>
+  closeAllTabs: () => Promise<void>
   save: () => Promise<void>
   saveAll: () => Promise<boolean>
   onUserEdit: (path: string, content: string) => void
@@ -116,6 +119,8 @@ let inflight: AbortController | null = null
 let persistTimer = 0
 /** One dirty-tab prompt at a time. A second close while it is open, or while its save is still writing, must not discard. */
 const tabCloseInflight = new Set<string>()
+/** Close saved, close others, or close all. A second batch must not stack another sheet or discard under the first. */
+let batchTabsInflight = false
 /** One sidebar delete at a time. A second delete while the sheet is open must not delete or discard. */
 let deleteInflight = false
 
@@ -476,8 +481,8 @@ export const useIde = create<IdeState>((set, get) => ({
       schedulePersist()
       return
     }
-    // A quit, project switch, or another tab close already owns the sheet. Do not stack a second one.
-    if (get().leavePrompt || tabCloseInflight.has(path)) return
+    // A quit, project switch, batch close, or another tab close already owns the sheet. Do not stack a second one.
+    if (get().leavePrompt || tabCloseInflight.has(path) || batchTabsInflight) return
     tabCloseInflight.add(path)
     try {
       const choice = await get().askToLeave([path], 'tab')
@@ -505,6 +510,42 @@ export const useIde = create<IdeState>((set, get) => ({
       flushPersist()
     } finally {
       tabCloseInflight.delete(path)
+    }
+  },
+  closeSavedTabs: async () => {
+    if (batchTabsBlocked()) return
+    const dirty = new Set(dirtyTabsIn(get().tabs))
+    const clean = get().tabs.filter((path) => !dirty.has(path))
+    if (clean.length === 0) return
+    batchTabsInflight = true
+    try {
+      for (const path of clean) removeOpenTab(path)
+      flushPersist()
+    } finally {
+      batchTabsInflight = false
+    }
+  },
+  closeOtherTabs: async (keep) => {
+    if (batchTabsBlocked()) return
+    if (!get().tabs.includes(keep)) return
+    const others = get().tabs.filter((path) => path !== keep)
+    if (others.length === 0) return
+    batchTabsInflight = true
+    try {
+      await closeListedTabs(others)
+    } finally {
+      batchTabsInflight = false
+    }
+  },
+  closeAllTabs: async () => {
+    if (batchTabsBlocked()) return
+    const paths = [...get().tabs]
+    if (paths.length === 0) return
+    batchTabsInflight = true
+    try {
+      await closeListedTabs(paths)
+    } finally {
+      batchTabsInflight = false
     }
   },
   save: async () => {
@@ -990,6 +1031,63 @@ async function deleteNow(path: string) {
   } catch (error) {
     useIde.getState().setStatus(error instanceof Error ? `删不掉：${error.message}` : '删不掉')
   }
+}
+
+function batchTabsBlocked(): boolean {
+  return Boolean(useIde.getState().leavePrompt) || tabCloseInflight.size > 0 || batchTabsInflight
+}
+
+/** Dirty tabs in the given order. A missing buffer is clean, same as closeTab. */
+function dirtyTabsIn(paths: readonly string[]): string[] {
+  const buffers = useIde.getState().buffers
+  return paths.filter((path) => {
+    const buffer = buffers[path]
+    return Boolean(buffer && buffer.content !== buffer.saved)
+  })
+}
+
+/**
+ * Close these tabs together.
+ * When none of them are dirty, close them now. Otherwise one sheet lists only the dirty paths.
+ * Cancel closes none of them. A failed save closes none of them and keeps every edit.
+ * Save writes only these dirty snapshots, never a tab that is staying open.
+ * A keystroke during that write keeps that one file open; the rest still close.
+ */
+async function closeListedTabs(paths: readonly string[]) {
+  const dirty = dirtyTabsIn(paths)
+  if (dirty.length === 0) {
+    for (const path of paths) removeOpenTab(path)
+    flushPersist()
+    return
+  }
+  const choice = await useIde.getState().askToLeave(dirty, 'tab')
+  if (choice === 'save') {
+    for (const path of dirty) {
+      const current = useIde.getState().buffers[path]
+      if (!current || current.content === current.saved) continue
+      const result = await writeBufferSnapshot(path, current.content)
+      if (!result.ok) {
+        useIde.getState().setStatus(leaveSaveStatus(result.error, path))
+        schedulePersist()
+        return
+      }
+    }
+    useIde.getState().setStatus('已保存')
+    // A newer keystroke keeps that file open. Every other requested tab still closes.
+    let closed = 0
+    for (const path of paths) {
+      const latest = useIde.getState().buffers[path]
+      if (latest && latest.content !== latest.saved) continue
+      removeOpenTab(path)
+      closed += 1
+    }
+    if (closed > 0) flushPersist()
+    else schedulePersist()
+    return
+  }
+  if (closeGuardDecision(dirty, choice) !== 'close') return
+  for (const path of paths) removeOpenTab(path)
+  flushPersist()
 }
 
 function removeOpenTab(path: string) {

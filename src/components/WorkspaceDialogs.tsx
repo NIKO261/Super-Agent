@@ -49,7 +49,7 @@ export function WorkspaceDialogs() {
 }
 
 export function LeaveSheet({ paths, reason, onLeave }: { paths: string[]; reason: LeaveReason; onLeave: (choice: LeaveChoice) => void }) {
-  const copy = leaveCopy(reason)
+  const copy = leaveCopy(reason, paths.length)
   return (
     <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="leave-title">
       <h2 id="leave-title">{copy.title}</h2>

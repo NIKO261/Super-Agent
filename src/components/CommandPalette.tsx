@@ -4,8 +4,38 @@ import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { pushTerminal } from '../terminal/bus'
 import { currentWorkspace } from '../workspace/active'
+import { paletteEntries, type PaletteId } from './editor-commands'
 
 type Row = { id: string; title: string; hint: string; run: () => void }
+
+function runPalette(id: PaletteId) {
+  const ide = useIde.getState()
+  const path = ide.activePath
+  const actions: Record<PaletteId, () => void> = {
+    files: () => ide.setPalette('files'),
+    save: () => void ide.save(),
+    'save-all': () => void ide.saveAll(),
+    'close-tab': () => { if (path) void ide.closeTab(path) },
+    'close-others': () => { if (path) void ide.closeOtherTabs(path) },
+    'close-saved': () => void ide.closeSavedTabs(),
+    'close-all': () => void ide.closeAllTabs(),
+    inline: () => ide.askInline(),
+    agent: () => ide.focusAgent(),
+    terminal: () => ide.toggleTerminal(),
+    ax: () => ide.setTerminalMode('ax'),
+    ps: () => ide.setTerminalMode('ps'),
+    help: () => { ide.focusTerminal(); pushTerminal(`\x1b[90m${AX_HELP}\x1b[0m\r\n`) },
+    sidebar: () => ide.toggleSidebar(),
+    panel: () => ide.toggleAgent(),
+    new: () => ide.newSession(),
+    undo: () => void ide.undoAgent(),
+    settings: () => ide.setSettingsOpen(true),
+    'new-project': () => void ide.newProject(),
+    folder: () => void ide.openFolder(),
+    reset: () => void ide.resetSample(),
+  }
+  actions[id]()
+}
 
 export function CommandPalette() {
   const mode = useIde((state) => state.palette)
@@ -24,24 +54,12 @@ export function CommandPalette() {
     void currentWorkspace().listAll().then((items) => setFiles(items.map((item) => item.path))).catch(() => setFiles([]))
   }, [mode])
 
-  const commands = useMemo<Row[]>(() => [
-    { id: 'files', title: '打开文件', hint: 'Ctrl+P', run: () => useIde.getState().setPalette('files') },
-    { id: 'save', title: '保存', hint: 'Ctrl+S', run: () => void useIde.getState().save() },
-    { id: 'inline', title: '改写选区', hint: 'Ctrl+K', run: () => useIde.getState().askInline() },
-    { id: 'agent', title: '聚焦 Agent', hint: 'Ctrl+L', run: () => useIde.getState().focusAgent() },
-    { id: 'terminal', title: '切换终端', hint: 'Ctrl+`', run: () => useIde.getState().toggleTerminal() },
-    { id: 'ax', title: '终端切到 Ax', hint: '', run: () => useIde.getState().setTerminalMode('ax') },
-    { id: 'ps', title: '终端切到 PowerShell', hint: '', run: () => useIde.getState().setTerminalMode('ps') },
-    { id: 'help', title: '在终端显示 Ax 语法', hint: 'help', run: () => { useIde.getState().focusTerminal(); pushTerminal(`\x1b[90m${AX_HELP}\x1b[0m\r\n`) } },
-    { id: 'sidebar', title: '切换资源管理器', hint: 'Ctrl+B', run: () => useIde.getState().toggleSidebar() },
-    { id: 'panel', title: '切换 Agent 面板', hint: 'Ctrl+\\', run: () => useIde.getState().toggleAgent() },
-    { id: 'new', title: '新的 Agent 对话', hint: '', run: () => useIde.getState().newSession() },
-    { id: 'undo', title: '撤销 Agent 的上一轮修改', hint: '', run: () => void useIde.getState().undoAgent() },
-    { id: 'settings', title: '模型设置', hint: '', run: () => useIde.getState().setSettingsOpen(true) },
-    { id: 'new-project', title: '新建项目', hint: '', run: () => void useIde.getState().newProject() },
-    { id: 'folder', title: '打开文件夹', hint: '', run: () => void useIde.getState().openFolder() },
-    { id: 'reset', title: '重置示例项目 lumen', hint: '', run: () => void useIde.getState().resetSample() },
-  ], [])
+  const commands = useMemo<Row[]>(() => paletteEntries.map((entry) => ({
+    id: entry.id,
+    title: entry.title,
+    hint: entry.hint,
+    run: () => runPalette(entry.id),
+  })), [])
 
   const rows = mode === 'files'
     ? rankFuzzy(query, files, (item) => item).slice(0, 40).map((path) => ({ id: path, title: path, hint: '', run: () => void useIde.getState().openPath(path) }))

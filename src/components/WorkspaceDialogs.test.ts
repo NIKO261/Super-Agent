@@ -38,6 +38,23 @@ describe('leave dialog', () => {
     buttons(sheet).find((button) => button.label === '留下')?.onClick()
     expect(choice).toBe('cancel')
   })
+
+  it('says 这些文件 only when a tab sheet lists more than one path', () => {
+    const one = textOf(LeaveSheet({ paths: ['a.js'], reason: 'tab', onLeave: () => undefined }))
+    const many = textOf(LeaveSheet({ paths: ['a.js', 'b.js'], reason: 'tab', onLeave: () => undefined }))
+    expect(one).toContain('这个文件还没保存')
+    expect(one).not.toContain('这些文件')
+    expect(many).toContain('这些文件还没保存')
+    expect(many).toContain('a.js')
+    expect(many).toContain('b.js')
+    expect(buttons(LeaveSheet({ paths: ['a.js', 'b.js'], reason: 'tab', onLeave: () => undefined })).map((button) => button.label)).toEqual(['留下', '放弃修改', '保存并关闭'])
+    const quitting = textOf(LeaveSheet({ paths: ['a.js', 'b.js'], reason: 'quit', onLeave: () => undefined }))
+    expect(quitting).toContain('退出前还有未保存的文件')
+    expect(quitting).not.toContain('这些文件还没保存')
+    const switching = textOf(LeaveSheet({ paths: ['a.js', 'b.js'], reason: 'switch', onLeave: () => undefined }))
+    expect(switching).toContain('这些文件还没保存')
+    expect(switching).toContain('换项目')
+  })
 })
 
 function labels(reason: LeaveReason): string[] {

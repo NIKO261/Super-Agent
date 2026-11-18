@@ -8,6 +8,7 @@ import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
 import { workspaceTitle } from '../workspace/project'
 import { Button } from './ui/button'
+import { tabMenuItems, type TabMenuId } from './editor-commands'
 import type { DirEntry } from '../workspace/types'
 
 const emptyEntries: DirEntry[] = []
@@ -36,6 +37,13 @@ export function EditorPane() {
   }, [activePath])
   const [inline, setInline] = useState<{ top: number; left: number; value: string; busy: boolean } | null>(null)
   const [float, setFloat] = useState<{ top: number; left: number } | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; path: string } | null>(null)
+
+  useEffect(() => {
+    const close = () => setMenu(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [])
 
   useEffect(() => {
     ensureMonaco()
@@ -196,7 +204,14 @@ export function EditorPane() {
             const buffer = buffers[path]
             const dirty = buffer ? buffer.content !== buffer.saved : false
             return (
-              <div key={path} className={path === activePath ? 'tab on' : 'tab'}>
+              <div
+                key={path}
+                className={path === activePath ? 'tab on' : 'tab'}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  setMenu({ x: event.clientX, y: event.clientY, path })
+                }}
+              >
                 <button type="button" className="tab-name" title={path} onClick={() => void useIde.getState().openPath(path)}>
                   {dirty && <i />}
                   {path.split('/').pop()}
@@ -207,6 +222,23 @@ export function EditorPane() {
               </div>
             )
           })}
+        </div>
+      )}
+      {menu && tabs.includes(menu.path) && (
+        <div className="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}>
+          {tabMenuItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                const path = menu.path
+                setMenu(null)
+                runTabMenu(item.id, path)
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
       )}
       <div className="editor-stage">
@@ -284,6 +316,14 @@ export function EditorPane() {
       )}
     </div>
   )
+}
+
+function runTabMenu(id: TabMenuId, path: string) {
+  const ide = useIde.getState()
+  if (id === 'close') void ide.closeTab(path)
+  else if (id === 'close-others') void ide.closeOtherTabs(path)
+  else if (id === 'close-saved') void ide.closeSavedTabs()
+  else void ide.closeAllTabs()
 }
 
 function DiffView({ path, before, after, onAccept, onReject }: { path: string; before: string; after: string; onAccept?: () => void; onReject: () => void }) {

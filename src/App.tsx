@@ -13,6 +13,7 @@ import { flushPersistedState, useIde } from './model/store'
 import { cancelAllExec, isDesktop, ptyKill, releaseDesktopProcesses } from './workspace/desktop'
 import { dirtyPaths } from './workspace/project'
 import { installCloseGuard } from './window/close-guard'
+import { matchShortcut } from './window/keys'
 
 export default function App() {
   const sidebarOpen = useIde((state) => state.sidebarOpen)
@@ -78,42 +79,9 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const key = event.key.toLowerCase()
-      const meta = event.ctrlKey || event.metaKey
-      if (!meta && event.key !== 'Escape') return
-      if (meta && key === 's') {
-        event.preventDefault()
-        event.stopPropagation()
-        void useIde.getState().save()
-      } else if (meta && event.shiftKey && key === 'p') {
-        event.preventDefault()
-        event.stopPropagation()
-        useIde.getState().setPalette('command')
-      } else if (meta && key === 'p') {
-        event.preventDefault()
-        event.stopPropagation()
-        useIde.getState().setPalette('files')
-      } else if (meta && key === 'l') {
-        event.preventDefault()
-        useIde.getState().focusAgent()
-      } else if (meta && key === 'b') {
-        event.preventDefault()
-        useIde.getState().toggleSidebar()
-      } else if (meta && key === '\\') {
-        event.preventDefault()
-        useIde.getState().toggleAgent()
-      } else if (meta && (key === '`' || event.code === 'Backquote')) {
-        event.preventDefault()
-        useIde.getState().toggleTerminal()
-      } else if (meta && key === 'k') {
-        event.preventDefault()
-        event.stopPropagation()
-        useIde.getState().askInline()
-      } else if (meta && key === 'w') {
-        event.preventDefault()
-        const path = useIde.getState().activePath
-        if (path) useIde.getState().closeTab(path)
-      } else if (event.key === 'Escape') {
+      const shortcut = matchShortcut(event)
+      if (!shortcut) return
+      if (shortcut.id === 'escape') {
         const state = useIde.getState()
         if (state.projectPrompt) state.cancelProjectName()
         else if (state.leavePrompt) state.answerLeave('cancel')
@@ -122,6 +90,23 @@ export default function App() {
         else if (state.palette) state.setPalette(null)
         else if (state.settingsOpen) state.setSettingsOpen(false)
         else if (state.diff) state.clearDiff()
+        return
+      }
+      event.preventDefault()
+      if (shortcut.stop) event.stopPropagation()
+      const ide = useIde.getState()
+      if (shortcut.id === 'save') void ide.save()
+      else if (shortcut.id === 'save-all') void ide.saveAll()
+      else if (shortcut.id === 'command-palette') ide.setPalette('command')
+      else if (shortcut.id === 'files') ide.setPalette('files')
+      else if (shortcut.id === 'agent') ide.focusAgent()
+      else if (shortcut.id === 'sidebar') ide.toggleSidebar()
+      else if (shortcut.id === 'agent-panel') ide.toggleAgent()
+      else if (shortcut.id === 'terminal') ide.toggleTerminal()
+      else if (shortcut.id === 'inline') ide.askInline()
+      else if (shortcut.id === 'close-tab') {
+        const path = ide.activePath
+        if (path) void ide.closeTab(path)
       }
     }
     window.addEventListener('keydown', onKey, true)
