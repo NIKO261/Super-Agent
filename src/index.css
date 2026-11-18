@@ -278,9 +278,13 @@ button { cursor: pointer; }
   line-height: 1.5;
 }
 .compose-bar { display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 11px; }
-.at-menu { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg-raised); }
+.at-menu { border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: 280px; background: var(--bg-raised); }
 .at-menu button { width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; font-family: var(--mono); font-size: 12px; }
 .at-menu button.on, .at-menu button:hover { background: rgba(255,255,255,0.08); }
+.slash-row { display: flex; align-items: baseline; gap: 8px; }
+.slash-token { flex: none; }
+.slash-hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-family: var(--ui); }
+.slash-alias { flex: none; color: var(--faint); }
 .prompts { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 6px 2px 2px; }
 .prompts h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.02em; }
 .prompts p { margin: 0; color: var(--muted); line-height: 1.5; max-width: 36em; }

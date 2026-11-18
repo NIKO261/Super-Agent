@@ -25,6 +25,16 @@ describe('system prompt', () => {
     expect(prompt.length).toBeLessThan(2600)
   })
 
+  it('adds a read-only rule without the interface section', () => {
+    const quiet = systemPrompt('readonly')
+    expect(quiet.startsWith(prompt)).toBe(true)
+    expect(quiet).toContain('# Read only')
+    expect(quiet).toContain('Do not write')
+    expect(quiet).not.toContain('# Interface')
+    expect(quiet).not.toContain(FRONTEND_TOKENS)
+    expect(quiet.length).toBeLessThan(3200)
+  })
+
   it('adds design rules only in frontend mode', () => {
     const visual = systemPrompt('frontend')
     expect(visual.startsWith(prompt)).toBe(true)
