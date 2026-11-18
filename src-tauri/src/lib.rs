@@ -18,6 +18,8 @@ pub fn run() {
             workspace::workspace_list,
             workspace::workspace_files,
             workspace::workspace_read,
+            workspace::workspace_exists,
+            workspace::workspace_create_file,
             workspace::workspace_write,
             workspace::workspace_remove,
             workspace::workspace_rename,

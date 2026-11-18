@@ -45,6 +45,23 @@ export class MemoryWorkspace implements Workspace {
     return content
   }
 
+  async exists(path: string): Promise<boolean> {
+    const key = normalizePath(path)
+    if (!key) return true
+    return this.files.has(key) || this.dirs.has(key)
+  }
+
+  /** Fails when the path is already a file or a directory. Does not replace those bytes. */
+  async createFile(path: string, content: string): Promise<void> {
+    const key = normalizePath(path)
+    if (!key) throw new Error('bad path')
+    if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
+    this.ensureDir(parentPath(key))
+    if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
+    this.files.set(key, content)
+  }
+
+  /** Replaces an existing file. Saves, the agent, and Ax rely on that. */
   async write(path: string, content: string): Promise<void> {
     const key = normalizePath(path)
     if (!key) throw new Error('bad path')
@@ -69,13 +86,18 @@ export class MemoryWorkspace implements Workspace {
     const source = normalizePath(from)
     const target = normalizePath(to)
     if (!source || !target) throw new Error('bad path')
+    if (source === target) return
     const keys = [...this.files.keys()].filter((item) => item === source || item.startsWith(`${source}/`))
     const dirs = [...this.dirs].filter((item) => item === source || item.startsWith(`${source}/`))
     if (keys.length === 0 && dirs.length === 0) throw new Error(`not found ${source}`)
+    if (this.files.has(target) || this.dirs.has(target)) throw new Error('exists')
+    const moving = new Set(keys)
+    const nextKeys = keys.map((key) => target + key.slice(source.length))
+    if (nextKeys.some((key) => !moving.has(key) && this.files.has(key))) throw new Error('exists')
     for (const key of keys) {
       const next = target + key.slice(source.length)
       this.files.set(next, this.files.get(key) ?? '')
-      this.files.delete(key)
+      if (next !== key) this.files.delete(key)
       this.ensureDir(parentPath(next))
     }
     for (const dir of dirs) {
@@ -88,6 +110,7 @@ export class MemoryWorkspace implements Workspace {
   async mkdir(path: string): Promise<void> {
     const key = normalizePath(path)
     if (!key) throw new Error('bad path')
+    if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
     this.ensureDir(key)
   }
 

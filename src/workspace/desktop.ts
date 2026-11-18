@@ -34,6 +34,14 @@ export class DesktopWorkspace implements Workspace {
     return invoke('workspace_read', { root: this.root, path })
   }
 
+  exists(path: string): Promise<boolean> {
+    return invoke('workspace_exists', { root: this.root, path })
+  }
+
+  createFile(path: string, content: string): Promise<void> {
+    return invoke('workspace_create_file', { root: this.root, path, content })
+  }
+
   write(path: string, content: string): Promise<void> {
     return invoke('workspace_write', { root: this.root, path, content })
   }
