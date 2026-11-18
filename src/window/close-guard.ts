@@ -1,7 +1,11 @@
 export type LeaveReason = 'switch' | 'quit' | 'tab' | 'delete'
 export type LeaveChoice = 'cancel' | 'discard' | 'save'
 
-export function leaveCopy(reason: LeaveReason): { title: string; body: string; confirm: string; save: string } {
+/**
+ * `count` is how many paths the sheet lists.
+ * Quit, switch, and delete stay the same. A single tab stays singular; several tabs say 这些文件.
+ */
+export function leaveCopy(reason: LeaveReason, count = 1): { title: string; body: string; confirm: string; save: string } {
   if (reason === 'quit') {
     return {
       title: '退出前还有未保存的文件',
@@ -12,7 +16,7 @@ export function leaveCopy(reason: LeaveReason): { title: string; body: string; c
   }
   if (reason === 'tab') {
     return {
-      title: '这个文件还没保存',
+      title: count > 1 ? '这些文件还没保存' : '这个文件还没保存',
       body: '可以保存后关闭，留下继续编辑，或放弃这些修改。',
       confirm: '放弃修改',
       save: '保存并关闭',
