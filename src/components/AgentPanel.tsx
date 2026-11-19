@@ -2,8 +2,9 @@ import { Loader2, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { wantsFrontend } from '../agent/prompt'
-import { draftToSend } from '../model/draft'
+import { supportsVision } from '../agent/catalog'
+import { isAllowedImageType, isImageDataUrl, MAX_IMAGE_BYTES, MAX_IMAGES, turnToSend } from '../agent/images'
+import { wantsFrontend, type PromptMode } from '../agent/prompt'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { currentWorkspace } from '../workspace/active'
@@ -30,6 +31,8 @@ export function AgentPanel({ width }: { width: number }) {
   const sessions = useIde((state) => state.sessions)
   const activeId = useIde((state) => state.activeSessionId)
   const running = useIde((state) => state.running)
+  const model = useIde((state) => state.settings.model)
+  const vision = supportsVision(model)
   const selection = useIde((state) => state.selection)
   const focusToken = useIde((state) => state.agentFocus)
   const undoable = useIde((state) => state.undo.length)
@@ -37,12 +40,14 @@ export function AgentPanel({ width }: { width: number }) {
   const [text, setText] = useState('')
   const [frontend, setFrontend] = useState(false)
   const [mentions, setMentions] = useState<string[]>([])
+  const [images, setImages] = useState<AttachedImage[]>([])
   const [at, setAt] = useState<{ query: string; index: number } | null>(null)
   const [slash, setSlash] = useState<{ query: string; index: number } | null>(null)
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null)
   const [help, setHelp] = useState<number | null>(null)
   const [files, setFiles] = useState<string[]>([])
   const box = useRef<HTMLTextAreaElement>(null)
+  const imageInput = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const pendingCaret = useRef<number | null>(null)
   const [caretTick, setCaretTick] = useState(0)
@@ -116,6 +121,45 @@ export function AgentPanel({ width }: { width: number }) {
     return (current + dir + count) % count
   }
 
+  function deliver(raw: string, mode: PromptMode | undefined) {
+    const plan = turnToSend(raw, images.length, supportsVision(useIde.getState().settings.model))
+    if (!plan.ok) {
+      if (plan.reason === 'no-vision') useIde.getState().setStatus('这个模型不看图片。换到 DeepSeek V4.1 Flash，或先拿掉图片。')
+      return
+    }
+    const urls = plan.images ? images.map((item) => item.url) : undefined
+    setText('')
+    setMentions([])
+    setImages([])
+    setHelp(null)
+    void useIde.getState().send(plan.text, mentions, mode, urls)
+  }
+
+  async function addImages(files: readonly File[]) {
+    if (!supportsVision(useIde.getState().settings.model)) return
+    const room = MAX_IMAGES - images.length
+    if (room <= 0) {
+      useIde.getState().setStatus('一次最多 4 张图片')
+      return
+    }
+    const next: AttachedImage[] = []
+    let skipped = files.length > room
+    for (const file of files.slice(0, room)) {
+      if (!isAllowedImageType(file.type) || file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
+        skipped = true
+        continue
+      }
+      const url = await readDataUrl(file)
+      if (!isImageDataUrl(url)) {
+        skipped = true
+        continue
+      }
+      next.push({ id: crypto.randomUUID(), name: file.name || '图片', url })
+    }
+    if (next.length) setImages((current) => [...current, ...next].slice(0, MAX_IMAGES))
+    if (skipped) useIde.getState().setStatus('有的图片没附上。只要 png、jpeg、gif、webp，每张不超过 4MB，一次最多 4 张。')
+  }
+
   return (
     <aside className="agent" style={{ width }}>
       <div className="agent-head">
@@ -147,7 +191,12 @@ export function AgentPanel({ width }: { width: number }) {
         )}
         {session?.messages.map((message) => (
           <article key={message.id} className={`bubble ${message.role}`}>
-            {message.role === 'user' ? <p>{message.content}</p> : <div className="md"><Markdown text={message.content || (running ? '…' : '')} /></div>}
+            {message.role === 'user' ? (
+              <>
+                <p>{message.content}</p>
+                {message.images ? <span className="chip">图片 {message.images}</span> : null}
+              </>
+            ) : <div className="md"><Markdown text={message.content || (running ? '…' : '')} /></div>}
             {message.tools?.map((tool) => (
               <div key={tool.id} className="tool">
                 <header>
@@ -197,31 +246,25 @@ export function AgentPanel({ width }: { width: number }) {
           if (plan.type === 'ui') {
             setFrontend(true)
             setHelp(null)
-            if (!plan.rest) {
+            if (!plan.rest && images.length === 0) {
               setText('')
               return
             }
-            const draft = draftToSend(plan.rest, false)
-            if (!draft.outgoing) return
-            setText('')
-            setMentions([])
-            void useIde.getState().send(draft.outgoing, mentions, 'frontend')
+            deliver(plan.rest, 'frontend')
             return
           }
-          const draft = draftToSend(plan.text, false)
-          if (!draft.outgoing) return
-          setText(draft.next)
-          setMentions([])
-          setHelp(null)
           const mode = plan.readonly ? 'readonly' : frontend ? 'frontend' : undefined
-          void useIde.getState().send(draft.outgoing, mentions, mode)
+          deliver(plan.text, mode)
         }}
       >
-        {(mentions.length > 0 || selection) && (
+        {(mentions.length > 0 || selection || images.length > 0) && (
           <div className="chips">
             {selection?.text && <span className="chip">{selection.path}:{selection.startLine}</span>}
             {mentions.map((path) => (
               <span key={path} className="chip">{path}<button type="button" aria-label="移除" onClick={() => setMentions((current) => current.filter((item) => item !== path))}><X size={11} /></button></span>
+            ))}
+            {images.map((image) => (
+              <span key={image.id} className="chip">{image.name}<button type="button" aria-label="移除图片" onClick={() => setImages((current) => current.filter((item) => item.id !== image.id))}><X size={11} /></button></span>
             ))}
           </div>
         )}
@@ -274,6 +317,13 @@ export function AgentPanel({ width }: { width: number }) {
             setSlashDismissed((current) => (current != null && current === query ? current : null))
             if (query != null) setHelp(null)
           }}
+          onPaste={(event) => {
+            if (!supportsVision(useIde.getState().settings.model)) return
+            const files = imageFiles(event.clipboardData)
+            if (files.length === 0) return
+            event.preventDefault()
+            void addImages(files)
+          }}
           onKeyDown={(event) => {
             const action = composeAction({
               key: event.key,
@@ -322,17 +372,60 @@ export function AgentPanel({ width }: { width: number }) {
           >
             界面
           </button>
-          <span className="compose-hint">/ 命令 · @ 引用 · Ctrl+Enter</span>
+          {vision && (
+            <>
+              <input
+                ref={imageInput}
+                type="file"
+                accept="image/png,image/jpeg,image/gif,image/webp"
+                multiple
+                hidden
+                aria-hidden
+                onChange={(event) => {
+                  const files = [...(event.target.files ?? [])]
+                  event.target.value = ''
+                  if (files.length) void addImages(files)
+                }}
+              />
+              <button type="button" className="mode-toggle" title="附上图片。DeepSeek V4.1 Flash 会在请求里看到这些图。" onClick={() => imageInput.current?.click()}>
+                图片
+              </button>
+            </>
+          )}
+          <span className="compose-hint">{vision ? '/ 命令 · @ 引用 · 图片 · Ctrl+Enter' : '/ 命令 · @ 引用 · Ctrl+Enter'}</span>
           <span className="spacer" />
           {running ? (
             <Button size="sm" variant="outline" onClick={() => useIde.getState().stop()}><Loader2 size={13} className="spin" />停止</Button>
           ) : (
-            <Button type="submit" size="sm" disabled={!text.trim()}>发送</Button>
+            <Button type="submit" size="sm" disabled={!text.trim() && images.length === 0}>发送</Button>
           )}
         </div>
       </form>
     </aside>
   )
+}
+
+type AttachedImage = { id: string; name: string; url: string }
+
+function imageFiles(data: DataTransfer): File[] {
+  const fromFiles = [...data.files].filter((file) => isAllowedImageType(file.type))
+  if (fromFiles.length > 0) return fromFiles
+  const found: File[] = []
+  for (const item of data.items) {
+    if (item.kind !== 'file' || !isAllowedImageType(item.type)) continue
+    const file = item.getAsFile()
+    if (file) found.push(file)
+  }
+  return found
+}
+
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => resolve('')
+    reader.readAsDataURL(file)
+  })
 }
 
 function SlashRow({ command, on, onPick, onHover }: { command: SlashCommand; on: boolean; onPick: () => void; onHover: () => void }) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { estimateUsage, fitMessages, formatPercent, formatTokens, mergeUsage, parseUsage, readModels, emptyUsage } from './usage'
+import { estimateMessages, estimateUsage, fitMessages, formatPercent, formatTokens, mergeUsage, parseUsage, promptBudget, readModels, emptyUsage } from './usage'
 import type { OaiMessage } from './openai'
 
 describe('usage', () => {
@@ -58,5 +58,29 @@ describe('usage', () => {
       ],
     })
     expect(models.map((model) => model.contextWindow ?? 0)).toEqual([0, 1_047_576, 8192])
+  })
+
+  it('keeps a 1M window open and does not price an image as its base64', () => {
+    expect(promptBudget(1_000_000)).toBe(995_904)
+    expect(promptBudget(32_768)).toBe(28_672)
+    const bulky = { role: 'user' as const, content: 'a'.repeat(200_000) }
+    const picture = 'data:image/png;base64,' + 'a'.repeat(400_000)
+    const image = {
+      role: 'user' as const,
+      content: [
+        { type: 'text' as const, text: '看图' },
+        { type: 'image_url' as const, image_url: { url: picture } },
+      ],
+    }
+    const later = { role: 'user' as const, content: '继续' }
+    const messages = [{ role: 'system' as const, content: 'sys' }, bulky, image, later]
+    expect(estimateMessages([image])).toBeLessThan(5_000)
+    const wide = fitMessages(messages, promptBudget(1_000_000))
+    expect(wide.map((message) => message.role)).toEqual(['system', 'user', 'user', 'user'])
+    expect(wide[2]?.content).toEqual(image.content)
+    const narrow = fitMessages(messages, promptBudget(32_768))
+    expect(narrow.some((message) => message.content === bulky.content)).toBe(false)
+    expect(narrow.some((message) => message.content === image.content)).toBe(true)
+    expect(narrow.at(-1)?.content).toBe('继续')
   })
 })

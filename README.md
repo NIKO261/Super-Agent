@@ -61,7 +61,7 @@ http://127.0.0.1:11434/v1
 qwen2.5-coder:7b
 ```
 
-设置里可以换成 LM Studio、OpenAI、OpenRouter 或 Command Code（预设 `https://api.commandcode.ai/provider/v1`，密钥在 Command Code Studio 里生成；“拉取模型”只会列出支持 chat completions 的模型）。密钥只写在这台电脑的本地存储里。没有模型时，编辑器和 Ax 终端照常使用。
+设置里可以换成 LM Studio、OpenAI、OpenRouter 或 Command Code（预设 `https://api.commandcode.ai/provider/v1`，密钥在 Command Code Studio 里生成；“拉取模型”只会列出支持 chat completions 的模型）。选中 Command Code 后，可选模型里有 **DeepSeek V4.1 Flash**（`deepseek/deepseek-v4.1-flash`）。它的上下文按 100 万计算。选中这个模型后，对话里可以附上 png、jpeg、gif、webp，请求会带上图片内容。密钥只写在这台电脑的本地存储里。没有模型时，编辑器和 Ax 终端照常使用。
 
 连不上、密钥错误、额度用完、429/5xx 会在对话里给出具体原因；临时的网络错误和 429/5xx 会自动重试两次。Agent 中途停止或出错时，已经写入的文件仍然可以用面板上的“撤销”回退，新建、删除、移动的文件也一并还原。每一次 Ax 调用下面都有“差异”按钮，可以看这次改了什么。
 

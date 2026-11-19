@@ -1,4 +1,6 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
+import { supportsVision } from './catalog'
+import { userContentParts } from './images'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { systemPrompt, wantsFrontend, type PromptMode } from './prompt'
 import { estimateText, fitMessages, promptBudget, type TokenUsage } from './usage'
@@ -40,9 +42,12 @@ export async function runTurn(options: {
   onUpdate: (update: TurnUpdate) => void
   /** Force a prompt. Omit to choose from the user's text. */
   mode?: PromptMode
+  /** Data URLs. Included only when this model accepts images. */
+  images?: readonly string[]
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
-  const transcript = [...options.transcript, { role: 'user' as const, content: options.user }]
+  const images = supportsVision(options.settings.model) ? (options.images ?? []) : []
+  const transcript = [...options.transcript, { role: 'user' as const, content: userContentParts(options.user, images) }]
   const tools: ToolView[] = []
   const edits: EditRecord[] = []
   let content = ''

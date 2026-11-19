@@ -1,3 +1,9 @@
+import { catalogModel } from './catalog'
+
+export type TextPart = { type: 'text'; text: string }
+export type ImagePart = { type: 'image_url'; image_url: { url: string } }
+export type ContentPart = TextPart | ImagePart
+
 export type TokenUsage = {
   promptTokens: number
   completionTokens: number
@@ -22,9 +28,12 @@ export type RemoteModel = {
 
 type CountedMessage = {
   role: string
-  content?: string | null
+  content?: string | ContentPart[] | null
   tool_calls?: { function: { name: string; arguments: string } }[]
 }
+
+/** A picture is a few thousand tokens at most, never the length of its base64. */
+const IMAGE_TOKENS = 1100
 
 export const emptyUsage: SessionUsage = {
   promptTokens: 0,
@@ -55,6 +64,8 @@ const KNOWN_CONTEXT: [RegExp, number][] = [
 ]
 
 export function suggestContext(modelId: string): number | undefined {
+  const known = catalogModel(modelId)
+  if (known) return known.contextWindow
   for (const [pattern, size] of KNOWN_CONTEXT) {
     if (pattern.test(modelId)) return size
   }
@@ -81,7 +92,7 @@ export function estimateText(text: string): number {
 export function estimateMessages(messages: CountedMessage[]): number {
   let total = 0
   for (const message of messages) {
-    total += 4 + estimateText(message.content ?? '')
+    total += 4 + estimateText(messageText(message.content)) + imageParts(message.content) * IMAGE_TOKENS
     for (const call of message.tool_calls ?? []) {
       total += estimateText(call.function.name) + estimateText(call.function.arguments)
     }
@@ -93,17 +104,30 @@ export function fitMessages<T extends CountedMessage>(messages: T[], budget: num
   const limit = Math.max(1, budget)
   const system = messages.filter((message) => message.role === 'system')
   const groups = groupMessages(messages.filter((message) => message.role !== 'system'))
-  const kept: T[][] = []
+  const kept: Array<T[] | undefined> = new Array(groups.length)
   let used = estimateMessages(system)
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]
+    if (!group?.some((message) => imageParts(message.content) > 0)) continue
+    kept[index] = group
+    used += estimateMessages(group)
+  }
+  // The newest group stays even when it is over budget. Image groups stay too, so a later
+  // tool round cannot drop the picture just because its base64 looks expensive.
+  let held = false
   for (let index = groups.length - 1; index >= 0; index -= 1) {
+    if (kept[index]) {
+      held = true
+      continue
+    }
     const group = groups[index] ?? []
     const cost = estimateMessages(group)
-    if (kept.length > 0 && used + cost > limit) break
-    kept.push(group)
+    if (held && used + cost > limit) break
+    kept[index] = group
     used += cost
+    held = true
   }
-  kept.reverse()
-  return [...system, ...kept.flat()]
+  return [...system, ...kept.filter((group): group is T[] => group != null).flat()]
 }
 
 export function parseUsage(body: unknown): TokenUsage | null {
@@ -190,6 +214,17 @@ export function formatRate(value: number): string {
 export function formatPercent(value: number | null): string {
   if (value == null || !Number.isFinite(value)) return '—'
   return `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%`
+}
+
+function messageText(content: CountedMessage['content']): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+}
+
+function imageParts(content: CountedMessage['content']): number {
+  if (!Array.isArray(content)) return 0
+  return content.filter((part) => part.type === 'image_url' && part.image_url.url).length
 }
 
 function groupMessages<T extends CountedMessage>(messages: T[]): T[][] {

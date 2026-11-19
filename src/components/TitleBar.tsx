@@ -1,4 +1,5 @@
 import { Minus, Square, X } from 'lucide-react'
+import { modelLabel } from '../agent/catalog'
 import { formatTokens } from '../agent/usage'
 import { isDesktop } from '../workspace/desktop'
 import { useIde } from '../model/store'
@@ -7,6 +8,7 @@ import { workspaceTitle } from '../workspace/project'
 export function TitleBar() {
   const label = useIde((state) => workspaceTitle(state.settings))
   const model = useIde((state) => state.settings.model)
+  const modelName = modelLabel(model)
   const contextWindow = useIde((state) => state.settings.contextWindow ?? 32768)
   return (
     <header className="titlebar">
@@ -23,8 +25,8 @@ export function TitleBar() {
         <button type="button" onClick={() => void useIde.getState().newProject()}>新建项目</button>
         <button type="button" onClick={() => void useIde.getState().openFolder()}>打开文件夹</button>
       </div>
-      <button type="button" className="model-chip" onClick={() => useIde.getState().setSettingsOpen(true)} title="模型设置">
-        <span>{model}</span>
+      <button type="button" className="model-chip" onClick={() => useIde.getState().setSettingsOpen(true)} title={modelName === model ? '模型设置' : model}>
+        <span>{modelName}</span>
         <em>{formatTokens(contextWindow)}</em>
       </button>
       {isDesktop() && (
