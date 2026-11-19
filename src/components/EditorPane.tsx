@@ -249,7 +249,8 @@ export function EditorPane() {
                 const path = menu.path
                 const id = item.id
                 setMenu(null)
-                if (isLocateAction(id)) void locatePath(id, path)
+                if (id === 'reveal-sidebar') void useIde.getState().revealInSidebar(path)
+                else if (isLocateAction(id)) void locatePath(id, path)
                 else runTabMenu(id, path)
               }}
             >
