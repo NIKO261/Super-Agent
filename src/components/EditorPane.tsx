@@ -7,10 +7,12 @@ import { ensureMonaco, monaco } from '../editor/setup'
 import { selectionForMatch } from '../search/open'
 import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
+import { isDesktop } from '../workspace/desktop'
 import { workspaceTitle } from '../workspace/project'
-import { Button } from './ui/button'
-import { tabMenuItems, type TabMenuId } from './editor-commands'
 import type { DirEntry } from '../workspace/types'
+import { isLocateAction, tabContextItems, type TabMenuId } from './editor-commands'
+import { locatePath } from './file-locate'
+import { Button } from './ui/button'
 
 const emptyEntries: DirEntry[] = []
 
@@ -239,14 +241,16 @@ export function EditorPane() {
       )}
       {menu && tabs.includes(menu.path) && (
         <div className="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}>
-          {tabMenuItems.map((item) => (
+          {tabContextItems(isDesktop()).map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => {
                 const path = menu.path
+                const id = item.id
                 setMenu(null)
-                runTabMenu(item.id, path)
+                if (isLocateAction(id)) void locatePath(id, path)
+                else runTabMenu(id, path)
               }}
             >
               {item.label}

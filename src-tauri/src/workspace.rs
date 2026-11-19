@@ -189,6 +189,130 @@ pub fn workspace_exists(root: String, path: String) -> Result<bool, String> {
     Ok(full.exists())
 }
 
+const REVEAL_DESKTOP_ONLY: &str = "在资源管理器中显示只在 Windows 桌面版里可用";
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LocatedPath {
+    absolute: String,
+    relative: String,
+    kind: String,
+    root: String,
+}
+
+/// Canonical path of `rel` inside `root`, using the same checks as `resolve`.
+/// The target must exist. A missing file is `not found`, not a path Explorer could open.
+pub fn locate_workspace(root: &Path, rel: &str) -> Result<LocatedPath, String> {
+    let full = resolve(root, rel)?;
+    if !full.exists() {
+        return Err(format!("not found {rel}"));
+    }
+    let root_canon = root.canonicalize().map_err(|error| io_locate_error(rel, error))?;
+    let canon = full.canonicalize().map_err(|error| io_locate_error(rel, error))?;
+    if !canon.starts_with(&root_canon) {
+        return Err("escapes workspace".into());
+    }
+    let relative = canon
+        .strip_prefix(&root_canon)
+        .unwrap_or(canon.as_path())
+        .to_string_lossy()
+        .replace('\\', "/");
+    if relative.split('/').any(|part| part == ".." || part == ".") {
+        return Err("escapes workspace".into());
+    }
+    let kind = if canon.is_dir() { "dir" } else { "file" };
+    Ok(LocatedPath {
+        absolute: strip_verbatim(&canon.to_string_lossy()),
+        relative,
+        kind: kind.to_string(),
+        root: strip_verbatim(&root_canon.to_string_lossy()),
+    })
+}
+
+fn io_locate_error(rel: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!("not found {rel}")
+    } else {
+        error.to_string()
+    }
+}
+
+fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!("\\\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    path.to_string()
+}
+
+/// `explorer /select,"<file>"` selects a file. `explorer "<folder>"` opens a folder.
+/// `..`, quotes, and newlines are rejected so the command line cannot point somewhere else.
+pub fn explorer_command_line(absolute: &str, kind: &str) -> Result<String, String> {
+    Ok(format!("explorer {}", explorer_arg(absolute, kind)?))
+}
+
+fn explorer_arg(absolute: &str, kind: &str) -> Result<String, String> {
+    let path = windows_explorer_path(absolute)?;
+    match kind {
+        "dir" => Ok(format!("\"{path}\"")),
+        "file" => Ok(format!("/select,\"{path}\"")),
+        _ => Err("bad path".into()),
+    }
+}
+
+fn windows_explorer_path(absolute: &str) -> Result<String, String> {
+    if absolute.contains('"') || absolute.contains('\n') || absolute.contains('\r') || absolute.contains('\0') {
+        return Err("bad path".into());
+    }
+    // A trailing slash would escape the closing quote in `explorer "path\"`.
+    let path = absolute.replace('/', "\\").trim_end_matches('\\').to_string();
+    if path.is_empty() || path.split('\\').any(|part| part == ".." || part == ".") {
+        return Err("escapes workspace".into());
+    }
+    Ok(path)
+}
+
+/// Build the Explorer command for a path that exists inside the workspace. Does not launch anything.
+pub fn prepare_reveal(root: &Path, rel: &str) -> Result<String, String> {
+    let located = locate_workspace(root, rel)?;
+    explorer_command_line(&located.absolute, &located.kind)
+}
+
+#[tauri::command]
+pub fn workspace_locate(root: String, path: String) -> Result<LocatedPath, String> {
+    locate_workspace(Path::new(&root), &path)
+}
+
+/// Open Explorer on a file or folder inside the workspace.
+/// A missing path or an escape fails before Explorer starts, so it cannot land on some other folder.
+/// Off Windows this returns an error and does not launch a file manager.
+#[tauri::command]
+pub fn workspace_reveal(root: String, path: String) -> Result<(), String> {
+    let command_line = prepare_reveal(Path::new(&root), &path)?;
+    let arg = command_line.strip_prefix("explorer ").ok_or_else(|| "bad path".to_string())?;
+    open_in_explorer(arg)
+}
+
+#[cfg(windows)]
+fn open_in_explorer(arg: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    Command::new("explorer.exe")
+        .raw_arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn open_in_explorer(arg: &str) -> Result<(), String> {
+    let _ = arg;
+    Err(REVEAL_DESKTOP_ONLY.into())
+}
+
 /// Create a file that is not already there. `create_new` is atomic, so a path that appears after the
 /// exists check is left untouched. Saving an open file still goes through `workspace_write`.
 #[tauri::command]
@@ -1022,9 +1146,10 @@ fn clip_match_line(line: &str, column: usize, length: usize) -> (String, u32, bo
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_all_execs, cancel_exec, case_only_change, normalize_rel, register_exec, rename_case_only, run_exec,
-        run_exec_job, unregister_exec, workspace_create_file, workspace_create_project, workspace_exists, workspace_list,
-        workspace_mkdir, workspace_read, workspace_rename, workspace_write,
+        cancel_all_execs, cancel_exec, case_only_change, explorer_command_line, locate_workspace, normalize_rel,
+        prepare_reveal, register_exec, rename_case_only, run_exec, run_exec_job, strip_verbatim, unregister_exec,
+        workspace_create_file, workspace_create_project, workspace_exists, workspace_list, workspace_locate,
+        workspace_mkdir, workspace_read, workspace_rename, workspace_reveal, workspace_write,
     };
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1035,6 +1160,117 @@ mod tests {
     fn rejects_parent_escape() {
         assert!(normalize_rel("../secret").is_err());
         assert_eq!(normalize_rel("src/../src/duration.js").unwrap(), std::path::PathBuf::from("src/duration.js"));
+    }
+
+    #[test]
+    fn verbatim_prefix_is_a_normal_windows_path() {
+        assert_eq!(strip_verbatim(r"\\?\C:\work\a.js"), r"C:\work\a.js");
+        assert_eq!(strip_verbatim(r"\\?\UNC\server\share\a.js"), r"\\server\share\a.js");
+        assert_eq!(strip_verbatim(r"C:\work\a.js"), r"C:\work\a.js");
+    }
+
+    #[test]
+    fn explorer_selects_a_file_and_opens_a_folder() {
+        assert_eq!(
+            explorer_command_line(r"C:\work\lumen\src\a.js", "file").unwrap(),
+            "explorer /select,\"C:\\work\\lumen\\src\\a.js\""
+        );
+        assert_eq!(
+            explorer_command_line("C:/work/my lumen/src/a.js", "file").unwrap(),
+            "explorer /select,\"C:\\work\\my lumen\\src\\a.js\""
+        );
+        assert_eq!(
+            explorer_command_line(r"C:\work\lumen\src", "dir").unwrap(),
+            "explorer \"C:\\work\\lumen\\src\""
+        );
+        assert!(explorer_command_line(r"C:\work\lumen\..\secret", "file").is_err());
+        assert!(explorer_command_line("C:\\work\\\"a.js", "file").is_err());
+        assert!(explorer_command_line(r"C:\work\a.js", "link").is_err());
+    }
+
+    fn path_inside(root: &str, absolute: &str) -> bool {
+        let root = root.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        let absolute = absolute.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        absolute == root || absolute.starts_with(&(root + "/"))
+    }
+
+    #[test]
+    fn locate_resolves_inside_the_workspace_and_plans_explorer() {
+        let dir = std::env::temp_dir().join(format!("super-agent-locate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("a.js"), "keep").unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        let located = locate_workspace(&dir, "src/a.js").unwrap();
+        assert_eq!(located.relative, "src/a.js");
+        assert_eq!(located.kind, "file");
+        assert!(located.absolute.ends_with("a.js"), "{}", located.absolute);
+        assert!(!located.absolute.starts_with(r"\\?\"), "{}", located.absolute);
+        assert!(path_inside(&located.root, &located.absolute), "{} vs {}", located.root, located.absolute);
+        let via = workspace_locate(root.clone(), "src/a.js".into()).unwrap();
+        assert_eq!(via, located);
+
+        let file_plan = prepare_reveal(&dir, "src/a.js").unwrap();
+        assert!(file_plan.starts_with("explorer /select,\""), "{file_plan}");
+        assert!(file_plan.contains("a.js"), "{file_plan}");
+        assert!(!file_plan.contains(".."), "{file_plan}");
+        assert_eq!(located.kind, "file");
+
+        let folder_located = locate_workspace(&dir, "src").unwrap();
+        assert_eq!(folder_located.kind, "dir");
+        assert_eq!(folder_located.relative, "src");
+        let folder = prepare_reveal(&dir, "src").unwrap();
+        assert!(folder.starts_with("explorer \""), "{folder}");
+        assert!(!folder.contains("/select"), "{folder}");
+
+        let collapsed_located = locate_workspace(&dir, "src/../src/a.js").unwrap();
+        assert_eq!(collapsed_located.relative, "src/a.js");
+        let collapsed = prepare_reveal(&dir, "src/../src/a.js").unwrap();
+        assert!(!collapsed.contains(".."), "{collapsed}");
+
+        assert!(locate_workspace(&dir, "../secret").unwrap_err().contains("escapes"));
+        assert!(prepare_reveal(&dir, "src/../../secret").unwrap_err().contains("escapes"));
+        let missing = workspace_reveal(root, "no/such.js".into()).unwrap_err();
+        assert!(missing.contains("not found"), "{missing}");
+        assert!(!missing.contains("explorer"), "{missing}");
+        assert!(!missing.contains("桌面版"), "{missing}");
+        assert!(!dir.join("no").exists());
+        assert_eq!(fs::read_to_string(dir.join("src").join("a.js")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_rejects_a_symlink_outside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("super-agent-link-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("super-agent-link-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&outside);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("leak.txt")).unwrap();
+        let err = locate_workspace(&dir, "leak.txt").unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
+        let reveal = prepare_reveal(&dir, "leak.txt").unwrap_err();
+        assert!(reveal.contains("escapes"), "{reveal}");
+        assert!(!reveal.contains("explorer"), "{reveal}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reveal_command_on_linux_does_not_launch() {
+        let dir = std::env::temp_dir().join(format!("super-agent-reveal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.js"), "keep").unwrap();
+        let err = workspace_reveal(dir.to_string_lossy().into(), "a.js".into()).unwrap_err();
+        assert!(err.contains("Windows 桌面版"), "{err}");
+        assert_eq!(fs::read_to_string(dir.join("a.js")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

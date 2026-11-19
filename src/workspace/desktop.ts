@@ -1,7 +1,7 @@
 import { baseName } from '../lib/paths'
 import { emptyReport, type SearchReport } from '../search/report'
 import { pickedFolder } from './project'
-import type { ContentQuery, DirEntry, ExecResult, ListedFiles, Workspace } from './types'
+import type { ContentQuery, DirEntry, ExecResult, ListedFiles, LocatedPath, Workspace } from './types'
 
 export function isDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -65,6 +65,14 @@ export class DesktopWorkspace implements Workspace {
 
   mkdir(path: string): Promise<void> {
     return invoke('workspace_mkdir', { root: this.root, path })
+  }
+
+  locate(path: string): Promise<LocatedPath> {
+    return invoke('workspace_locate', { root: this.root, path })
+  }
+
+  reveal(path: string): Promise<void> {
+    return invoke('workspace_reveal', { root: this.root, path })
   }
 
   exec(command: string, signal: AbortSignal): Promise<ExecResult> {
