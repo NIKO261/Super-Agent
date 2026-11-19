@@ -1,0 +1,179 @@
+import { splitLines } from '../ax/text'
+import { supportsVision } from './catalog'
+import { userContentParts } from './images'
+import type { OaiMessage } from './openai'
+import { systemPrompt, wantsFrontend, type PromptMode } from './prompt'
+import { estimateMessages, fitMessages, formatTokens, promptBudget } from './usage'
+
+export type MentionFile = {
+  path: string
+  /** Null when the file could not be read. */
+  content: string | null
+}
+
+export type PreviewLine = {
+  role: OaiMessage['role']
+  label: string
+  tokens: number
+}
+
+export type RequestPreview = {
+  /** Estimated tokens of the fitted payload, including the system prompt. */
+  estimatedTokens: number
+  contextWindow: number
+  /** Earlier non-system messages removed so the prompt fits the context window. */
+  droppedMessages: number
+  /** Dropped groups. A tool call and its results count as one turn. */
+  droppedTurns: number
+  kept: PreviewLine[]
+}
+
+const ROLE_LABEL: Record<string, string> = {
+  system: '系统',
+  user: '用户',
+  assistant: '助手',
+  tool: '工具',
+}
+
+/** Same notes `send` attaches: selection or the active path, then each @ file. */
+export function contextNotes(input: {
+  selection: { path: string; startLine: number; endLine: number; text: string } | null
+  activePath: string | null
+  mentions: readonly MentionFile[]
+}): string[] {
+  const notes: string[] = []
+  const selection = input.selection
+  if (selection?.text.trim()) {
+    notes.push(`sel ${selection.path}:${selection.startLine}-${selection.endLine}\n${selection.text.slice(0, 4000)}`)
+  } else if (input.activePath) {
+    notes.push(`file ${input.activePath}`)
+  }
+  for (const mention of input.mentions) {
+    if (mention.content == null) {
+      notes.push(`missing ${mention.path}`)
+      continue
+    }
+    const lines = splitLines(mention.content)
+    notes.push(lines.length <= 80 ? `file ${mention.path}\n${mention.content}` : `file ${mention.path} ${lines.length}L`)
+  }
+  return notes
+}
+
+/** Transcript plus the pending user turn, before context fitting. */
+export function pendingTranscript(
+  transcript: readonly OaiMessage[],
+  user: string,
+  images: readonly string[] | undefined,
+  model: string,
+): OaiMessage[] {
+  const attached = supportsVision(model) ? (images ?? []) : []
+  return [...transcript, { role: 'user', content: userContentParts(user, attached) }]
+}
+
+/** The payload `runTurn` passes to chat: system prompt, then fitMessages within promptBudget. */
+export function fittedPayload(transcript: readonly OaiMessage[], mode: PromptMode, contextWindow?: number): OaiMessage[] {
+  return fitMessages(
+    [{ role: 'system', content: systemPrompt(mode) }, ...transcript],
+    promptBudget(contextWindow ?? 32_768),
+  )
+}
+
+export function roleLabel(role: string): string {
+  return ROLE_LABEL[role] ?? role
+}
+
+export function messageLabel(message: OaiMessage): string {
+  if (message.role === 'system') return '系统提示'
+  const images = imageCount(message.content)
+  if (message.role === 'tool') return clip(textOf(message.content)) || '工具结果'
+  if (message.tool_calls?.length) {
+    const name = message.tool_calls[0]?.function.name || '工具'
+    const extra = message.tool_calls.length > 1 ? ` +${message.tool_calls.length - 1}` : ''
+    return `${name}${extra}`
+  }
+  const raw = textOf(message.content)
+  const text = clip(message.role === 'user' ? askText(raw) : raw)
+  if (images > 0) return text ? `${text} · 图片 ${images}` : `图片 ${images}`
+  return text || roleLabel(message.role)
+}
+
+export function buildRequestPreview(input: {
+  transcript: readonly OaiMessage[]
+  user: string
+  images?: readonly string[]
+  model: string
+  contextWindow?: number
+  mode?: PromptMode
+}): RequestPreview {
+  const mode = input.mode ?? (wantsFrontend(input.user) ? 'frontend' : 'default')
+  const contextWindow = positive(input.contextWindow) ?? 32_768
+  const pending = pendingTranscript(input.transcript, input.user, input.images, input.model)
+  const payload = fittedPayload(pending, mode, contextWindow)
+  const before = pending.filter((message) => message.role !== 'system')
+  const after = payload.filter((message) => message.role !== 'system')
+  return {
+    estimatedTokens: estimateMessages(payload),
+    contextWindow,
+    droppedMessages: before.length - after.length,
+    droppedTurns: countTurns(before) - countTurns(after),
+    kept: payload.map((message) => ({
+      role: message.role,
+      label: messageLabel(message),
+      tokens: estimateMessages([message]),
+    })),
+  }
+}
+
+export function previewSummary(preview: RequestPreview): string {
+  const dropped = preview.droppedMessages <= 0
+    ? '没有略过更早的消息'
+    : preview.droppedTurns === preview.droppedMessages
+      ? `略过 ${preview.droppedMessages} 条更早的消息`
+      : `略过 ${preview.droppedTurns} 轮、${preview.droppedMessages} 条更早的消息`
+  return `估计 ${formatTokens(preview.estimatedTokens)} / 上下文 ${formatTokens(preview.contextWindow)} · ${dropped}`
+}
+
+function positive(value: number | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+  return value
+}
+
+function countTurns(messages: readonly OaiMessage[]): number {
+  let turns = 0
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (!message || message.role === 'system') continue
+    turns += 1
+    if (message.role === 'assistant' && message.tool_calls?.length) {
+      while (messages[index + 1]?.role === 'tool') index += 1
+    }
+  }
+  return turns
+}
+
+function textOf(content: OaiMessage['content']): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+}
+
+function imageCount(content: OaiMessage['content']): number {
+  if (!Array.isArray(content)) return 0
+  return content.filter((part) => part.type === 'image_url' && part.image_url.url).length
+}
+
+/** Notes are prepended as `sel` / `file` / `missing`, then a blank line, then the ask. */
+function askText(text: string): string {
+  const split = text.split('\n\n')
+  if (split.length < 2) return text
+  const head = split[0] ?? ''
+  if (/^(sel |file |missing )/.test(head)) return split.slice(1).join('\n\n')
+  return text
+}
+
+function clip(text: string, max = 28): string {
+  const flat = text.replace(/\s+/g, ' ').trim().replace(/data:[^\s]+/gi, '[图片]')
+  if (!flat) return ''
+  if (flat.length <= max) return flat
+  return `${flat.slice(0, max)}…`
+}

@@ -21,6 +21,10 @@ export type Settings = {
   model: string
   apiKey: string
   contextWindow?: number
+  /** Chat completions allowed in one user turn. Empty, 0, or unset means no limit. */
+  maxRequests?: number
+  /** Session prompt + completion tokens. Empty, 0, or unset means no limit. */
+  maxSessionTokens?: number
 }
 
 export type AssistantDraft = {
