@@ -84,7 +84,8 @@ export default function App() {
       if (!shortcut) return
       if (shortcut.id === 'escape') {
         const state = useIde.getState()
-        if (state.projectPrompt) state.cancelProjectName()
+        if (state.diskPrompt) state.answerDisk('stay')
+        else if (state.projectPrompt) state.cancelProjectName()
         else if (state.leavePrompt) state.answerLeave('cancel')
         else if (state.review) state.review.resolve(false)
         else if (state.pendingPs) state.pendingPs.resolve(false)
