@@ -1,5 +1,5 @@
 import { AX_TOOL, rewriteSystem } from './prompt'
-import { estimateUsage, parseUsage, readModels, type RemoteModel, type TokenUsage } from './usage'
+import { estimateUsage, parseUsage, readModels, type ContentPart, type RemoteModel, type TokenUsage } from './usage'
 
 export type { RemoteModel, TokenUsage }
 
@@ -11,7 +11,7 @@ export type OaiToolCall = {
 
 export type OaiMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool'
-  content: string | null
+  content: string | ContentPart[] | null
   tool_calls?: OaiToolCall[]
   tool_call_id?: string
 }

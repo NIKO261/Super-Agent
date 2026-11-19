@@ -147,10 +147,15 @@ describe('model lists', () => {
       data: [
         { id: 'claude-x', supported_endpoints: ['/messages'], context_length: 1_000_000 },
         { id: 'deepseek/deepseek-v4-flash', supported_endpoints: ['/chat/completions', '/messages'], context_length: 1_000_000 },
+        { id: 'deepseek/deepseek-v4.1-flash', supported_endpoints: ['/chat/completions'], context_length: 1_000_000 },
         { id: 'plain-model' },
       ],
     })
-    expect(models).toEqual([{ id: 'deepseek/deepseek-v4-flash', contextWindow: 1_000_000 }, { id: 'plain-model' }])
+    expect(models).toEqual([
+      { id: 'deepseek/deepseek-v4-flash', contextWindow: 1_000_000 },
+      { id: 'deepseek/deepseek-v4.1-flash', contextWindow: 1_000_000 },
+      { id: 'plain-model' },
+    ])
   })
 
   it('listModels sends the bearer key', async () => {
@@ -164,6 +169,7 @@ describe('model lists', () => {
 
   it('knows context sizes for newer model families without mistaking them for o-series', () => {
     expect(suggestContext('deepseek/deepseek-v4-flash')).toBe(1_000_000)
+    expect(suggestContext('deepseek/deepseek-v4.1-flash')).toBe(1_000_000)
     expect(suggestContext('moonshotai/Kimi-K2.7-Code')).toBe(256_000)
     expect(suggestContext('moonshotai/Kimi-K3')).toBe(1_000_000)
     expect(suggestContext('o3-mini')).toBe(200_000)

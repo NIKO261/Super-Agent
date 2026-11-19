@@ -1,4 +1,6 @@
 import { create } from 'zustand'
+import { supportsVision } from '../agent/catalog'
+import { diskTranscript, isImageDataUrl } from '../agent/images'
 import { runTurn } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
@@ -81,7 +83,7 @@ type IdeState = {
   onUserEdit: (path: string, content: string) => void
   setCursor: (line: number, column: number) => void
   setSelection: (selection: SelectionState | null) => void
-  send: (text: string, mentions: string[], mode?: PromptMode) => Promise<void>
+  send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<void>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
@@ -336,7 +338,7 @@ function writePersist() {
   const data: Persisted = {
       version: 1,
       settings: state.settings,
-      sessions: state.sessions.slice(-30).map(withoutEdits),
+      sessions: state.sessions.slice(-30).map(sessionForDisk),
       activeSessionId: state.activeSessionId,
       tabs: state.tabs,
       activePath: state.activePath,
@@ -676,8 +678,10 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   setCursor: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
   setSelection: (selection) => set({ selection }),
-  send: async (text, mentions, mode) => {
-    const trimmed = text.trim()
+  send: async (text, mentions, mode, images) => {
+    const vision = supportsVision(get().settings.model)
+    const sendImages = vision ? (images ?? []).filter(isImageDataUrl) : []
+    const trimmed = text.trim() || (sendImages.length ? '请看附图。' : '')
     if (!trimmed || get().running) return
     const sessionId = get().activeSessionId
     const notes: string[] = []
@@ -693,7 +697,12 @@ export const useIde = create<IdeState>((set, get) => ({
         notes.push(`missing ${path}`)
       }
     }
-    const userMessage: UiMessage = { id: crypto.randomUUID(), role: 'user', content: trimmed }
+    const userMessage: UiMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: trimmed,
+      ...(sendImages.length ? { images: sendImages.length } : {}),
+    }
     const assistantId = crypto.randomUUID()
     patchSession(sessionId, (item) => ({
       ...item,
@@ -711,6 +720,7 @@ export const useIde = create<IdeState>((set, get) => ({
         settings: get().settings,
         transcript,
         user: userContent(trimmed, notes),
+        images: sendImages,
         mode: mode ?? (wantsFrontend(trimmed) ? 'frontend' : 'default'),
         signal: controller.signal,
         io: workspaceIo(controller.signal),
@@ -1085,6 +1095,12 @@ function withoutEdits(item: Session): Session {
     ...item,
     messages: item.messages.map((message) => (message.tools?.some((tool) => tool.edits) ? { ...message, tools: message.tools.map(({ edits: _edits, ...tool }) => tool) } : message)),
   }
+}
+
+/** Picture bytes stay in the live transcript. The saved copy keeps the words, so a large image cannot push unsaved drafts out of local storage. */
+function sessionForDisk(item: Session): Session {
+  const session = withoutEdits(item)
+  return { ...session, transcript: diskTranscript(session.transcript) }
 }
 
 function withoutSystem(messages: OaiMessage[]): OaiMessage[] {

@@ -126,7 +126,79 @@ describe('agent loop', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('sends image parts for DeepSeek V4.1 Flash and keeps them on the next round', async () => {
+    const fetchMock = vi.fn()
+    fetchMock
+      .mockResolvedValueOnce(streamResponse([
+        sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'ax', arguments: '{"script":"ls"}' } }] } }] }),
+        'data: [DONE]\n\n',
+      ]))
+      .mockResolvedValueOnce(streamResponse([
+        sse({ choices: [{ delta: { content: '图里是测试。' } }] }),
+        'data: [DONE]\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const image = 'data:image/png;base64,aaaa'
+    try {
+      await runTurn({
+        settings: { ...settings, model: 'deepseek/deepseek-v4.1-flash', contextWindow: 1_000_000 },
+        transcript: [],
+        user: '看这张图',
+        images: ['https://example.com/secret.png', image],
+        signal: new AbortController().signal,
+        io: emptyIo,
+        onUpdate: () => undefined,
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      for (const call of fetchMock.mock.calls) {
+        const body = JSON.parse(String(call[1]?.body)) as { model: string; messages: { role: string; content: unknown }[] }
+        expect(body.model).toBe('deepseek/deepseek-v4.1-flash')
+        const user = body.messages.find((message) => message.role === 'user')
+        expect(user?.content).toEqual([
+          { type: 'text', text: '看这张图' },
+          { type: 'image_url', image_url: { url: image } },
+        ])
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('leaves image parts out for a model that does not accept them', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse([
+      sse({ choices: [{ delta: { content: '好' } }] }),
+      'data: [DONE]\n\n',
+    ]))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await runTurn({
+        settings,
+        transcript: [],
+        user: '看这张图',
+        images: ['data:image/png;base64,aaaa'],
+        signal: new AbortController().signal,
+        io: emptyIo,
+        onUpdate: () => undefined,
+      })
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { role: string; content: unknown }[] }
+      expect(body.messages.find((message) => message.role === 'user')?.content).toBe('看这张图')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
+
+const emptyIo = {
+  list: async () => [],
+  listAll: async () => [],
+  read: async () => '',
+  write: async () => undefined,
+  remove: async () => undefined,
+  rename: async () => undefined,
+  mkdir: async () => undefined,
+  exec: async () => ({ code: 0, output: '' }),
+}
 
 function streamResponse(chunks: string[]): Response {
   const encoder = new TextEncoder()

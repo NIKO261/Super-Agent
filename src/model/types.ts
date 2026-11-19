@@ -16,6 +16,8 @@ export type UiMessage = {
   role: 'user' | 'assistant'
   content: string
   tools?: ToolView[]
+  /** How many pictures went with this turn. The bytes live only in the live transcript. */
+  images?: number
 }
 
 export type Session = {
