@@ -5,7 +5,9 @@ import { useIde } from '../model/store'
 import { fileListNote, type FileListPhase } from '../search/report'
 import { pushTerminal } from '../terminal/bus'
 import { currentWorkspace } from '../workspace/active'
-import { paletteEntries, type PaletteId } from './editor-commands'
+import { isDesktop } from '../workspace/desktop'
+import { visiblePaletteEntries, type PaletteId } from './editor-commands'
+import { locatePath } from './file-locate'
 
 type Row = { id: string; title: string; hint: string; run: () => void }
 
@@ -21,6 +23,9 @@ function runPalette(id: PaletteId) {
     'close-others': () => { if (path) void ide.closeOtherTabs(path) },
     'close-saved': () => void ide.closeSavedTabs(),
     'close-all': () => void ide.closeAllTabs(),
+    reveal: () => { void locatePath('reveal', path) },
+    'copy-path': () => { void locatePath('copy-path', path) },
+    'copy-relative': () => { void locatePath('copy-relative', path) },
     inline: () => ide.askInline(),
     agent: () => ide.focusAgent(),
     terminal: () => ide.toggleTerminal(),
@@ -71,12 +76,13 @@ export function CommandPalette() {
     return () => { dead = true }
   }, [mode])
 
-  const commands = useMemo<Row[]>(() => paletteEntries.map((entry) => ({
+  const desktop = isDesktop()
+  const commands = useMemo<Row[]>(() => visiblePaletteEntries(desktop).map((entry) => ({
     id: entry.id,
     title: entry.title,
     hint: entry.hint,
     run: () => runPalette(entry.id),
-  })), [])
+  })), [desktop])
 
   const rows = useMemo(() => {
     if (mode !== 'files') return rankFuzzy(query, commands, (item) => item.title).slice(0, 20)

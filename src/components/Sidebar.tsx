@@ -1,8 +1,11 @@
 import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useIde } from '../model/store'
+import { isDesktop } from '../workspace/desktop'
 import { dirtyUnder, workspaceTitle } from '../workspace/project'
 import type { DirEntry } from '../workspace/types'
+import { isLocateAction, sidebarMenuItems } from './editor-commands'
+import { locatePath } from './file-locate'
 
 const emptyEntries: DirEntry[] = []
 
@@ -36,32 +39,46 @@ export function Sidebar({ width }: { width: number }) {
       </div>
       {menu && (
         <div className="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}>
-          {menu.entry.kind === 'dir' && (
-            <>
-              <button type="button" onClick={() => { useIde.getState().createEntry('file', menu.entry.path); setMenu(null) }}>新建文件</button>
-              <button type="button" onClick={() => { useIde.getState().createEntry('dir', menu.entry.path); setMenu(null) }}>新建文件夹</button>
-            </>
-          )}
-          <button type="button" onClick={() => { useIde.getState().startRename(menu.entry.path); setMenu(null) }}>重命名</button>
-          <button
-            type="button"
-            onClick={() => {
-              const path = menu.entry.path
-              setMenu(null)
-              // A quit, switch, tab, or delete sheet already owns the decision.
-              if (useIde.getState().leavePrompt) return
-              const dirty = dirtyUnder(useIde.getState().buffers, path)
-              // Dirty deletes use only the in-app leave sheet. Clean deletes use only this confirm.
-              if (dirty.length > 0) {
-                void useIde.getState().deletePath(path)
-                return
-              }
-              const what = menu.entry.kind === 'dir' ? `文件夹 ${path} 和里面的所有内容` : path
-              if (window.confirm(`删除 ${what}？这不能撤销。`)) void useIde.getState().deletePath(path)
-            }}
-          >
-            <Trash2 size={13} /> 删除
-          </button>
+          {sidebarMenuItems(menu.entry.kind, isDesktop()).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                const entry = menu.entry
+                setMenu(null)
+                if (isLocateAction(item.id)) {
+                  void locatePath(item.id, entry.path)
+                  return
+                }
+                if (item.id === 'new-file') {
+                  useIde.getState().createEntry('file', entry.path)
+                  return
+                }
+                if (item.id === 'new-folder') {
+                  useIde.getState().createEntry('dir', entry.path)
+                  return
+                }
+                if (item.id === 'rename') {
+                  useIde.getState().startRename(entry.path)
+                  return
+                }
+                if (item.id !== 'delete') return
+                const path = entry.path
+                // A quit, switch, tab, or delete sheet already owns the decision.
+                if (useIde.getState().leavePrompt) return
+                const dirty = dirtyUnder(useIde.getState().buffers, path)
+                // Dirty deletes use only the in-app leave sheet. Clean deletes use only this confirm.
+                if (dirty.length > 0) {
+                  void useIde.getState().deletePath(path)
+                  return
+                }
+                const what = entry.kind === 'dir' ? `文件夹 ${path} 和里面的所有内容` : path
+                if (window.confirm(`删除 ${what}？这不能撤销。`)) void useIde.getState().deletePath(path)
+              }}
+            >
+              {item.id === 'delete' ? <><Trash2 size={13} /> {item.label}</> : item.label}
+            </button>
+          ))}
         </div>
       )}
     </aside>

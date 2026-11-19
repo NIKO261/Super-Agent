@@ -7,6 +7,14 @@ export type DirEntry = {
   bytes: number
 }
 
+/** A file or folder that exists inside the workspace. `root` is the canonical workspace root. */
+export type LocatedPath = {
+  absolute: string
+  relative: string
+  kind: 'file' | 'dir'
+  root: string
+}
+
 export type ListedFiles = {
   files: DirEntry[]
   truncated: boolean
@@ -49,5 +57,9 @@ export interface Workspace {
   remove(path: string): Promise<void>
   rename(from: string, to: string): Promise<void>
   mkdir(path: string): Promise<void>
+  /** Resolve `path` inside this workspace. Fails when it escapes or is not there. Does not write. */
+  locate(path: string): Promise<LocatedPath>
+  /** Show `path` in the system file manager. Fails when it escapes, is missing, or this is not the desktop app. */
+  reveal(path: string): Promise<void>
   exec(command: string, signal: AbortSignal): Promise<ExecResult>
 }

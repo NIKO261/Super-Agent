@@ -3,7 +3,8 @@ import type { SearchQuery } from '../search/match'
 import { SEARCH_LIMITS, type SearchReport } from '../search/report'
 import { byteLength, scanFiles } from '../search/scan'
 import { FILE_INDEX_LIMIT, isSkippedPath } from '../search/skip'
-import type { ContentQuery, DirEntry, ExecResult, ListedFiles, Workspace } from './types'
+import { absoluteWorkspacePath, pathInsideRoot, REVEAL_DESKTOP_ONLY } from './locate'
+import type { ContentQuery, DirEntry, ExecResult, ListedFiles, LocatedPath, Workspace } from './types'
 
 export class MemoryWorkspace implements Workspace {
   label: string
@@ -147,6 +148,20 @@ export class MemoryWorkspace implements Workspace {
     if (!key) throw new Error('bad path')
     if (this.files.has(key) || this.dirs.has(key)) throw new Error('exists')
     this.ensureDir(key)
+  }
+
+  async locate(path: string): Promise<LocatedPath> {
+    const relative = normalizePath(path)
+    if (!relative) throw new Error('bad path')
+    const kind = this.files.has(relative) ? 'file' : this.dirs.has(relative) ? 'dir' : null
+    if (!kind) throw new Error(`not found ${relative}`)
+    const absolute = absoluteWorkspacePath(this.root, relative)
+    if (!pathInsideRoot(this.root, absolute)) throw new Error('escapes workspace')
+    return { absolute, relative, kind, root: this.root }
+  }
+
+  async reveal(_path: string): Promise<void> {
+    throw new Error(REVEAL_DESKTOP_ONLY)
   }
 
   async exec(_command: string, signal: AbortSignal): Promise<ExecResult> {
