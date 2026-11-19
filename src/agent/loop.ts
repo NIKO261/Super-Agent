@@ -1,9 +1,9 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
-import { supportsVision } from './catalog'
-import { userContentParts } from './images'
+import { budgetStopMessage, checkBudget } from './budget'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
-import { systemPrompt, wantsFrontend, type PromptMode } from './prompt'
-import { estimateText, fitMessages, promptBudget, type TokenUsage } from './usage'
+import { fittedPayload, pendingTranscript } from './preview'
+import { wantsFrontend, type PromptMode } from './prompt'
+import { estimateMessages, estimateText, type TokenUsage } from './usage'
 
 export type ToolView = {
   id: string
@@ -30,7 +30,7 @@ export type TurnResult = {
   edits: EditRecord[]
   /** Set when the turn ended early. Edits already written are still listed above so they can be undone. */
   error?: unknown
-  stopped?: 'aborted' | 'rounds'
+  stopped?: 'aborted' | 'rounds' | 'budget'
 }
 
 export async function runTurn(options: {
@@ -44,23 +44,37 @@ export async function runTurn(options: {
   mode?: PromptMode
   /** Data URLs. Included only when this model accepts images. */
   images?: readonly string[]
+  /** Prompt + completion tokens already counted for this session. */
+  sessionTokens?: number
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
-  const images = supportsVision(options.settings.model) ? (options.images ?? []) : []
-  const transcript = [...options.transcript, { role: 'user' as const, content: userContentParts(options.user, images) }]
+  const transcript = pendingTranscript(options.transcript, options.user, options.images, options.settings.model)
   const tools: ToolView[] = []
   const edits: EditRecord[] = []
   let content = ''
   let finished = false
+  let requestsSent = 0
+  let sessionTokens = finiteTokens(options.sessionTokens)
   const result = (extra: Partial<TurnResult> = {}): TurnResult => ({ transcript, content, tools, edits, ...extra })
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
+      const payload = fittedPayload(transcript, mode, options.settings.contextWindow)
+      const decision = checkBudget({
+        maxRequests: options.settings.maxRequests,
+        maxSessionTokens: options.settings.maxSessionTokens,
+        requestsSent,
+        sessionTokens,
+        nextPromptTokens: estimateMessages(payload),
+      })
+      if (!decision.ok) {
+        const note = budgetStopMessage(decision, options.settings)
+        content = content ? `${content}\n\n${note}` : note
+        transcript.push({ role: 'assistant', content })
+        options.onUpdate({ content, tools: tools.slice() })
+        return result({ stopped: 'budget' })
+      }
       const started = performance.now()
-      const payload = fitMessages(
-        [{ role: 'system' as const, content: systemPrompt(mode) }, ...transcript],
-        promptBudget(options.settings.contextWindow ?? 32_768),
-      )
       const draft = await chat(options.settings, payload, options.signal, (text) => {
         content = text
         const seconds = (performance.now() - started) / 1000
@@ -68,6 +82,8 @@ export async function runTurn(options: {
         options.onUpdate({ content, tools: tools.slice(), liveRate })
       })
       content = draft.content
+      requestsSent += 1
+      sessionTokens += draft.usage.promptTokens + draft.usage.completionTokens
       options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })
       if (draft.toolCalls.length === 0) {
         transcript.push({ role: 'assistant', content })
@@ -128,6 +144,11 @@ async function runCall(call: OaiToolCall, io: AxIo, signal: AbortSignal): Promis
     const message = error instanceof Error ? error.message : 'error'
     return { ok: false, output: `! ${message}`, cwd: '', edits: [] }
   }
+}
+
+function finiteTokens(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0
+  return value
 }
 
 function scriptOf(call: OaiToolCall): string {

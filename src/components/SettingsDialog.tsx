@@ -16,7 +16,11 @@ export function SettingsDialog() {
   const [models, setModels] = useState<RemoteModel[]>([])
   const [filter, setFilter] = useState('')
   const [windowDraft, setWindowDraft] = useState<string | null>(null)
+  const [requestDraft, setRequestDraft] = useState<string | null>(null)
+  const [tokenDraft, setTokenDraft] = useState<string | null>(null)
   const windowText = windowDraft ?? String(settings.contextWindow ?? 32768)
+  const requestText = requestDraft ?? (settings.maxRequests ? String(settings.maxRequests) : '')
+  const tokenText = tokenDraft ?? (settings.maxSessionTokens ? String(settings.maxSessionTokens) : '')
 
   async function pull() {
     setBusy(true)
@@ -45,6 +49,21 @@ export function SettingsDialog() {
     setWindowDraft(null)
     if (!Number.isFinite(value)) return
     useIde.getState().updateSettings({ contextWindow: Math.min(2_000_000, Math.max(1024, Math.round(value))) })
+  }
+
+  function commitLimit(raw: string, key: 'maxRequests' | 'maxSessionTokens', clear: () => void) {
+    clear()
+    const digits = raw.trim()
+    if (!digits) {
+      useIde.getState().updateSettings({ [key]: undefined })
+      return
+    }
+    const value = Number(digits)
+    if (!Number.isFinite(value) || value <= 0) {
+      useIde.getState().updateSettings({ [key]: undefined })
+      return
+    }
+    useIde.getState().updateSettings({ [key]: Math.min(1_000_000_000, Math.floor(value)) })
   }
 
   const shown = models.filter((model) => {
@@ -178,6 +197,35 @@ export function SettingsDialog() {
             <input type="checkbox" checked={settings.confirmTerminal} onChange={(event) => useIde.getState().updateSettings({ confirmTerminal: event.target.checked })} />
             跑 PowerShell 之前先问一声。
           </label>
+          <label className="field">
+            <span>单轮请求上限，空着不限制</span>
+            <Input
+              value={requestText}
+              inputMode="numeric"
+              aria-label="单轮请求上限"
+              placeholder="不限制"
+              onChange={(event) => setRequestDraft(event.target.value.replace(/[^\d]/g, ''))}
+              onBlur={() => commitLimit(requestText, 'maxRequests', () => setRequestDraft(null))}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') commitLimit(requestText, 'maxRequests', () => setRequestDraft(null))
+              }}
+            />
+          </label>
+          <label className="field">
+            <span>本会话 token 上限，空着不限制</span>
+            <Input
+              value={tokenText}
+              inputMode="numeric"
+              aria-label="本会话 token 上限"
+              placeholder="不限制"
+              onChange={(event) => setTokenDraft(event.target.value.replace(/[^\d]/g, ''))}
+              onBlur={() => commitLimit(tokenText, 'maxSessionTokens', () => setTokenDraft(null))}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') commitLimit(tokenText, 'maxSessionTokens', () => setTokenDraft(null))
+              }}
+            />
+          </label>
+          <p>到了上限这一轮会停，已经写入的修改还在，不会自动继续。token 按本地估计，用本会话的提示词加补全。</p>
         </div>
       </DialogContent>
     </Dialog>

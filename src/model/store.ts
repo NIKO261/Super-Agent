@@ -1,12 +1,13 @@
 import { create } from 'zustand'
+import { budgetStartMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { diskTranscript, isImageDataUrl } from '../agent/images'
 import { runTurn } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
+import { buildRequestPreview, contextNotes, type MentionFile } from '../agent/preview'
 import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
-import { splitLines } from '../ax/text'
 import { undoEdits } from '../ax/undo'
 import { normalizePath, parentPath } from '../lib/paths'
 import { pushTerminal } from '../terminal/bus'
@@ -83,7 +84,8 @@ type IdeState = {
   onUserEdit: (path: string, content: string) => void
   setCursor: (line: number, column: number) => void
   setSelection: (selection: SelectionState | null) => void
-  send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<void>
+  /** False when the turn is refused before it starts. True once it has started. */
+  send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<boolean>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
@@ -127,6 +129,8 @@ type IdeState = {
 }
 
 let inflight: AbortController | null = null
+/** Set for the moment between accepting a send and marking the turn running. */
+let sendStarting = false
 let persistTimer = 0
 /** One dirty-tab prompt at a time. A second close while it is open, or while its save is still writing, must not discard. */
 const tabCloseInflight = new Set<string>()
@@ -175,6 +179,18 @@ async function readLive(path: string): Promise<string> {
   const buffer = useIde.getState().buffers[path]
   if (buffer) return buffer.content
   return currentWorkspace().read(path)
+}
+
+async function mentionFiles(paths: readonly string[]): Promise<MentionFile[]> {
+  const files: MentionFile[] = []
+  for (const path of paths) {
+    try {
+      files.push({ path, content: await readLive(path) })
+    } catch {
+      files.push({ path, content: null })
+    }
+  }
+  return files
 }
 
 async function acceptWrite(path: string, content: string) {
@@ -682,88 +698,113 @@ export const useIde = create<IdeState>((set, get) => ({
     const vision = supportsVision(get().settings.model)
     const sendImages = vision ? (images ?? []).filter(isImageDataUrl) : []
     const trimmed = text.trim() || (sendImages.length ? '请看附图。' : '')
-    if (!trimmed || get().running) return
-    const sessionId = get().activeSessionId
-    const notes: string[] = []
-    const selection = get().selection
-    if (selection?.text.trim()) notes.push(`sel ${selection.path}:${selection.startLine}-${selection.endLine}\n${selection.text.slice(0, 4000)}`)
-    else if (get().activePath) notes.push(`file ${get().activePath}`)
-    for (const path of mentions) {
-      try {
-        const content = await readLive(path)
-        const lines = splitLines(content)
-        notes.push(lines.length <= 80 ? `file ${path}\n${content}` : `file ${path} ${lines.length}L`)
-      } catch {
-        notes.push(`missing ${path}`)
-      }
-    }
-    const userMessage: UiMessage = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content: trimmed,
-      ...(sendImages.length ? { images: sendImages.length } : {}),
-    }
-    const assistantId = crypto.randomUUID()
-    patchSession(sessionId, (item) => ({
-      ...item,
-      title: item.messages.length === 0 ? trimmed.slice(0, 32) : item.title,
-      messages: [...item.messages, userMessage, { id: assistantId, role: 'assistant', content: '', tools: [] }],
-      updatedAt: Date.now(),
-    }))
-    const controller = new AbortController()
-    inflight = controller
-    const echoed = new Set<string>()
-    set({ running: true, agentOpen: true, liveRate: 0 })
-    const transcript = get().sessions.find((item) => item.id === sessionId)?.transcript ?? []
+    if (!trimmed || get().running || sendStarting) return false
+    sendStarting = true
     try {
-      const result = await runTurn({
-        settings: get().settings,
+      const notes = contextNotes({
+        selection: get().selection,
+        activePath: get().activePath,
+        mentions: await mentionFiles(mentions),
+      })
+      const user = userContent(trimmed, notes)
+      const resolvedMode = mode ?? (wantsFrontend(trimmed) ? 'frontend' : 'default')
+      const sessionId = get().activeSessionId
+      const session = get().sessions.find((item) => item.id === sessionId)
+      const transcript = session?.transcript ?? []
+      const usage = session?.usage ?? emptyUsage
+      const sessionTokens = usage.promptTokens + usage.completionTokens
+      const limits = { maxRequests: get().settings.maxRequests, maxSessionTokens: get().settings.maxSessionTokens }
+      const preview = buildRequestPreview({
         transcript,
-        user: userContent(trimmed, notes),
+        user,
         images: sendImages,
-        mode: mode ?? (wantsFrontend(trimmed) ? 'frontend' : 'default'),
-        signal: controller.signal,
-        io: workspaceIo(controller.signal),
-        onUpdate: ({ content, tools, liveRate, settled }) => {
+        model: get().settings.model,
+        contextWindow: get().settings.contextWindow,
+        mode: resolvedMode,
+      })
+      const decision = checkBudget({
+        ...limits,
+        requestsSent: 0,
+        sessionTokens,
+        nextPromptTokens: preview.estimatedTokens,
+      })
+      if (!decision.ok) {
+        get().setStatus(budgetStartMessage(decision, limits, sessionTokens, preview.estimatedTokens))
+        return false
+      }
+      const userMessage: UiMessage = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: trimmed,
+        ...(sendImages.length ? { images: sendImages.length } : {}),
+      }
+      const assistantId = crypto.randomUUID()
+      patchSession(sessionId, (item) => ({
+        ...item,
+        title: item.messages.length === 0 ? trimmed.slice(0, 32) : item.title,
+        messages: [...item.messages, userMessage, { id: assistantId, role: 'assistant', content: '', tools: [] }],
+        updatedAt: Date.now(),
+      }))
+      const controller = new AbortController()
+      inflight = controller
+      const echoed = new Set<string>()
+      set({ running: true, agentOpen: true, liveRate: 0 })
+      void (async () => {
+        try {
+          const result = await runTurn({
+            settings: get().settings,
+            transcript,
+            user,
+            images: sendImages,
+            mode: resolvedMode,
+            sessionTokens,
+            signal: controller.signal,
+            io: workspaceIo(controller.signal),
+            onUpdate: ({ content, tools, liveRate, settled }) => {
+              patchSession(sessionId, (item) => ({
+                ...item,
+                messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
+                usage: settled ? mergeUsage(item.usage ?? emptyUsage, settled.usage, settled.seconds, 'agent') : item.usage,
+              }))
+              if (settled) {
+                const rate = settled.usage.completionTokens > 0 && settled.seconds > 0 ? settled.usage.completionTokens / settled.seconds : 0
+                if (rate > 0) set({ liveRate: rate })
+              } else if (liveRate && liveRate > 0) {
+                set({ liveRate })
+              }
+              for (const tool of tools) {
+                if (tool.status === 'running' || echoed.has(tool.id)) continue
+                echoed.add(tool.id)
+                pushTerminal(`\x1b[90m· agent\x1b[0m\r\n${toTerm(colorize(tool.script))}\r\n${toTerm(colorize(tool.output))}\r\n`)
+              }
+            },
+          })
+          const ended = result.error ? describeFailure(result.error, get().settings.baseUrl) : result.stopped === 'aborted' ? '已停止' : ''
           patchSession(sessionId, (item) => ({
             ...item,
-            messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
-            usage: settled ? mergeUsage(item.usage ?? emptyUsage, settled.usage, settled.seconds, 'agent') : item.usage,
+            transcript: withoutSystem(result.transcript),
+            updatedAt: Date.now(),
+            messages: ended
+              ? item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content ? `${entry.content}\n\n_${ended}_` : ended } : entry))
+              : item.messages,
           }))
-          if (settled) {
-            const rate = settled.usage.completionTokens > 0 && settled.seconds > 0 ? settled.usage.completionTokens / settled.seconds : 0
-            if (rate > 0) set({ liveRate: rate })
-          } else if (liveRate && liveRate > 0) {
-            set({ liveRate })
-          }
-          for (const tool of tools) {
-            if (tool.status === 'running' || echoed.has(tool.id)) continue
-            echoed.add(tool.id)
-            pushTerminal(`\x1b[90m· agent\x1b[0m\r\n${toTerm(colorize(tool.script))}\r\n${toTerm(colorize(tool.output))}\r\n`)
-          }
-        },
-      })
-      const ended = result.error ? describeFailure(result.error, get().settings.baseUrl) : result.stopped === 'aborted' ? '已停止' : ''
-      patchSession(sessionId, (item) => ({
-        ...item,
-        transcript: withoutSystem(result.transcript),
-        updatedAt: Date.now(),
-        messages: ended
-          ? item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content ? `${entry.content}\n\n_${ended}_` : ended } : entry))
-          : item.messages,
-      }))
-      // Even a failed or stopped turn may already have written files. Keep those undoable.
-      if (result.edits.length) set((state) => ({ undo: [...state.undo, result.edits].slice(-20) }))
-    } catch (error) {
-      const message = describeFailure(error, get().settings.baseUrl)
-      patchSession(sessionId, (item) => ({
-        ...item,
-        messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
-      }))
+          // Even a failed or stopped turn may already have written files. Keep those undoable.
+          if (result.edits.length) set((state) => ({ undo: [...state.undo, result.edits].slice(-20) }))
+        } catch (error) {
+          const message = describeFailure(error, get().settings.baseUrl)
+          patchSession(sessionId, (item) => ({
+            ...item,
+            messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
+          }))
+        } finally {
+          if (inflight === controller) inflight = null
+          set({ running: false })
+          schedulePersist()
+        }
+      })()
+      return true
     } finally {
-      if (inflight === controller) inflight = null
-      set({ running: false })
-      schedulePersist()
+      sendStarting = false
     }
   },
   recordUsage: (usage, seconds, kind) => {

@@ -2,13 +2,18 @@ import { Loader2, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { useShallow } from 'zustand/react/shallow'
+import { budgetStartMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { isAllowedImageType, isImageDataUrl, MAX_IMAGE_BYTES, MAX_IMAGES, turnToSend } from '../agent/images'
 import { wantsFrontend, type PromptMode } from '../agent/prompt'
+import { emptyUsage } from '../agent/usage'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { currentWorkspace } from '../workspace/active'
 import { PanelMeter } from './Meter'
+import { RequestPreviewCard } from './RequestPreview'
+import { composePreview } from './request-preview'
 import {
   applyCommand,
   composeAction,
@@ -32,8 +37,16 @@ export function AgentPanel({ width }: { width: number }) {
   const activeId = useIde((state) => state.activeSessionId)
   const running = useIde((state) => state.running)
   const model = useIde((state) => state.settings.model)
+  const contextWindow = useIde((state) => state.settings.contextWindow)
+  const maxRequests = useIde((state) => state.settings.maxRequests)
+  const maxSessionTokens = useIde((state) => state.settings.maxSessionTokens)
   const vision = supportsVision(model)
   const selection = useIde((state) => state.selection)
+  const activePath = useIde((state) => state.activePath)
+  const sessionTokens = useIde((state) => {
+    const usage = state.sessions.find((item) => item.id === state.activeSessionId)?.usage ?? emptyUsage
+    return usage.promptTokens + usage.completionTokens
+  })
   const focusToken = useIde((state) => state.agentFocus)
   const undoable = useIde((state) => state.undo.length)
   const session = sessions.find((item) => item.id === activeId) ?? sessions[0]
@@ -46,6 +59,8 @@ export function AgentPanel({ width }: { width: number }) {
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null)
   const [help, setHelp] = useState<number | null>(null)
   const [files, setFiles] = useState<string[]>([])
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [diskFiles, setDiskFiles] = useState<Record<string, string | null>>({})
   const box = useRef<HTMLTextAreaElement>(null)
   const imageInput = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
@@ -80,6 +95,53 @@ export function AgentPanel({ width }: { width: number }) {
   const menu: ComposeMenu | null = slashOpen ? 'slash' : helpOpen ? 'help' : mentionOpen ? 'mention' : null
   const slashIndex = slashChoices.length ? Math.min(slash?.index ?? 0, slashChoices.length - 1) : 0
   const helpIndex = help == null ? 0 : Math.min(help, SLASH_COMMANDS.length - 1)
+  const mentionKey = mentions.join('\n')
+  const mentionContents = useIde(useShallow((state) => mentions.map((path) => state.buffers[path]?.content)))
+  const mentionsPending = mentions.some((path, index) => mentionContents[index] === undefined && !Object.prototype.hasOwnProperty.call(diskFiles, path))
+  const composed = useMemo(() => {
+    const files = mentions.flatMap((path, index) => {
+      const buffered = mentionContents[index]
+      if (buffered !== undefined) return [{ path, content: buffered }]
+      if (Object.prototype.hasOwnProperty.call(diskFiles, path)) return [{ path, content: diskFiles[path] ?? null }]
+      return []
+    })
+    return composePreview({
+      transcript: session?.transcript ?? [],
+      draft: text,
+      images: images.map((item) => item.url),
+      model,
+      contextWindow,
+      frontend,
+      selection,
+      activePath,
+      mentions: files,
+    })
+  }, [activePath, contextWindow, diskFiles, frontend, images, mentionContents, mentions, model, selection, session?.transcript, text])
+  const limits = { maxRequests, maxSessionTokens }
+  const nextPromptTokens = composed.kind === 'ready' ? composed.preview.estimatedTokens : 0
+  const budgetDecision = checkBudget({ ...limits, requestsSent: 0, sessionTokens, nextPromptTokens })
+  const blockText = budgetDecision.ok ? '' : budgetStartMessage(budgetDecision, limits, sessionTokens, nextPromptTokens)
+
+  useEffect(() => {
+    const paths = mentionKey ? mentionKey.split('\n') : []
+    const needed = paths.filter((path) => useIde.getState().buffers[path] == null)
+    if (needed.length === 0) return
+    let cancel = false
+    void (async () => {
+      const next: Record<string, string | null> = {}
+      for (const path of needed) {
+        try {
+          next[path] = await currentWorkspace().read(path)
+        } catch {
+          next[path] = null
+        }
+      }
+      if (!cancel) setDiskFiles((current) => ({ ...current, ...next }))
+    })()
+    return () => {
+      cancel = true
+    }
+  }, [mentionKey])
 
   async function openAt(query: string) {
     if (files.length === 0) {
@@ -121,18 +183,19 @@ export function AgentPanel({ width }: { width: number }) {
     return (current + dir + count) % count
   }
 
-  function deliver(raw: string, mode: PromptMode | undefined) {
+  async function deliver(raw: string, mode: PromptMode | undefined) {
     const plan = turnToSend(raw, images.length, supportsVision(useIde.getState().settings.model))
     if (!plan.ok) {
       if (plan.reason === 'no-vision') useIde.getState().setStatus('这个模型不看图片。换到 DeepSeek V4.1 Flash，或先拿掉图片。')
       return
     }
     const urls = plan.images ? images.map((item) => item.url) : undefined
+    const started = await useIde.getState().send(plan.text, mentions, mode, urls)
+    if (!started) return
     setText('')
     setMentions([])
     setImages([])
     setHelp(null)
-    void useIde.getState().send(plan.text, mentions, mode, urls)
   }
 
   async function addImages(files: readonly File[]) {
@@ -268,6 +331,22 @@ export function AgentPanel({ width }: { width: number }) {
             ))}
           </div>
         )}
+        {previewOpen && (
+          composed.kind === 'ready'
+            ? <RequestPreviewCard preview={composed.preview} extra={mentionsPending ? '引用的文件还在读，估计会变。' : undefined} />
+            : (
+              <div className="request-preview" aria-label="即将发送">
+                <p>
+                  {composed.kind === 'local'
+                    ? '这条只在本地执行，不会发给模型。'
+                    : composed.kind === 'no-vision'
+                      ? '这个模型不看图片。换到 DeepSeek V4.1 Flash，或先拿掉图片。'
+                      : '写一条消息后，这里显示裁剪后的请求。数字是估计。'}
+                </p>
+              </div>
+            )
+        )}
+        {blockText && <p className="compose-block">{blockText}</p>}
         {mentionOpen && at && (
           <div className="at-menu" role="listbox" aria-label="引用文件">
             {choices.map((path, index) => (
@@ -392,6 +471,15 @@ export function AgentPanel({ width }: { width: number }) {
               </button>
             </>
           )}
+          <button
+            type="button"
+            className={previewOpen ? 'mode-toggle on' : 'mode-toggle'}
+            aria-pressed={previewOpen}
+            title="预览下一次请求裁剪后的内容。不会发送，也不会改未保存的文件。"
+            onClick={() => setPreviewOpen((open) => !open)}
+          >
+            即将发送
+          </button>
           <span className="compose-hint">{vision ? '/ 命令 · @ 引用 · 图片 · Ctrl+Enter' : '/ 命令 · @ 引用 · Ctrl+Enter'}</span>
           <span className="spacer" />
           {running ? (

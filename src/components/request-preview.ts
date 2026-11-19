@@ -1,0 +1,54 @@
+import { supportsVision } from '../agent/catalog'
+import { turnToSend } from '../agent/images'
+import type { OaiMessage } from '../agent/openai'
+import { buildRequestPreview, contextNotes, previewSummary, type MentionFile, type RequestPreview } from '../agent/preview'
+import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
+import { resolveSubmit } from './slash'
+
+export type ComposePreview =
+  | { kind: 'empty' }
+  | { kind: 'local' }
+  | { kind: 'no-vision' }
+  | { kind: 'ready'; preview: RequestPreview; mode: PromptMode }
+
+/** What the compose box would send, using the same fitting path as runTurn. */
+export function composePreview(input: {
+  transcript: readonly OaiMessage[]
+  draft: string
+  images: readonly string[]
+  model: string
+  contextWindow?: number
+  frontend: boolean
+  selection: { path: string; startLine: number; endLine: number; text: string } | null
+  activePath: string | null
+  mentions: readonly MentionFile[]
+}): ComposePreview {
+  const plan = resolveSubmit(input.draft)
+  if (plan.type === 'help' || plan.type === 'new') return { kind: 'local' }
+  if (plan.type === 'ui' && !plan.rest.trim() && input.images.length === 0) return { kind: 'local' }
+  const text = plan.type === 'ui' ? plan.rest : plan.text
+  const mode = plan.type === 'ui' ? 'frontend' : plan.readonly ? 'readonly' : input.frontend ? 'frontend' : undefined
+  const vision = supportsVision(input.model)
+  const send = turnToSend(text, input.images.length, vision)
+  if (!send.ok) return send.reason === 'no-vision' ? { kind: 'no-vision' } : { kind: 'empty' }
+  const resolved = mode ?? (wantsFrontend(send.text) ? 'frontend' : 'default')
+  const user = userContent(send.text, contextNotes({
+    selection: input.selection,
+    activePath: input.activePath,
+    mentions: input.mentions,
+  }))
+  return {
+    kind: 'ready',
+    mode: resolved,
+    preview: buildRequestPreview({
+      transcript: input.transcript,
+      user,
+      images: send.images ? input.images : undefined,
+      model: input.model,
+      contextWindow: input.contextWindow,
+      mode: resolved,
+    }),
+  }
+}
+
+export { previewSummary }

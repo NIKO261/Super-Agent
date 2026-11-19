@@ -127,7 +127,7 @@ button { cursor: pointer; }
 .mode-toggle { height: 22px; padding: 0 8px; border-radius: 99px; font-size: 11px; color: var(--text); border-color: var(--line-strong); }
 .mode-toggle.auto { box-shadow: inset 0 0 0 1px var(--text); }
 .mode-toggle.on { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); box-shadow: none; }
-.compose-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compose-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-btn.on { color: var(--text); background: rgba(255,255,255,0.08); }
 .tree { overflow: auto; padding: 6px 0 16px; }
 .tree-row, .file-hit, .command-row {
@@ -278,6 +278,14 @@ button { cursor: pointer; }
   line-height: 1.5;
 }
 .compose-bar { display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 11px; }
+.request-preview { border: 1px solid var(--line); border-radius: 8px; background: var(--bg-sunken); padding: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; }
+.request-preview p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.request-preview ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.request-preview li { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-family: var(--mono); font-size: 11px; }
+.request-preview li em { flex: none; width: 2.5em; font-style: normal; color: var(--faint); }
+.request-preview li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.request-preview li b { flex: none; font-weight: 500; color: var(--muted); }
+.compose-block { margin: 0; color: var(--text); font-size: 11px; line-height: 1.45; }
 .at-menu { border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: 280px; background: var(--bg-raised); }
 .at-menu button { width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; font-family: var(--mono); font-size: 12px; }
 .at-menu button.on, .at-menu button:hover { background: rgba(255,255,255,0.08); }
