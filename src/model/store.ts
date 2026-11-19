@@ -17,6 +17,7 @@ import { dirtyPaths, dirtyUnder, folderName, freshEditorState, projectNameError,
 import { closeGuardDecision, deleteGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
+import { dirsToRefresh, reconcileBuffer, type DiskChoice } from './disk-sync'
 import { loadPersisted, savePersisted } from './persist'
 import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
@@ -61,6 +62,8 @@ type IdeState = {
   workspaceEpoch: number
   leavePrompt: null | { paths: string[]; reason: LeaveReason; resolve: (choice: LeaveChoice) => void }
   projectPrompt: null | { parentLabel: string; value: string; error: string; resolve: (name: string | null) => void }
+  /** Dirty buffer whose disk copy changed outside the editor. Stay is the safe choice. */
+  diskPrompt: null | { paths: string[]; resolve: (choice: DiskChoice) => void }
   boot: () => Promise<void>
   refreshDir: (dir: string) => Promise<void>
   toggleDir: (dir: string) => Promise<void>
@@ -104,6 +107,7 @@ type IdeState = {
   setProjectName: (value: string) => void
   submitProjectName: () => void
   cancelProjectName: () => void
+  answerDisk: (choice: DiskChoice) => void
   commitLayout: () => void
   createEntry: (kind: 'file' | 'dir', dir: string) => Promise<void>
   startRename: (path: string) => void
@@ -124,6 +128,16 @@ const tabCloseInflight = new Set<string>()
 let batchTabsInflight = false
 /** One sidebar delete at a time. A second delete while the sheet is open must not delete or discard. */
 let deleteInflight = false
+/** User saves in flight. Disk sync must not reload a buffer this write is about to mark. */
+let saveInflight = 0
+let saveGeneration = 0
+/** Coalesce overlapping syncs, and drop a sync that outlived its workspace. */
+let diskSyncRunning = false
+let diskSyncQueued = false
+let diskSyncRun = 0
+let diskEpoch = 0
+/** Disk text the user chose to keep editing over. A later explicit save may write that version. */
+const diskAck = new Map<string, string>()
 
 function session(): Session {
   return { id: crypto.randomUUID(), title: '新对话', messages: [], transcript: [], updatedAt: Date.now() }
@@ -224,7 +238,12 @@ async function executeCommand(command: string, signal: AbortSignal): Promise<{ c
     useIde.setState({ pendingPs: null })
     if (!accepted) return { code: 1, output: 'rejected' }
   }
-  return currentWorkspace().exec(command, signal)
+  try {
+    return await currentWorkspace().exec(command, signal)
+  } finally {
+    // Success or failure: the command may have changed files either way. Sync only reads.
+    await syncWorkspaceFromDisk().catch(() => undefined)
+  }
 }
 
 function schedulePersist() {
@@ -255,12 +274,21 @@ function bindUnloadPersist() {
   if (persistWindow === window) return
   persistWindow = window
   window.addEventListener('pagehide', flushPersist)
-  document.addEventListener('visibilitychange', flushWhenHidden)
+  window.addEventListener('focus', onWindowFocus)
+  document.addEventListener('visibilitychange', onDocumentVisibility)
 }
 
-function flushWhenHidden() {
-  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') return
-  flushPersist()
+function onDocumentVisibility() {
+  if (typeof document === 'undefined') return
+  if (document.visibilityState === 'hidden') {
+    flushPersist()
+    return
+  }
+  void syncWorkspaceFromDisk()
+}
+
+function onWindowFocus() {
+  void syncWorkspaceFromDisk()
 }
 
 /**
@@ -367,6 +395,7 @@ export const useIde = create<IdeState>((set, get) => ({
   workspaceEpoch: 0,
   leavePrompt: null,
   projectPrompt: null,
+  diskPrompt: null,
   boot: async () => {
     const saved = loadPersisted()
     const initial = session()
@@ -496,7 +525,7 @@ export const useIde = create<IdeState>((set, get) => ({
         if (!current) return
         const result = await writeBufferSnapshot(path, current.content)
         if (!result.ok) {
-          get().setStatus(leaveSaveStatus(result.error, path))
+          await reportSnapshotFailure(result, path, 'leave')
           schedulePersist()
           return
         }
@@ -559,10 +588,10 @@ export const useIde = create<IdeState>((set, get) => ({
     if (!path || !buffer) return
     const result = await writeBufferSnapshot(path, buffer.content)
     if (!result.ok) {
-      get().setStatus(result.error instanceof Error ? `没保存成功：${result.error.message}` : '没保存成功')
+      await reportSnapshotFailure(result, path, 'save')
       return
     }
-    get().setStatus('已保存')
+    if (!result.reloaded) get().setStatus('已保存')
     schedulePersist()
   },
   saveAll: async () => {
@@ -572,7 +601,7 @@ export const useIde = create<IdeState>((set, get) => ({
       if (!buffer || buffer.content === buffer.saved) continue
       const result = await writeBufferSnapshot(path, buffer.content)
       if (!result.ok) {
-        get().setStatus(leaveSaveStatus(result.error, path))
+        await reportSnapshotFailure(result, path, 'leave')
         schedulePersist()
         return false
       }
@@ -812,6 +841,7 @@ export const useIde = create<IdeState>((set, get) => ({
   resetSample: async () => {
     if (blockRunning()) return
     if (!(await confirmDiscard())) return
+    abandonDiskSync()
     if (isDesktop()) {
       const folder = await prepareSample(sampleFiles, true)
       setWorkspace(new DesktopWorkspace(folder, 'lumen'))
@@ -876,6 +906,12 @@ export const useIde = create<IdeState>((set, get) => ({
     if (!prompt) return
     set({ projectPrompt: null })
     prompt.resolve(null)
+  },
+  answerDisk: (choice) => {
+    const prompt = get().diskPrompt
+    if (!prompt) return
+    set({ diskPrompt: null })
+    prompt.resolve(choice)
   },
   commitLayout: () => schedulePersist(),
   createEntry: async (kind, dir) => {
@@ -1072,7 +1108,7 @@ async function closeListedTabs(paths: readonly string[]) {
       if (!current || current.content === current.saved) continue
       const result = await writeBufferSnapshot(path, current.content)
       if (!result.ok) {
-        useIde.getState().setStatus(leaveSaveStatus(result.error, path))
+        await reportSnapshotFailure(result, path, 'leave')
         schedulePersist()
         return
       }
@@ -1120,21 +1156,352 @@ async function confirmDiscard(): Promise<boolean> {
   return switchGate({ running: false, dirty, choice }) === 'proceed'
 }
 
-type SnapshotWrite = { ok: true } | { ok: false; error: unknown }
+type SnapshotWrite = { ok: true; reloaded?: boolean } | { ok: false; error: unknown; conflict?: boolean }
 
-/** Write one snapshot. Later keystrokes stay dirty, matching save(). */
+/** Write one snapshot. Later keystrokes stay dirty, matching save(). A disk change is not overwritten. */
 async function writeBufferSnapshot(path: string, snapshot: string): Promise<SnapshotWrite> {
+  const generation = saveGeneration
+  saveInflight += 1
   try {
-    await currentWorkspace().write(path, snapshot)
-  } catch (error) {
-    return { ok: false, error }
+    const opened = useIde.getState().buffers[path]
+    const looked = await readSnapshotDisk(path)
+    if (generation !== saveGeneration) return { ok: false, error: new Error('aborted') }
+    if (looked.missing && opened && opened.content === opened.saved && snapshot === opened.content) {
+      useIde.getState().setStatus(`磁盘上已经没有 ${path}，没有用旧内容重新创建`)
+      return { ok: true, reloaded: true }
+    }
+    const disk = looked.text
+    if (disk !== undefined && opened && disk !== opened.saved && disk !== snapshot) {
+      const latest = useIde.getState().buffers[path]
+      const stillClean = Boolean(latest && latest.content === latest.saved && latest.content === opened.content && latest.saved === opened.saved)
+      if (stillClean) {
+        useIde.setState((state) => {
+          const now = state.buffers[path]
+          if (!now || now.content !== now.saved || now.content !== opened.content) return {}
+          return {
+            buffers: { ...state.buffers, [path]: { content: disk, saved: disk } },
+            externalToken: state.externalToken + 1,
+          }
+        })
+        diskAck.delete(path)
+        useIde.getState().setStatus(`${path} 已在磁盘上更新，没有用旧内容覆盖`)
+        return { ok: true, reloaded: true }
+      }
+      if (diskAck.get(path) !== disk) {
+        useIde.getState().setStatus(`磁盘上的 ${path} 已更改，没有覆盖。未保存的修改还在。`)
+        return { ok: false, conflict: true, error: new Error('磁盘上的文件已更改') }
+      }
+    }
+    try {
+      await currentWorkspace().write(path, snapshot)
+    } catch (error) {
+      return { ok: false, error }
+    }
+    if (generation !== saveGeneration) return { ok: true }
+    diskAck.delete(path)
+    // The user may have kept typing while the write was in flight, so only mark what was written as saved.
+    useIde.setState((state) => {
+      const latest = state.buffers[path]
+      return latest ? { buffers: { ...state.buffers, [path]: { ...latest, saved: snapshot } } } : {}
+    })
+    return { ok: true }
+  } finally {
+    if (generation === saveGeneration) saveInflight = Math.max(0, saveInflight - 1)
   }
-  // The user may have kept typing while the write was in flight, so only mark what was written as saved.
-  useIde.setState((state) => {
-    const latest = state.buffers[path]
-    return latest ? { buffers: { ...state.buffers, [path]: { ...latest, saved: snapshot } } } : {}
+}
+
+async function readSnapshotDisk(path: string): Promise<{ text?: string; missing: boolean }> {
+  try {
+    return { text: await currentWorkspace().read(path), missing: false }
+  } catch {
+    const there = await currentWorkspace().exists(path).catch(() => true)
+    return { missing: !there }
+  }
+}
+
+async function reportSnapshotFailure(result: { error: unknown; conflict?: boolean }, path: string, style: 'save' | 'leave') {
+  if (result.conflict) {
+    await syncWorkspaceFromDisk()
+    return
+  }
+  useIde.getState().setStatus(
+    style === 'save'
+      ? (result.error instanceof Error ? `没保存成功：${result.error.message}` : '没保存成功')
+      : leaveSaveStatus(result.error, path),
+  )
+}
+
+/**
+ * Re-read the open tree and every open buffer. Never writes.
+ * A second call while one is running is coalesced into one follow-up, so focus and visibility do not stack prompts.
+ * A save, or an open leave / review / project / command sheet, skips this pass so it cannot race that write or stack a dialog.
+ */
+export async function syncWorkspaceFromDisk(): Promise<void> {
+  if (!useIde.getState().ready) return
+  if (diskSyncRunning) {
+    diskSyncQueued = true
+    return
+  }
+  const run = ++diskSyncRun
+  const epoch = diskEpoch
+  diskSyncRunning = true
+  try {
+    do {
+      diskSyncQueued = false
+      if (!diskSyncCurrent(epoch)) return
+      if (diskSyncBlocked()) break
+      await syncWorkspaceOnce(epoch)
+    } while (diskSyncQueued && diskSyncCurrent(epoch))
+  } finally {
+    if (diskSyncRun === run) diskSyncRunning = false
+  }
+}
+
+/** Drop an in-flight sync when the workspace itself is going away, or between tests. */
+export function resetDiskSyncForTests() {
+  diskSyncRun += 1
+  diskSyncRunning = false
+  diskSyncQueued = false
+  saveGeneration += 1
+  saveInflight = 0
+  abandonDiskSync()
+}
+
+function abandonDiskSync() {
+  diskEpoch += 1
+  diskAck.clear()
+  const prompt = useIde.getState().diskPrompt
+  if (!prompt) return
+  useIde.setState({ diskPrompt: null })
+  prompt.resolve('stay')
+}
+
+function diskSyncCurrent(epoch: number): boolean {
+  return epoch === diskEpoch && useIde.getState().ready
+}
+
+function diskSyncBlocked(): boolean {
+  const state = useIde.getState()
+  return saveInflight > 0 || Boolean(state.leavePrompt || state.projectPrompt || state.review || state.diskPrompt || state.pendingPs)
+}
+
+async function syncWorkspaceOnce(epoch: number): Promise<void> {
+  if (!diskSyncCurrent(epoch)) return
+  const workspace = currentWorkspace()
+  const state = useIde.getState()
+  const dirs = dirsToRefresh(state.entries, state.expanded)
+  const paths = state.tabs.filter((path) => state.buffers[path])
+  await Promise.all(dirs.map((dir) => refreshListed(workspace, epoch, dir)))
+  if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace || diskSyncBlocked()) return
+  const reads = await Promise.all(paths.map(async (path) => ({ path, disk: await readDisk(workspace, path) })))
+  if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace || diskSyncBlocked()) return
+
+  const seen = new Map<string, BufferState>()
+  for (const path of paths) {
+    const buffer = useIde.getState().buffers[path]
+    if (buffer && useIde.getState().tabs.includes(path)) seen.set(path, buffer)
+  }
+  const reloaded: { path: string; text: string }[] = []
+  const adopted: { path: string; text: string }[] = []
+  const closing: string[] = []
+  const missing: string[] = []
+  const conflicts: { path: string; text: string }[] = []
+  for (const read of reads) {
+    if (read.disk === 'unreadable') continue
+    const buffer = seen.get(read.path)
+    if (!buffer) continue
+    const decision = reconcileBuffer(buffer, read.disk, diskAck.get(read.path))
+    if (decision.kind === 'reload') reloaded.push({ path: read.path, text: decision.text })
+    else if (decision.kind === 'adopt') adopted.push({ path: read.path, text: decision.text })
+    else if (decision.kind === 'close') closing.push(read.path)
+    else if (decision.kind === 'missing') missing.push(read.path)
+    else if (decision.kind === 'conflict') conflicts.push({ path: read.path, text: decision.text })
+  }
+  const applied = applyQuietDisk(reloaded, adopted, closing, seen)
+  const liveConflicts = conflicts.filter((item) => bufferUntouched(item.path, seen))
+  const liveMissing = missing.filter((path) => bufferUntouched(path, seen))
+
+  if (liveConflicts.length === 0) {
+    const notice = quietNotice(applied.reloaded, applied.closed, liveMissing, applied.adopted)
+    if (notice) useIde.getState().setStatus(notice)
+    if (applied.changed || liveMissing.length) schedulePersist()
+    return
+  }
+
+  if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace || diskSyncBlocked()) {
+    useIde.getState().setStatus(`磁盘上的 ${liveConflicts.map((item) => item.path).join('、')} 已更改，没有覆盖。未保存的修改还在。`)
+    return
+  }
+  const choice = await askDiskConflict(liveConflicts.map((item) => item.path))
+  if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace) return
+  if (choice === 'blocked') {
+    useIde.getState().setStatus(`磁盘上的 ${liveConflicts.map((item) => item.path).join('、')} 已更改，没有覆盖。未保存的修改还在。`)
+    return
+  }
+  if (choice === 'stay') {
+    for (const item of liveConflicts) {
+      if (useIde.getState().buffers[item.path]) diskAck.set(item.path, item.text)
+    }
+    const kept = '已保留未保存的修改，没有写入磁盘'
+    useIde.getState().setStatus(liveMissing.length ? `${kept}。磁盘上已经没有 ${liveMissing.join('、')}` : kept)
+    schedulePersist()
+    return
+  }
+
+  const texts = new Map<string, string>()
+  const gone: string[] = []
+  for (const item of liveConflicts) {
+    const disk = await readDisk(workspace, item.path)
+    if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace) return
+    if (disk === 'unreadable') continue
+    if (disk === undefined) {
+      if (useIde.getState().buffers[item.path]) gone.push(item.path)
+      continue
+    }
+    texts.set(item.path, disk)
+  }
+  if (texts.size) {
+    useIde.setState((current) => {
+      const buffers = { ...current.buffers }
+      let changed = false
+      for (const [path, text] of texts) {
+        if (!buffers[path]) continue
+        buffers[path] = { content: text, saved: text }
+        diskAck.delete(path)
+        changed = true
+      }
+      return changed ? { buffers, externalToken: current.externalToken + 1 } : {}
+    })
+  }
+  if (gone.length) useIde.getState().setStatus(`磁盘上已经没有 ${gone.join('、')}，未保存的修改还在`)
+  else if (texts.size) useIde.getState().setStatus('已从磁盘重新加载')
+  schedulePersist()
+}
+
+async function refreshListed(workspace: Workspace, epoch: number, dir: string) {
+  let listed: DirEntry[] | null = null
+  try {
+    listed = await workspace.list(dir)
+  } catch {
+    listed = null
+  }
+  if (!diskSyncCurrent(epoch) || currentWorkspace() !== workspace) return
+  if (!listed) {
+    useIde.setState((state) => {
+      if (!state.entries[dir]) return {}
+      const entries = { ...state.entries }
+      delete entries[dir]
+      return { entries }
+    })
+    return
+  }
+  const items = listed
+  useIde.setState((state) => ({ entries: { ...state.entries, [dir]: items } }))
+}
+
+/** `undefined` means the file is gone. `unreadable` means leave the buffer alone. */
+async function readDisk(workspace: Workspace, path: string): Promise<string | undefined | 'unreadable'> {
+  try {
+    return await workspace.read(path)
+  } catch {
+    const there = await workspace.exists(path).catch(() => true)
+    return there ? 'unreadable' : undefined
+  }
+}
+
+function bufferUntouched(path: string, seen: Map<string, { content: string; saved: string }>): boolean {
+  const prior = seen.get(path)
+  const buffer = useIde.getState().buffers[path]
+  return Boolean(prior && buffer && buffer.content === prior.content && buffer.saved === prior.saved)
+}
+
+function applyQuietDisk(
+  reloaded: { path: string; text: string }[],
+  adopted: { path: string; text: string }[],
+  closing: string[],
+  seen: Map<string, { content: string; saved: string }>,
+): { changed: boolean; reloaded: string[]; adopted: string[]; closed: string[] } {
+  const didReload: string[] = []
+  const didAdopt: string[] = []
+  const didClose: string[] = []
+  if (reloaded.length === 0 && adopted.length === 0 && closing.length === 0) {
+    return { changed: false, reloaded: didReload, adopted: didAdopt, closed: didClose }
+  }
+  useIde.setState((current) => {
+    let buffers = current.buffers
+    let tabs = current.tabs
+    let activePath = current.activePath
+    let contentChanged = false
+    let changed = false
+    const ensure = () => {
+      if (buffers === current.buffers) buffers = { ...buffers }
+    }
+    for (const item of reloaded) {
+      if (!bufferStill(buffers[item.path], seen.get(item.path))) continue
+      ensure()
+      buffers[item.path] = { content: item.text, saved: item.text }
+      diskAck.delete(item.path)
+      didReload.push(item.path)
+      changed = true
+      contentChanged = true
+    }
+    for (const item of adopted) {
+      const buffer = buffers[item.path]
+      if (!buffer || !bufferStill(buffer, seen.get(item.path))) continue
+      ensure()
+      buffers[item.path] = { content: buffer.content, saved: item.text }
+      diskAck.delete(item.path)
+      didAdopt.push(item.path)
+      changed = true
+    }
+    const drop = closing.filter((path) => bufferStill(buffers[path], seen.get(path)))
+    if (drop.length) {
+      const gone = new Set(drop)
+      tabs = tabs.filter((path) => !gone.has(path))
+      ensure()
+      for (const path of drop) {
+        delete buffers[path]
+        diskAck.delete(path)
+        didClose.push(path)
+      }
+      if (activePath && gone.has(activePath)) activePath = tabs[tabs.length - 1] ?? null
+      changed = true
+      contentChanged = true
+    }
+    if (!changed) return {}
+    return {
+      buffers,
+      tabs,
+      activePath,
+      externalToken: contentChanged ? current.externalToken + 1 : current.externalToken,
+    }
   })
-  return { ok: true }
+  return { changed: didReload.length + didAdopt.length + didClose.length > 0, reloaded: didReload, adopted: didAdopt, closed: didClose }
+}
+
+function bufferStill(buffer: { content: string; saved: string } | undefined, prior: { content: string; saved: string } | undefined): boolean {
+  return Boolean(buffer && prior && buffer.content === prior.content && buffer.saved === prior.saved)
+}
+
+function quietNotice(reloaded: string[], closed: string[], missing: string[], adopted: string[]): string | null {
+  if (missing.length) return `磁盘上已经没有 ${missing.join('、')}，未保存的修改还在`
+  if (closed.length && reloaded.length === 0) {
+    return closed.length === 1 ? `已关闭 ${closed[0]}，文件已经不在` : `已关闭 ${closed.join('、')}，文件已经不在`
+  }
+  if (reloaded.length && closed.length === 0) {
+    return reloaded.length === 1 ? `已从磁盘更新 ${reloaded[0]}` : `已从磁盘更新 ${reloaded.join('、')}`
+  }
+  if (reloaded.length || closed.length) return '已从磁盘更新'
+  if (adopted.length) return '已与磁盘一致'
+  return null
+}
+
+function askDiskConflict(paths: string[]): Promise<DiskChoice | 'blocked'> {
+  const state = useIde.getState()
+  if (state.diskPrompt || state.leavePrompt || state.projectPrompt || state.review || state.pendingPs) return Promise.resolve('blocked')
+  return new Promise((resolve) => {
+    useIde.setState({ diskPrompt: { paths, resolve } })
+  })
 }
 
 function leaveSaveStatus(error: unknown, path: string): string {
@@ -1149,6 +1516,7 @@ function askProjectName(parentLabel: string, error: string): Promise<string | nu
 }
 
 async function adoptWorkspace(workspace: Workspace, folder: string | null) {
+  abandonDiskSync()
   const state = useIde.getState()
   state.review?.resolve(false)
   state.pendingPs?.resolve(false)
@@ -1158,6 +1526,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
     ...freshEditorState(),
     review: null,
     pendingPs: null,
+    diskPrompt: null,
     palette: null,
     reveal: null,
     externalToken: current.externalToken + 1,

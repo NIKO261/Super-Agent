@@ -1,7 +1,38 @@
 import { isValidElement, type ReactNode } from 'react'
 import { describe, expect, it } from 'vitest'
 import type { LeaveChoice, LeaveReason } from '../window/close-guard'
-import { LeaveSheet } from './WorkspaceDialogs'
+import { DiskSheet, LeaveSheet } from './WorkspaceDialogs'
+
+describe('disk conflict dialog', () => {
+  it('keeps unsaved text by default and does not reuse the leave-sheet labels', () => {
+    let choice: 'stay' | 'reload' | null = null
+    const sheet = DiskSheet({
+      paths: ['src/a.js', 'src/b.js'],
+      onChoice: (value) => {
+        choice = value
+      },
+    })
+    const text = textOf(sheet)
+    expect(text).toContain('磁盘上的文件已更改')
+    expect(text).toContain('这些文件在编辑器外面被改过了')
+    expect(text).toContain('src/a.js')
+    expect(text).toContain('src/b.js')
+    expect(text).not.toContain('留下')
+    expect(text).not.toContain('放弃')
+    expect(text).not.toContain('保存并')
+    expect(text).not.toContain('保存后')
+    expect(text).not.toContain('删除')
+    const actions = buttons(sheet)
+    expect(actions.map((button) => button.label)).toEqual(['保留', '重新加载'])
+    actions[0]?.onClick()
+    expect(choice).toBe('stay')
+    actions[1]?.onClick()
+    expect(choice).toBe('reload')
+    const one = textOf(DiskSheet({ paths: ['a.js'], onChoice: () => undefined }))
+    expect(one).toContain('这个文件在编辑器外面被改过了')
+    expect(one).not.toContain('这些文件在编辑器外面被改过了')
+  })
+})
 
 describe('leave dialog', () => {
   it('exposes save for quitting and for switching projects', () => {
