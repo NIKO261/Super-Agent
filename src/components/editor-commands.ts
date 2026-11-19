@@ -1,5 +1,8 @@
 import { revealAvailable, type LocateActionId } from '../workspace/locate'
 
+/** Shown in the palette, the tab menu, and the sidebar header. In-app tree only. */
+export const REVEAL_IN_SIDEBAR = '在侧边栏中显示'
+
 /** Command palette rows. The palette renders these titles and hints. */
 export const paletteEntries = [
   { id: 'files', title: '打开文件', hint: 'Ctrl+P' },
@@ -10,6 +13,7 @@ export const paletteEntries = [
   { id: 'close-others', title: '关闭其他', hint: '' },
   { id: 'close-saved', title: '关闭已保存的', hint: '' },
   { id: 'close-all', title: '关闭全部', hint: '' },
+  { id: 'reveal-sidebar', title: REVEAL_IN_SIDEBAR, hint: '' },
   { id: 'reveal', title: '在资源管理器中显示', hint: '' },
   { id: 'copy-path', title: '复制路径', hint: '' },
   { id: 'copy-relative', title: '复制相对路径', hint: '' },
@@ -40,6 +44,8 @@ export const tabMenuItems = [
 ] as const
 
 export type TabMenuId = (typeof tabMenuItems)[number]['id']
+
+export type SidebarRevealId = 'reveal-sidebar'
 
 export const locateMenuItems = [
   { id: 'reveal', label: '在资源管理器中显示', desktopOnly: true },
@@ -76,8 +82,9 @@ export function sidebarMenuItems(kind: 'file' | 'dir', desktop: boolean): { id: 
   ]
 }
 
-export function tabContextItems(desktop: boolean): { id: LocateActionId | TabMenuId; label: string }[] {
+export function tabContextItems(desktop: boolean): { id: SidebarRevealId | LocateActionId | TabMenuId; label: string }[] {
   return [
+    { id: 'reveal-sidebar', label: REVEAL_IN_SIDEBAR },
     ...visibleLocateItems(desktop).map((item) => ({ id: item.id, label: item.label })),
     ...tabMenuItems,
   ]

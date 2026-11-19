@@ -23,6 +23,7 @@ function runPalette(id: PaletteId) {
     'close-others': () => { if (path) void ide.closeOtherTabs(path) },
     'close-saved': () => void ide.closeSavedTabs(),
     'close-all': () => void ide.closeAllTabs(),
+    'reveal-sidebar': () => { void ide.revealInSidebar(path) },
     reveal: () => { void locatePath('reveal', path) },
     'copy-path': () => { void locatePath('copy-path', path) },
     'copy-relative': () => { void locatePath('copy-relative', path) },

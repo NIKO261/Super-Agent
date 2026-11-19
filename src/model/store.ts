@@ -6,13 +6,14 @@ import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
 import { splitLines } from '../ax/text'
 import { undoEdits } from '../ax/undo'
-import { parentPath } from '../lib/paths'
+import { normalizePath, parentPath } from '../lib/paths'
 import { pushTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
 import { currentWorkspace, replaceWithSample, setWorkspace } from '../workspace/active'
 import { createProjectFolder, DesktopWorkspace, isDesktop, pickDirectory, prepareSample } from '../workspace/desktop'
 import { childNames, entryName, NAME_TAKEN } from '../workspace/entry'
 import { MemoryWorkspace } from '../workspace/memory'
+import { locateMessage, NO_ACTIVE_FILE } from '../workspace/locate'
 import { dirtyPaths, dirtyUnder, folderName, freshEditorState, projectNameError, projectNameMessage, switchGate } from '../workspace/project'
 import { closeGuardDecision, deleteGuardDecision, type LeaveChoice, type LeaveReason } from '../window/close-guard'
 import { sampleFiles } from '../workspace/sample'
@@ -44,6 +45,8 @@ type IdeState = {
   terminalHeight: number
   palette: null | 'command' | 'files' | 'find'
   reveal: null | { path: string; line: number; column: number; length: number; token: number }
+  /** Scroll target in the file tree. Separate from editor `reveal`, and not set by `openPath`. */
+  treeReveal: null | { path: string; token: number }
   settingsOpen: boolean
   sessions: Session[]
   activeSessionId: string
@@ -68,6 +71,7 @@ type IdeState = {
   refreshDir: (dir: string) => Promise<void>
   toggleDir: (dir: string) => Promise<void>
   openPath: (path: string, focus?: { keepPalette?: boolean; reveal?: { line: number; column: number; length: number } }) => Promise<void>
+  revealInSidebar: (path?: string | null) => Promise<void>
   closeTab: (path: string) => Promise<void>
   closeSavedTabs: () => Promise<void>
   closeOtherTabs: (path: string) => Promise<void>
@@ -350,6 +354,18 @@ function writePersist() {
   savePersisted(data)
 }
 
+/** Ancestor directories to expand so `path` is visible. A directory includes itself. Root is always included so its listing exists. */
+function treeDirsFor(path: string, kind: 'file' | 'dir'): string[] {
+  const dirs: string[] = []
+  let current = kind === 'dir' ? path : parentPath(path)
+  while (current) {
+    dirs.unshift(current)
+    current = parentPath(current)
+  }
+  dirs.unshift('')
+  return dirs
+}
+
 function patchSession(id: string, recipe: (session: Session) => Session) {
   useIde.setState((state) => ({
     sessions: state.sessions.map((item) => (item.id === id ? recipe(item) : item)),
@@ -377,6 +393,7 @@ export const useIde = create<IdeState>((set, get) => ({
   terminalHeight: 230,
   palette: null,
   reveal: null,
+  treeReveal: null,
   settingsOpen: false,
   sessions: [],
   activeSessionId: '',
@@ -507,6 +524,47 @@ export const useIde = create<IdeState>((set, get) => ({
     } catch {
       get().setStatus(`打不开 ${path}`)
     }
+  },
+  revealInSidebar: async (path) => {
+    const requested = path ?? get().activePath
+    if (!requested) {
+      get().setStatus(NO_ACTIVE_FILE)
+      return
+    }
+    let target: string
+    try {
+      target = normalizePath(requested)
+    } catch (error) {
+      get().setStatus(locateMessage(error, requested))
+      return
+    }
+    if (!target) {
+      get().setStatus(NO_ACTIVE_FILE)
+      return
+    }
+    let kind: 'file' | 'dir'
+    try {
+      const located = await currentWorkspace().locate(target)
+      kind = located.kind
+      const relative = normalizePath(located.relative)
+      if (relative) target = relative
+    } catch (error) {
+      get().setStatus(locateMessage(error, requested))
+      return
+    }
+    const dirs = treeDirsFor(target, kind)
+    for (const dir of dirs) await get().refreshDir(dir)
+    set((state) => {
+      const expanded = { ...state.expanded }
+      for (const dir of dirs) expanded[dir] = true
+      return {
+        expanded,
+        sidebarOpen: true,
+        treeReveal: { path: target, token: (state.treeReveal?.token ?? 0) + 1 },
+      }
+    })
+    schedulePersist()
+    get().setStatus('已在侧边栏中显示')
   },
   closeTab: async (path) => {
     const buffer = get().buffers[path]
@@ -849,6 +907,7 @@ export const useIde = create<IdeState>((set, get) => ({
         settings: { ...state.settings, folder, label: 'lumen' },
         ...freshEditorState(),
         expanded: { '': true, src: true, tests: true },
+        treeReveal: null,
         workspaceEpoch: state.workspaceEpoch + 1,
       }))
     } else {
@@ -857,6 +916,7 @@ export const useIde = create<IdeState>((set, get) => ({
         settings: { ...state.settings, folder: null, label: 'lumen' },
         ...freshEditorState(),
         expanded: { '': true, src: true, tests: true },
+        treeReveal: null,
         workspaceEpoch: state.workspaceEpoch + 1,
       }))
     }
@@ -1529,6 +1589,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
     diskPrompt: null,
     palette: null,
     reveal: null,
+    treeReveal: null,
     externalToken: current.externalToken + 1,
     workspaceEpoch: current.workspaceEpoch + 1,
   }))

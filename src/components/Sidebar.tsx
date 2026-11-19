@@ -1,17 +1,20 @@
-import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { ChevronDown, ChevronRight, File, FilePlus, Folder, FolderOpen, FolderPlus, Locate, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { useIde } from '../model/store'
 import { isDesktop } from '../workspace/desktop'
 import { dirtyUnder, workspaceTitle } from '../workspace/project'
 import type { DirEntry } from '../workspace/types'
-import { isLocateAction, sidebarMenuItems } from './editor-commands'
+import { isLocateAction, REVEAL_IN_SIDEBAR, sidebarMenuItems } from './editor-commands'
 import { locatePath } from './file-locate'
+import { revealTreeRow } from './tree-reveal'
 
 const emptyEntries: DirEntry[] = []
 
 export function Sidebar({ width }: { width: number }) {
   const composer = useIde((state) => state.composer)
   const label = useIde((state) => workspaceTitle(state.settings))
+  const treeReveal = useIde((state) => state.treeReveal)
+  const treeRef = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<{ x: number; y: number; entry: DirEntry } | null>(null)
 
   useEffect(() => {
@@ -20,12 +23,22 @@ export function Sidebar({ width }: { width: number }) {
     return () => window.removeEventListener('click', close)
   }, [])
 
+  useEffect(() => {
+    if (!treeReveal) return
+    const root = treeRef.current
+    if (!root) return
+    revealTreeRow(root, treeReveal.path)
+  }, [treeReveal])
+
   return (
     <aside className="sidebar" style={{ width }}>
       <div className="side-head">
         <strong>文件</strong>
         <span className="side-name" title={label}>{label}</span>
         <span className="spacer" />
+        <button type="button" className="icon-btn" title={REVEAL_IN_SIDEBAR} onClick={() => void useIde.getState().revealInSidebar()}>
+          <Locate size={15} />
+        </button>
         <button type="button" className="icon-btn" title="新建文件" onClick={() => useIde.getState().createEntry('file', '')}>
           <FilePlus size={15} />
         </button>
@@ -34,7 +47,7 @@ export function Sidebar({ width }: { width: number }) {
         </button>
       </div>
       {composer && composer.dir === '' && composer.kind !== 'rename' && <Composer />}
-      <div className="tree">
+      <div className="tree" ref={treeRef}>
         <Branch dir="" depth={0} onMenu={setMenu} />
       </div>
       {menu && (
@@ -89,6 +102,7 @@ function Branch({ dir, depth, onMenu }: { dir: string; depth: number; onMenu: (m
   const items = useIde((state) => state.entries[dir] ?? emptyEntries)
   const expanded = useIde((state) => state.expanded)
   const active = useIde((state) => state.activePath)
+  const revealed = useIde((state) => state.treeReveal?.path ?? null)
   const composer = useIde((state) => state.composer)
   return (
     <>
@@ -98,7 +112,8 @@ function Branch({ dir, depth, onMenu }: { dir: string; depth: number; onMenu: (m
           <div key={entry.path}>
             <button
               type="button"
-              className={active === entry.path ? 'tree-row active' : 'tree-row'}
+              className={active === entry.path || revealed === entry.path ? 'tree-row active' : 'tree-row'}
+              data-tree-path={entry.path}
               style={{ paddingLeft: 8 + depth * 14 }}
               onClick={() => {
                 if (entry.kind === 'dir') void useIde.getState().toggleDir(entry.path)
