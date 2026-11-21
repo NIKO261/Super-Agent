@@ -26,6 +26,16 @@ import { loadPersisted, savePersisted } from './persist'
 import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
 import { defaultSettings } from './types'
+import {
+  buffersAreDirty,
+  clearVerification as clearEvidence,
+  emptyVerification,
+  evidenceCoversWorkspace,
+  noteWorkspaceEdit,
+  recordExec,
+  type CommandDisposition,
+  type VerificationState,
+} from './verification'
 
 type IdeState = {
   ready: boolean
@@ -66,6 +76,8 @@ type IdeState = {
   undo: UndoBatch[]
   composer: TreeComposer | null
   workspaceEpoch: number
+  /** In-memory execution evidence. Never persisted. */
+  verification: VerificationState
   leavePrompt: null | { paths: string[]; reason: LeaveReason; resolve: (choice: LeaveChoice) => void }
   projectPrompt: null | { parentLabel: string; value: string; error: string; resolve: (name: string | null) => void }
   /** Dirty buffer whose disk copy changed outside the editor. Stay is the safe choice. */
@@ -125,6 +137,7 @@ type IdeState = {
   deletePath: (path: string) => Promise<void>
   showDiff: (edit: EditRecord) => void
   clearDiff: () => void
+  clearVerification: () => void
   setStatus: (text: string) => void
 }
 
@@ -148,6 +161,11 @@ let diskSyncRun = 0
 let diskEpoch = 0
 /** Disk text the user chose to keep editing over. A later explicit save may write that version. */
 const diskAck = new Map<string, string>()
+/**
+ * While a command's own disk sync is flushing, file changes it observed must not move
+ * `editEpoch`. Editor keystrokes still do: those are a different source.
+ */
+let attributeDiskToCommand = 0
 
 function session(): Session {
   return { id: crypto.randomUUID(), title: '新对话', messages: [], transcript: [], updatedAt: Date.now() }
@@ -163,6 +181,7 @@ export function workspaceIo(signal: AbortSignal): AxIo {
     remove: (path) => removeThrough(path),
     rename: async (from, to) => {
       await workspace.rename(from, to)
+      noteVerificationEdit([from, to])
       moveOpenFiles(from, to)
       await useIde.getState().refreshDir(parentPath(from))
       await useIde.getState().refreshDir(parentPath(to))
@@ -218,6 +237,7 @@ function moveOpenFiles(from: string, to: string) {
 
 async function removeThrough(path: string) {
   await currentWorkspace().remove(path)
+  noteVerificationEdit(path)
   useIde.setState((state) => {
     const gone = (item: string) => item === path || item.startsWith(`${path}/`)
     const tabs = state.tabs.filter((item) => !gone(item))
@@ -231,6 +251,7 @@ async function removeThrough(path: string) {
 
 async function createFileThrough(path: string, content: string) {
   await currentWorkspace().createFile(path, content)
+  noteVerificationEdit(path)
   const state = useIde.getState()
   const buffers = { ...state.buffers }
   if (buffers[path] || state.tabs.includes(path)) buffers[path] = { content, saved: content }
@@ -242,6 +263,7 @@ async function createFileThrough(path: string, content: string) {
 
 async function writeThrough(path: string, content: string) {
   await currentWorkspace().write(path, content)
+  noteVerificationEdit(path)
   const state = useIde.getState()
   const buffers = { ...state.buffers }
   if (buffers[path] || state.tabs.includes(path)) buffers[path] = { content, saved: content }
@@ -252,20 +274,108 @@ async function writeThrough(path: string, content: string) {
 }
 
 async function executeCommand(command: string, signal: AbortSignal): Promise<{ code: number; output: string }> {
-  if (signal.aborted) return { code: 1, output: 'aborted' }
+  const epoch = useIde.getState().workspaceEpoch
+  if (signal.aborted) {
+    recordEvidence(command, { code: 1, output: 'aborted' }, 'aborted', epoch, useIde.getState().verification.editEpoch)
+    return { code: 1, output: 'aborted' }
+  }
   if (useIde.getState().settings.confirmTerminal) {
     const accepted = await new Promise<boolean>((resolve) => {
       useIde.setState({ pendingPs: { command, resolve }, terminalOpen: true })
     })
     useIde.setState({ pendingPs: null })
-    if (!accepted) return { code: 1, output: 'rejected' }
+    if (!accepted) {
+      recordEvidence(command, { code: 1, output: 'rejected' }, 'rejected', epoch, useIde.getState().verification.editEpoch)
+      return { code: 1, output: 'rejected' }
+    }
   }
+  // The approval belonged to this workspace. A switch during the prompt must not run it next door.
+  if (useIde.getState().workspaceEpoch !== epoch) return { code: 1, output: 'aborted' }
+  const editEpoch = useIde.getState().verification.editEpoch
+  let result: { code: number; output: string } | undefined
+  let disposition: 'ran' | 'aborted' = 'ran'
   try {
-    return await currentWorkspace().exec(command, signal)
+    result = await currentWorkspace().exec(command, signal)
+    if (signal.aborted) {
+      disposition = 'aborted'
+      result = { code: 1, output: 'aborted' }
+    }
+    return result
   } finally {
-    // Success or failure: the command may have changed files either way. Sync only reads.
-    await syncWorkspaceFromDisk().catch(() => undefined)
+    await finishCommandEvidence(command, result, signal.aborted ? 'aborted' : disposition, epoch, editEpoch)
   }
+}
+
+/** Sync first, then record, so files this command wrote are not a later edit. Errors stay in the command path. */
+async function finishCommandEvidence(
+  command: string,
+  result: { code: number; output: string } | undefined,
+  disposition: 'ran' | 'aborted',
+  epoch: number,
+  editEpoch: number,
+) {
+  attributeDiskToCommand += 1
+  try {
+    await syncCommandDisk()
+  } finally {
+    attributeDiskToCommand -= 1
+  }
+  if (useIde.getState().workspaceEpoch !== epoch) return
+  if (disposition === 'aborted') {
+    recordEvidence(command, { code: 1, output: 'aborted' }, 'aborted', epoch, editEpoch)
+    return
+  }
+  if (result) recordEvidence(command, result, 'ran', epoch, editEpoch)
+}
+
+/**
+ * The command's disk sync can land behind one that is already reading.
+ * Wait until that follow-up has applied, while command writes are still attributed to the command.
+ */
+async function syncCommandDisk(): Promise<void> {
+  await syncWorkspaceFromDisk().catch(() => undefined)
+  while (diskSyncRunning || diskSyncQueued) {
+    if (!diskSyncRunning && diskSyncQueued) {
+      await syncWorkspaceFromDisk().catch(() => undefined)
+      continue
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+function recordEvidence(
+  command: string,
+  result: { code: number; output: string },
+  disposition: CommandDisposition,
+  epoch: number,
+  editEpoch: number,
+) {
+  try {
+    const at = Date.now()
+    useIde.setState((state) => {
+      if (state.workspaceEpoch !== epoch) return {}
+      const fresh = evidenceCoversWorkspace(editEpoch, state.verification.editEpoch, buffersAreDirty(state.buffers))
+      const verification = recordExec(state.verification, {
+        command,
+        code: result.code,
+        output: result.output,
+        disposition,
+        fresh,
+        now: at,
+      })
+      return verification === state.verification ? {} : { verification }
+    })
+  } catch {
+    /* evidence must never break a command */
+  }
+}
+
+function noteVerificationEdit(paths: string | readonly string[], source: 'edit' | 'disk' = 'edit') {
+  const count = source === 'edit' || attributeDiskToCommand === 0
+  useIde.setState((state) => {
+    const verification = noteWorkspaceEdit(state.verification, paths, { count })
+    return verification === state.verification ? {} : { verification }
+  })
 }
 
 function schedulePersist() {
@@ -428,6 +538,7 @@ export const useIde = create<IdeState>((set, get) => ({
   undo: [],
   composer: null,
   workspaceEpoch: 0,
+  verification: emptyVerification(),
   leavePrompt: null,
   projectPrompt: null,
   diskPrompt: null,
@@ -502,7 +613,7 @@ export const useIde = create<IdeState>((set, get) => ({
       }))
       if (restored.missing.length) get().setStatus(`未恢复 ${restored.missing.join('、')}，文件已经不在`)
     }
-    set((state) => ({ workspaceEpoch: state.workspaceEpoch + 1 }))
+    set((state) => ({ workspaceEpoch: state.workspaceEpoch + 1, verification: clearEvidence() }))
     bindUnloadPersist()
     flushPersist()
   },
@@ -690,6 +801,7 @@ export const useIde = create<IdeState>((set, get) => ({
     const buffer = get().buffers[path]
     if (!buffer || buffer.content === content) return
     set((state) => ({ buffers: { ...state.buffers, [path]: { ...buffer, content } } }))
+    noteVerificationEdit(path)
     schedulePersist()
   },
   setCursor: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
@@ -831,6 +943,7 @@ export const useIde = create<IdeState>((set, get) => ({
       remove: (path) => removeThrough(path),
       rename: async (from, to) => {
         await currentWorkspace().rename(from, to)
+        noteVerificationEdit([from, to])
         moveOpenFiles(from, to)
         await get().refreshDir(parentPath(from))
         await get().refreshDir(parentPath(to))
@@ -960,6 +1073,7 @@ export const useIde = create<IdeState>((set, get) => ({
         expanded: { '': true, src: true, tests: true },
         treeReveal: null,
         workspaceEpoch: state.workspaceEpoch + 1,
+        verification: clearEvidence(),
       }))
     } else {
       replaceWithSample()
@@ -969,6 +1083,7 @@ export const useIde = create<IdeState>((set, get) => ({
         expanded: { '': true, src: true, tests: true },
         treeReveal: null,
         workspaceEpoch: state.workspaceEpoch + 1,
+        verification: clearEvidence(),
       }))
     }
     await get().refreshDir('')
@@ -991,13 +1106,17 @@ export const useIde = create<IdeState>((set, get) => ({
     })
   },
   discardUnsaved: () => {
+    const changed: string[] = []
     set((state) => {
       const buffers = { ...state.buffers }
       for (const [path, buffer] of Object.entries(buffers)) {
-        if (buffer.content !== buffer.saved) buffers[path] = { ...buffer, content: buffer.saved }
+        if (buffer.content === buffer.saved) continue
+        buffers[path] = { ...buffer, content: buffer.saved }
+        changed.push(path)
       }
       return { buffers, externalToken: state.externalToken + 1 }
     })
+    if (changed.length) noteVerificationEdit(changed)
     flushPersist()
   },
   setProjectName: (value) => set((state) => (state.projectPrompt ? { projectPrompt: { ...state.projectPrompt, value, error: '' } } : {})),
@@ -1084,6 +1203,7 @@ export const useIde = create<IdeState>((set, get) => ({
         set((state) => ({ expanded: { ...state.expanded, [path]: true } }))
       } else if (composer.from) {
         await currentWorkspace().rename(composer.from, path)
+        noteVerificationEdit([composer.from, path])
         moveOpenFiles(composer.from, path)
         await get().refreshDir(composer.dir)
       }
@@ -1122,6 +1242,7 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   showDiff: (diff) => set({ diff }),
   clearDiff: () => set({ diff: null, review: null }),
+  clearVerification: () => set({ verification: clearEvidence() }),
   setStatus: (status) => {
     set({ status })
     if (typeof window === 'undefined') return
@@ -1301,6 +1422,7 @@ async function writeBufferSnapshot(path: string, snapshot: string): Promise<Snap
           }
         })
         diskAck.delete(path)
+        noteVerificationEdit(path)
         useIde.getState().setStatus(`${path} 已在磁盘上更新，没有用旧内容覆盖`)
         return { ok: true, reloaded: true }
       }
@@ -1316,6 +1438,7 @@ async function writeBufferSnapshot(path: string, snapshot: string): Promise<Snap
     }
     if (generation !== saveGeneration) return { ok: true }
     diskAck.delete(path)
+    if (opened?.saved !== snapshot) noteVerificationEdit(path)
     // The user may have kept typing while the write was in flight, so only mark what was written as saved.
     useIde.setState((state) => {
       const latest = state.buffers[path]
@@ -1435,6 +1558,7 @@ async function syncWorkspaceOnce(epoch: number): Promise<void> {
     else if (decision.kind === 'conflict') conflicts.push({ path: read.path, text: decision.text })
   }
   const applied = applyQuietDisk(reloaded, adopted, closing, seen)
+  if (applied.reloaded.length || applied.closed.length) noteVerificationEdit([...applied.reloaded, ...applied.closed], 'disk')
   const liveConflicts = conflicts.filter((item) => bufferUntouched(item.path, seen))
   const liveMissing = missing.filter((path) => bufferUntouched(path, seen))
 
@@ -1478,6 +1602,7 @@ async function syncWorkspaceOnce(epoch: number): Promise<void> {
     texts.set(item.path, disk)
   }
   if (texts.size) {
+    const adoptedText = [...texts.keys()].filter((path) => useIde.getState().buffers[path])
     useIde.setState((current) => {
       const buffers = { ...current.buffers }
       let changed = false
@@ -1489,6 +1614,7 @@ async function syncWorkspaceOnce(epoch: number): Promise<void> {
       }
       return changed ? { buffers, externalToken: current.externalToken + 1 } : {}
     })
+    if (adoptedText.length) noteVerificationEdit(adoptedText)
   }
   if (gone.length) useIde.getState().setStatus(`磁盘上已经没有 ${gone.join('、')}，未保存的修改还在`)
   else if (texts.size) useIde.getState().setStatus('已从磁盘重新加载')
@@ -1649,6 +1775,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
     treeReveal: null,
     externalToken: current.externalToken + 1,
     workspaceEpoch: current.workspaceEpoch + 1,
+    verification: clearEvidence(),
   }))
   await useIde.getState().refreshDir('')
   schedulePersist()

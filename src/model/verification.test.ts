@@ -1,0 +1,349 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buffersAreDirty,
+  clearVerification,
+  clipOutput,
+  emptyVerification,
+  evidenceCoversWorkspace,
+  formatVerificationLabel,
+  formatVerificationTitle,
+  isTestCommand,
+  statusEvidence,
+  noteWorkspaceEdit,
+  recordExec,
+  verificationTone,
+  verificationVerdict,
+  type VerificationState,
+} from './verification'
+
+function after(command: string, code: number, output = '', now = 1_000): VerificationState {
+  return recordExec(emptyVerification(), { command, code, output, now })
+}
+
+describe('isTestCommand', () => {
+  it('recognizes direct test commands, including Windows executable names', () => {
+    for (const command of [
+      'npm test',
+      'npm run test',
+      'npm run test:unit',
+      'npm run test:integration -- --silent',
+      'npm --silent test',
+      'npm.cmd test',
+      'npm.exe run test',
+      'pnpm test',
+      'pnpm run test:unit',
+      'pnpm -C packages/app test',
+      'yarn test',
+      'yarn run test:e2e',
+      'bun test',
+      'npx vitest',
+      'npx vitest run src/model',
+      'npx jest --coverage',
+      'npx --yes jest',
+      'pnpm exec vitest',
+      'yarn dlx jest',
+      'vitest',
+      'jest',
+      'bunx vitest',
+      'node --test',
+      'node --test src/model/verification.test.ts',
+      '/usr/bin/node --test',
+      String.raw`.\node_modules\.bin\vitest.cmd run`,
+      'cargo test',
+      'cargo test --all',
+      'cargo +nightly test',
+      'go test ./...',
+      'pytest',
+      'pytest -q tests/',
+      'python -m pytest',
+      'python.exe -m pytest',
+      'python3 -m pytest -q',
+      'python -m unittest discover',
+      'py -m pytest',
+      'py -3 -m pytest -q',
+      'py -3.11 -m unittest discover',
+      String.raw`& npm.cmd test`,
+      String.raw`& "C:\Program Files\nodejs\npm.cmd" test`,
+      String.raw`&"C:\Program Files\nodejs\npm.cmd" run test`,
+      'npm test 2>&1',
+      'npm test > out.txt',
+      'npm test # comment is not another statement',
+      'npm test "a;b"',
+      "npm test 'a | b'",
+    ]) {
+      expect(isTestCommand(command), command).toBe(true)
+    }
+  })
+
+  it('does not treat ordinary commands, wrappers, or PowerShell chains as tests', () => {
+    for (const command of [
+      'echo hi',
+      'ls',
+      'git status',
+      'npm run build',
+      'npm install',
+      'npm test:unit',
+      'make build',
+      'cargo build',
+      'go build ./...',
+      'go test -c',
+      'node src/server.js',
+      'python script.py',
+      'py script.py',
+      'py -m pip install pytest',
+      'npx vite build',
+      'cat tests/ok.txt',
+      '',
+      '   ',
+      'CI=1 npm test',
+      'FOO=bar npm test',
+      'powershell -Command "npm test"',
+      'powershell.exe -NoProfile -Command "npm test"',
+      'pwsh -Command "npm test; exit 0"',
+      'cmd /c npm test',
+      String.raw`cmd /c "npm test & exit /b 0"`,
+      'npm test || true',
+      'npm test && echo done',
+      'npm test; exit 0',
+      'npm test | tee out.txt',
+      'npm test | Out-Null',
+      'echo start & npm test',
+      'npm test $(exit 0)',
+      'npm test `$(exit 0)',
+      'npm test\nexit 0',
+      'git log --grep test',
+      'npm run lint -- --test',
+      'cargo test --no-run',
+      'jest --listTests',
+      'vitest list',
+      'pytest --collect-only',
+      'pytest --co',
+      'npm test --help',
+    ]) {
+      expect(isTestCommand(command), command).toBe(false)
+    }
+  })
+})
+
+describe('verdicts', () => {
+  it('treats a non-test exit 0 as command success, not tests passed', () => {
+    const verdict = verificationVerdict('echo hi', 0)
+    expect(verdict.executionOk).toBe(true)
+    expect(verdict.isTest).toBe(false)
+    expect(verdict.testsPassed).toBe(false)
+    expect(verdict.testsFailed).toBe(false)
+  })
+
+  it('treats a recognized test exit 0 as tests passed', () => {
+    const verdict = verificationVerdict('npm test', 0)
+    expect(verdict.testsPassed).toBe(true)
+    expect(verdict.testsFailed).toBe(false)
+  })
+
+  it('treats a recognized test exit 1 as tests failed, not tests passed', () => {
+    const verdict = verificationVerdict('npm test', 1)
+    expect(verdict.executionOk).toBe(false)
+    expect(verdict.testsPassed).toBe(false)
+    expect(verdict.testsFailed).toBe(true)
+  })
+
+  it('does not treat a rejected or aborted test command as a test run', () => {
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const verdict = verificationVerdict('npm test', 1, disposition)
+      expect(verdict.isTest).toBe(false)
+      expect(verdict.executionOk).toBe(false)
+      expect(verdict.testsPassed).toBe(false)
+      expect(verdict.testsFailed).toBe(false)
+      expect(verificationVerdict('npm test', 0, disposition).testsPassed).toBe(false)
+    }
+  })
+
+  it('never claims tests passed from a non-test command whose output says passed', () => {
+    const state = recordExec(emptyVerification(), { command: 'echo 12 passed', code: 0, output: '12 passed' })
+    expect(state.lastTest).toBeNull()
+    expect(formatVerificationLabel(state)).toBe('命令成功 · exit 0')
+  })
+
+  it('does not let "passed" in the output override a failing test exit code', () => {
+    const state = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'Tests: 12 passed, 1 failed' })
+    expect(state.lastTest?.fresh).toBe(true)
+    expect(formatVerificationLabel(state)).toBe('测试失败 · exit 1')
+  })
+
+  it('records rejected and aborted attempts without claiming tests ran', () => {
+    const passed = after('npm test', 0, 'ok')
+    const rejected = recordExec(passed, { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' })
+    expect(rejected.lastTest).toBe(passed.lastTest)
+    expect(rejected.lastCommand).toMatchObject({ command: 'npm test', code: 1, disposition: 'rejected' })
+    expect(formatVerificationLabel(rejected)).toBe('测试通过 · exit 0')
+
+    const aborted = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'aborted', disposition: 'aborted' })
+    expect(aborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(aborted)).toBe('未执行 · 已中止')
+    expect(formatVerificationLabel(aborted)).not.toContain('测试')
+
+    const onlyRejected = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' })
+    expect(onlyRejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyRejected)).toBe('未执行 · 已拒绝')
+  })
+})
+
+describe('recording evidence', () => {
+  it('always records the last command with a clipped excerpt and injected clock', () => {
+    const state = after('npm run build', 2, 'x'.repeat(400), 42)
+    expect(state.lastCommand?.command).toBe('npm run build')
+    expect(state.lastCommand?.code).toBe(2)
+    expect(state.lastCommand?.at).toBe(42)
+    expect(state.lastCommand?.disposition).toBe('ran')
+    expect(state.lastCommand?.outputExcerpt.length).toBeLessThanOrEqual(180)
+    expect(state.lastTest).toBeNull()
+  })
+
+  it('replaces and refreshes the test slot on a later test run', () => {
+    const failed = after('npm test', 1, 'boom')
+    const passed = recordExec(failed, { command: 'npx vitest run', code: 0, output: 'ok' })
+    expect(passed.lastTest).toMatchObject({ command: 'npx vitest run', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+  })
+
+  it('keeps the last test evidence when a later non-test command runs', () => {
+    const passed = after('npm test', 0)
+    const later = recordExec(passed, { command: 'ls', code: 0 })
+    expect(later.lastTest).toEqual(passed.lastTest)
+    expect(later.lastCommand?.command).toBe('ls')
+    expect(formatVerificationLabel(later)).toBe('测试通过 · exit 0')
+  })
+
+  it('can record a test run as already stale when the editor was dirty', () => {
+    const state = recordExec(emptyVerification(), { command: 'npm test', code: 0, fresh: false })
+    expect(state.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(state)).toBe('测试已过期 · 此前 exit 0')
+  })
+})
+
+describe('staleness', () => {
+  it('marks a passing or failing test stale after an edit', () => {
+    expect(formatVerificationLabel(noteWorkspaceEdit(after('npm test', 0), 'src/duration.js'))).toBe('测试已过期 · 此前 exit 0')
+    expect(formatVerificationLabel(noteWorkspaceEdit(after('npm test', 1), 'src/duration.js'))).toBe('测试已过期 · 此前 exit 1')
+  })
+
+  it('is fresh again after a new test run following the edit', () => {
+    const stale = noteWorkspaceEdit(after('npm test', 0), 'src/duration.js')
+    const rerun = recordExec(stale, { command: 'npm test', code: 0, now: 2_000 })
+    expect(rerun.lastTest?.fresh).toBe(true)
+    expect(formatVerificationLabel(rerun)).toBe('测试通过 · exit 0')
+  })
+
+  it('stales on a list of changed files and ignores a directory-only mkdir', () => {
+    const passed = after('npm test', 0)
+    expect(noteWorkspaceEdit(passed, { path: 'src/new', kind: 'mkdir' })).toBe(passed)
+    expect(noteWorkspaceEdit(passed, [])).toBe(passed)
+    expect(noteWorkspaceEdit(passed, ['src/a.ts', 'src/b.ts']).lastTest?.fresh).toBe(false)
+  })
+
+  it('bumps the edit epoch even when there is no test to stale', () => {
+    const plain = after('ls', 0)
+    const edited = noteWorkspaceEdit(plain, 'src/a.ts')
+    expect(edited.lastTest).toBeNull()
+    expect(edited.lastCommand).toBe(plain.lastCommand)
+    expect(edited.editEpoch).toBe(plain.editEpoch + 1)
+    expect(noteWorkspaceEdit(emptyVerification(), 'src/a.ts').editEpoch).toBe(1)
+  })
+
+  it('lets a command disk sync stale the previous run without moving the edit epoch', () => {
+    const passed = after('npm test', 0)
+    const synced = noteWorkspaceEdit(passed, 'src/a.ts', { count: false })
+    expect(synced.lastTest?.fresh).toBe(false)
+    expect(synced.editEpoch).toBe(passed.editEpoch)
+    expect(noteWorkspaceEdit(synced, 'src/a.ts', { count: false })).toBe(synced)
+  })
+
+  it('covers the workspace only when the epoch is unchanged and nothing is dirty', () => {
+    expect(evidenceCoversWorkspace(3, 3, false)).toBe(true)
+    expect(evidenceCoversWorkspace(3, 4, false)).toBe(false)
+    expect(evidenceCoversWorkspace(3, 3, true)).toBe(false)
+    expect(buffersAreDirty({ 'a.js': { content: 'next', saved: 'old' } })).toBe(true)
+    expect(buffersAreDirty({ 'a.js': { content: 'same', saved: 'same' } })).toBe(false)
+  })
+})
+
+describe('clearing evidence', () => {
+  it('empties both slots on a workspace switch', () => {
+    const state = recordExec(after('npm test', 0), { command: 'ls', code: 0 })
+    expect(clearVerification()).toEqual(emptyVerification())
+    expect(state.lastTest).not.toBeNull()
+  })
+})
+
+describe('labels and titles', () => {
+  it('renders nothing when nothing was recorded', () => {
+    expect(formatVerificationLabel(emptyVerification())).toBeNull()
+    expect(formatVerificationTitle(emptyVerification())).toBeNull()
+    expect(verificationTone(emptyVerification())).toBe('neutral')
+  })
+
+  it('renders fresh pass, fresh fail, stale and command-only strings', () => {
+    expect(formatVerificationLabel(after('npm test', 0))).toBe('测试通过 · exit 0')
+    expect(verificationTone(after('npm test', 0))).toBe('neutral')
+    expect(formatVerificationLabel(after('npm test', 3))).toBe('测试失败 · exit 3')
+    expect(verificationTone(after('npm test', 3))).toBe('fail')
+    const stale = noteWorkspaceEdit(after('npm test', 0), 'src/a.ts')
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(verificationTone(stale)).toBe('stale')
+    expect(formatVerificationLabel(after('ls', 0))).toBe('命令成功 · exit 0')
+    expect(formatVerificationLabel(after('ls', 2))).toBe('命令失败 · exit 2')
+  })
+
+  it('includes the command, exit code and staleness in the tooltip', () => {
+    const freshTitle = formatVerificationTitle(after('npm test -- --silent', 0, 'ok'))!
+    expect(freshTitle).toContain('npm test -- --silent')
+    expect(freshTitle).toContain('exit 0')
+    expect(freshTitle).toContain('最新')
+    expect(freshTitle).toContain('ok')
+
+    const staleTitle = formatVerificationTitle(noteWorkspaceEdit(after('npm test -- --silent', 0), 'src/a.ts'))!
+    expect(staleTitle).toContain('过期')
+
+    const commandTitle = formatVerificationTitle(after('ls', 1))!
+    expect(commandTitle).toContain('ls')
+    expect(commandTitle).toContain('未识别为测试命令')
+
+    const rejectedTitle = formatVerificationTitle(
+      recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' }),
+    )!
+    expect(rejectedTitle).toContain('没有运行')
+    expect(rejectedTitle).not.toContain('测试通过')
+  })
+
+  it('never says 测试通过 for command-only evidence', () => {
+    expect(formatVerificationLabel(after('echo hi', 0))).not.toContain('测试通过')
+  })
+
+  it('maps evidence onto the status-bar label, tooltip, and tone', () => {
+    expect(statusEvidence(emptyVerification())).toBeNull()
+    const pass = statusEvidence(after('npm test', 0, 'ok'))!
+    expect(pass.label).toBe('测试通过 · exit 0')
+    expect(pass.className).toBeUndefined()
+    expect(pass.title).toContain('最新')
+    const fail = statusEvidence(after('npm test', 1))!
+    expect(fail.label).toBe('测试失败 · exit 1')
+    expect(fail.className).toBe('live')
+    const stale = statusEvidence(noteWorkspaceEdit(after('npm test', 0), 'src/a.ts'))!
+    expect(stale.label).toBe('测试已过期 · 此前 exit 0')
+    expect(stale.className).toBe('stale')
+    const rejected = statusEvidence(
+      recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' }),
+    )!
+    expect(rejected.label).toBe('未执行 · 已拒绝')
+    expect(rejected.title).toContain('没有运行')
+  })
+})
+
+describe('clipOutput', () => {
+  it('strips terminal escapes and keeps a short tail', () => {
+    expect(clipOutput('\u001b[31mred\u001b[0m\r\nok')).toBe('red\nok')
+    const long = clipOutput('a'.repeat(500))
+    expect(long.length).toBeLessThanOrEqual(180)
+    expect(long.startsWith('…')).toBe(true)
+  })
+})
