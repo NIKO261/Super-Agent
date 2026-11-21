@@ -2,13 +2,12 @@ import { create } from 'zustand'
 import { budgetStartMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { diskTranscript, isImageDataUrl } from '../agent/images'
-import { runTurn } from '../agent/loop'
+import { runTurn, type TurnResult } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
 import { buildRequestPreview, contextNotes, type MentionFile } from '../agent/preview'
 import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
-import { undoEdits } from '../ax/undo'
 import { normalizePath, parentPath } from '../lib/paths'
 import { pushTerminal } from '../terminal/bus'
 import { colorize, toTerm } from '../terminal/color'
@@ -24,7 +23,19 @@ import type { DirEntry, Workspace } from '../workspace/types'
 import { dirsToRefresh, reconcileBuffer, type DiskChoice } from './disk-sync'
 import { loadPersisted, savePersisted } from './persist'
 import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
-import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage, UndoBatch } from './types'
+import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage } from './types'
+import {
+  describeRecovery,
+  editPaths,
+  editsNotBlocked,
+  latestForSession,
+  pathsBlockedByLaterTurns,
+  planFileRecovery,
+  turnUsedShell,
+  type DiskText,
+  type RecoveryAction,
+  type TurnCheckpoint,
+} from './turn-recovery'
 import { defaultSettings } from './types'
 import {
   buffersAreDirty,
@@ -73,7 +84,9 @@ type IdeState = {
   review: ReviewState | null
   diff: { path: string; before: string; after: string } | null
   pendingPs: PendingCommand | null
-  undo: UndoBatch[]
+  undo: TurnCheckpoint[]
+  /** Previous user text from a recovery. Not persisted, and never sent by itself. */
+  recoveryDraft: null | { token: number; text: string; images: boolean }
   composer: TreeComposer | null
   workspaceEpoch: number
   /** In-memory execution evidence. Never persisted. */
@@ -101,6 +114,7 @@ type IdeState = {
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
+  clearRecoveryDraft: () => void
   newSession: () => void
   selectSession: (id: string) => void
   deleteSession: (id: string) => void
@@ -144,6 +158,9 @@ type IdeState = {
 let inflight: AbortController | null = null
 /** Set for the moment between accepting a send and marking the turn running. */
 let sendStarting = false
+/** One recovery at a time. A second click must not apply the same checkpoint twice. */
+let recoveryInflight = false
+let recoveryToken = 0
 let persistTimer = 0
 /** One dirty-tab prompt at a time. A second close while it is open, or while its save is still writing, must not discard. */
 const tabCloseInflight = new Set<string>()
@@ -271,6 +288,140 @@ async function writeThrough(path: string, content: string) {
   await state.refreshDir(parentPath(path))
   if (parentPath(path) !== '') await state.refreshDir('')
   schedulePersist()
+}
+
+function rememberTurn(checkpoint: TurnCheckpoint) {
+  if (!useIde.getState().sessions.some((item) => item.id === checkpoint.sessionId)) return
+  useIde.setState((state) => ({ undo: [...state.undo, checkpoint].slice(-20) }))
+}
+
+type RecoveryApply = 'restored' | 'kept' | 'failed' | 'left' | 'unread'
+
+async function readRecoveryDisk(paths: readonly string[]): Promise<Record<string, DiskText>> {
+  const out: Record<string, DiskText> = {}
+  for (const path of paths) out[path] = await readRecoveryFile(path)
+  return out
+}
+
+async function readRecoveryFile(path: string): Promise<DiskText> {
+  try {
+    return await currentWorkspace().read(path)
+  } catch {
+    const there = await currentWorkspace().exists(path).catch(() => true)
+    return there ? 'unreadable' : 'missing'
+  }
+}
+
+function uniquePaths(paths: string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const path of paths) {
+    if (seen.has(path)) continue
+    seen.add(path)
+    out.push(path)
+  }
+  return out
+}
+
+async function applyRecoveryAction(action: Exclude<RecoveryAction, { type: 'leave' }>): Promise<RecoveryApply> {
+  if (action.type === 'rename') return applyRecoveryRename(action.from, action.to)
+  const live = await readRecoveryFile(action.path)
+  if (live === 'unreadable') return 'unread'
+  const target = action.type === 'write' ? action.content : 'missing'
+  const already = live === target
+  if (!already && live !== action.expectDisk) return 'left'
+  let wrote = false
+  if (!already) {
+    try {
+      if (action.type === 'write') await currentWorkspace().write(action.path, action.content)
+      else await currentWorkspace().remove(action.path)
+    } catch {
+      return 'failed'
+    }
+    diskAck.delete(action.path)
+    wrote = true
+  }
+  const editor = syncRecoveredBuffer(action)
+  if (wrote || editor === 'changed') noteVerificationEdit(action.path)
+  await refreshRecovered(action.path)
+  if (editor === 'kept') return 'kept'
+  return 'restored'
+}
+
+async function applyRecoveryRename(from: string, to: string): Promise<RecoveryApply> {
+  const destBuffer = useIde.getState().buffers[to]
+  if (destBuffer && destBuffer.content !== destBuffer.saved) return 'left'
+  const sourceBuffer = useIde.getState().buffers[from]
+  const kept = Boolean(sourceBuffer && sourceBuffer.content !== sourceBuffer.saved)
+  const dest = await readRecoveryFile(to)
+  if (dest === 'unreadable') return 'unread'
+  if (dest !== 'missing' && from.toLowerCase() !== to.toLowerCase()) return 'left'
+  try {
+    await currentWorkspace().rename(from, to)
+  } catch {
+    return 'failed'
+  }
+  noteVerificationEdit([from, to])
+  moveOpenFiles(from, to)
+  await refreshRecovered(from)
+  await refreshRecovered(to)
+  return kept ? 'kept' : 'restored'
+}
+
+function syncRecoveredBuffer(action: Exclude<RecoveryAction, { type: 'leave' | 'rename' }>): 'kept' | 'changed' | 'none' {
+  let result: 'kept' | 'changed' | 'none' = 'none'
+  useIde.setState((state) => {
+    const buffer = state.buffers[action.path]
+    if (action.editor === 'absent') return {}
+    if (action.editor === 'drop') {
+      if (buffer && action.expectContent != null && buffer.content !== action.expectContent) {
+        result = 'kept'
+        return {}
+      }
+      if (!buffer && !state.tabs.includes(action.path)) return {}
+      const tabs = state.tabs.filter((item) => item !== action.path)
+      const buffers = { ...state.buffers }
+      delete buffers[action.path]
+      const activePath = state.activePath === action.path ? (tabs[tabs.length - 1] ?? null) : state.activePath
+      result = 'changed'
+      return { tabs, buffers, activePath, externalToken: state.externalToken + 1 }
+    }
+    if (!buffer) return {}
+    const keepText = action.editor === 'keep' || buffer.content !== action.expectContent
+    if (keepText) {
+      if (action.type !== 'write') {
+        result = 'kept'
+        return {}
+      }
+      const next = { content: buffer.content, saved: action.content }
+      if (buffer.content === next.content && buffer.saved === next.saved) {
+        result = buffer.content === action.content ? 'none' : 'kept'
+        return {}
+      }
+      result = buffer.content === action.content ? 'none' : 'kept'
+      const contentChanged = buffer.content !== next.content
+      return {
+        buffers: { ...state.buffers, [action.path]: next },
+        externalToken: contentChanged ? state.externalToken + 1 : state.externalToken,
+      }
+    }
+    if (action.type !== 'write') return {}
+    const next = { content: action.content, saved: action.content }
+    if (buffer.content === next.content && buffer.saved === next.saved) return {}
+    const contentChanged = buffer.content !== next.content
+    result = 'changed'
+    return {
+      buffers: { ...state.buffers, [action.path]: next },
+      externalToken: contentChanged ? state.externalToken + 1 : state.externalToken,
+    }
+  })
+  return result
+}
+
+async function refreshRecovered(path: string) {
+  const state = useIde.getState()
+  await state.refreshDir(parentPath(path))
+  if (parentPath(path) !== '') await state.refreshDir('')
 }
 
 async function executeCommand(command: string, signal: AbortSignal): Promise<{ code: number; output: string }> {
@@ -536,6 +687,7 @@ export const useIde = create<IdeState>((set, get) => ({
   diff: null,
   pendingPs: null,
   undo: [],
+  recoveryDraft: null,
   composer: null,
   workspaceEpoch: 0,
   verification: emptyVerification(),
@@ -844,6 +996,10 @@ export const useIde = create<IdeState>((set, get) => ({
         get().setStatus(budgetStartMessage(decision, limits, sessionTokens, preview.estimatedTokens))
         return false
       }
+      const priorMessages = [...(session?.messages ?? [])]
+      const priorTranscript = [...transcript]
+      const workspaceEpoch = get().workspaceEpoch
+      set({ recoveryDraft: null })
       const userMessage: UiMessage = {
         id: crypto.randomUUID(),
         role: 'user',
@@ -862,8 +1018,9 @@ export const useIde = create<IdeState>((set, get) => ({
       const echoed = new Set<string>()
       set({ running: true, agentOpen: true, liveRate: 0 })
       void (async () => {
+        let result: TurnResult | undefined
         try {
-          const result = await runTurn({
+          const finished = await runTurn({
             settings: get().settings,
             transcript,
             user,
@@ -891,17 +1048,16 @@ export const useIde = create<IdeState>((set, get) => ({
               }
             },
           })
-          const ended = result.error ? describeFailure(result.error, get().settings.baseUrl) : result.stopped === 'aborted' ? '已停止' : ''
+          result = finished
+          const ended = finished.error ? describeFailure(finished.error, get().settings.baseUrl) : finished.stopped === 'aborted' ? '已停止' : ''
           patchSession(sessionId, (item) => ({
             ...item,
-            transcript: withoutSystem(result.transcript),
+            transcript: withoutSystem(finished.transcript),
             updatedAt: Date.now(),
             messages: ended
               ? item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content ? `${entry.content}\n\n_${ended}_` : ended } : entry))
               : item.messages,
           }))
-          // Even a failed or stopped turn may already have written files. Keep those undoable.
-          if (result.edits.length) set((state) => ({ undo: [...state.undo, result.edits].slice(-20) }))
         } catch (error) {
           const message = describeFailure(error, get().settings.baseUrl)
           patchSession(sessionId, (item) => ({
@@ -909,6 +1065,16 @@ export const useIde = create<IdeState>((set, get) => ({
             messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
           }))
         } finally {
+          rememberTurn({
+            sessionId,
+            workspaceEpoch,
+            messages: priorMessages,
+            transcript: priorTranscript,
+            prompt: trimmed,
+            hadImages: sendImages.length > 0,
+            shell: result ? turnUsedShell(result.tools) : false,
+            edits: result?.edits ? [...result.edits] : [],
+          })
           if (inflight === controller) inflight = null
           set({ running: false })
           schedulePersist()
@@ -933,39 +1099,110 @@ export const useIde = create<IdeState>((set, get) => ({
     inflight?.abort()
   },
   undoAgent: async () => {
-    const batch = get().undo[get().undo.length - 1]
-    if (!batch) {
-      get().setStatus('没有可撤销的 Agent 修改')
+    if (recoveryInflight) return
+    if (get().running || sendStarting) {
+      get().setStatus('Agent 还在运行，先停掉再恢复这一轮')
       return
     }
-    const failed = await undoEdits(batch, {
-      write: (path, content) => writeThrough(path, content),
-      remove: (path) => removeThrough(path),
-      rename: async (from, to) => {
-        await currentWorkspace().rename(from, to)
-        noteVerificationEdit([from, to])
-        moveOpenFiles(from, to)
-        await get().refreshDir(parentPath(from))
-        await get().refreshDir(parentPath(to))
-      },
-    })
-    set((state) => ({ undo: state.undo.slice(0, -1) }))
-    get().setStatus(failed.length ? `已撤销，但 ${failed.join('、')} 没能恢复` : '已撤销这一轮修改')
+    const found = latestForSession(get().undo, get().activeSessionId)
+    if (!found) {
+      get().setStatus('没有可恢复的一轮')
+      return
+    }
+    const { checkpoint, index } = found
+    const session = get().sessions.find((item) => item.id === checkpoint.sessionId)
+    const laterTurns = get().undo.slice(index + 1)
+    set((state) => ({ undo: state.undo.filter((_, item) => item !== index) }))
+    if (!session) {
+      get().setStatus('这轮对话已经不在')
+      return
+    }
+    recoveryInflight = true
+    const kept: string[] = []
+    const left: string[] = []
+    const unread: string[] = []
+    const failed: string[] = []
+    let restoredFiles = false
+    const projectChanged = checkpoint.workspaceEpoch !== get().workspaceEpoch
+    try {
+      if (!projectChanged && checkpoint.edits.length) {
+        const later = laterTurns.filter((item) => item.workspaceEpoch === checkpoint.workspaceEpoch)
+        const blocked = pathsBlockedByLaterTurns(later)
+        const split = editsNotBlocked(checkpoint.edits, blocked)
+        left.push(...split.left)
+        if (split.keep.length) {
+          const disk = await readRecoveryDisk(editPaths(split.keep))
+          const plan = planFileRecovery(split.keep, get().buffers, disk)
+          for (const action of plan.actions) {
+            if (action.type === 'leave') {
+              if (action.reason === 'unsaved') kept.push(action.path)
+              else if (action.reason === 'unreadable') unread.push(action.path)
+              else left.push(action.path)
+              continue
+            }
+            const applied = await applyRecoveryAction(action)
+            const path = action.type === 'rename' ? action.from : action.path
+            if (applied === 'restored' || applied === 'kept') restoredFiles = true
+            if (applied === 'kept') kept.push(path)
+            else if (applied === 'failed') failed.push(path)
+            else if (applied === 'unread') unread.push(path)
+            else if (applied === 'left') left.push(path)
+          }
+        }
+      }
+    } finally {
+      recoveryInflight = false
+      patchSession(checkpoint.sessionId, (item) => ({
+        ...item,
+        messages: checkpoint.messages,
+        transcript: checkpoint.transcript,
+        title: checkpoint.messages.length === 0 ? '新对话' : item.title,
+        updatedAt: Date.now(),
+      }))
+      const token = ++recoveryToken
+      set({
+        recoveryDraft: checkpoint.prompt ? { token, text: checkpoint.prompt, images: checkpoint.hadImages } : null,
+        diff: null,
+      })
+      get().setStatus(describeRecovery({
+        restoredFiles,
+        kept: uniquePaths(kept),
+        left: uniquePaths(left),
+        unread: uniquePaths(unread),
+        failed: uniquePaths(failed),
+        shell: checkpoint.shell,
+        projectChanged,
+        hadImages: checkpoint.hadImages,
+      }))
+      schedulePersist()
+    }
   },
+  clearRecoveryDraft: () => set({ recoveryDraft: null }),
   newSession: () => {
     const created = session()
-    set((state) => ({ sessions: [...state.sessions, created], activeSessionId: created.id, agentFocus: state.agentFocus + 1 }))
+    set((state) => ({
+      sessions: [...state.sessions, created],
+      activeSessionId: created.id,
+      agentFocus: state.agentFocus + 1,
+      recoveryDraft: null,
+    }))
     schedulePersist()
   },
   selectSession: (id) => {
-    set({ activeSessionId: id })
+    if (id === get().activeSessionId) return
+    set({ activeSessionId: id, recoveryDraft: null })
     schedulePersist()
   },
   deleteSession: (id) => {
     set((state) => {
       const sessions = state.sessions.filter((item) => item.id !== id)
       const next = sessions.length ? sessions : [session()]
-      return { sessions: next, activeSessionId: state.activeSessionId === id ? next[next.length - 1]!.id : state.activeSessionId }
+      return {
+        sessions: next,
+        activeSessionId: state.activeSessionId === id ? next[next.length - 1]!.id : state.activeSessionId,
+        undo: state.undo.filter((item) => item.sessionId !== id),
+        recoveryDraft: null,
+      }
     })
     schedulePersist()
   },
@@ -1072,6 +1309,7 @@ export const useIde = create<IdeState>((set, get) => ({
         ...freshEditorState(),
         expanded: { '': true, src: true, tests: true },
         treeReveal: null,
+        recoveryDraft: null,
         workspaceEpoch: state.workspaceEpoch + 1,
         verification: clearEvidence(),
       }))
@@ -1082,6 +1320,7 @@ export const useIde = create<IdeState>((set, get) => ({
         ...freshEditorState(),
         expanded: { '': true, src: true, tests: true },
         treeReveal: null,
+        recoveryDraft: null,
         workspaceEpoch: state.workspaceEpoch + 1,
         verification: clearEvidence(),
       }))
@@ -1770,6 +2009,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
     review: null,
     pendingPs: null,
     diskPrompt: null,
+    recoveryDraft: null,
     palette: null,
     reveal: null,
     treeReveal: null,

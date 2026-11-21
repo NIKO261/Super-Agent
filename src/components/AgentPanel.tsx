@@ -48,7 +48,9 @@ export function AgentPanel({ width }: { width: number }) {
     return usage.promptTokens + usage.completionTokens
   })
   const focusToken = useIde((state) => state.agentFocus)
-  const undoable = useIde((state) => state.undo.length)
+  const undoable = useIde((state) => state.undo.some((item) => item.sessionId === state.activeSessionId))
+  const recoveryDraft = useIde((state) => state.recoveryDraft)
+  const recoveryToken = recoveryDraft?.token ?? 0
   const session = sessions.find((item) => item.id === activeId) ?? sessions[0]
   const [text, setText] = useState('')
   const [frontend, setFrontend] = useState(false)
@@ -60,6 +62,7 @@ export function AgentPanel({ width }: { width: number }) {
   const [help, setHelp] = useState<number | null>(null)
   const [files, setFiles] = useState<string[]>([])
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [draftHeld, setDraftHeld] = useState(false)
   const [diskFiles, setDiskFiles] = useState<Record<string, string | null>>({})
   const box = useRef<HTMLTextAreaElement>(null)
   const imageInput = useRef<HTMLInputElement>(null)
@@ -70,6 +73,18 @@ export function AgentPanel({ width }: { width: number }) {
   useEffect(() => {
     box.current?.focus()
   }, [focusToken])
+
+  useEffect(() => {
+    const draft = useIde.getState().recoveryDraft
+    if (!draft || draft.token !== recoveryToken) return
+    const current = box.current?.value ?? ''
+    if (!current.trim() || current === draft.text) {
+      if (!current.trim()) setText(draft.text)
+      setDraftHeld(false)
+      return
+    }
+    setDraftHeld(true)
+  }, [recoveryToken])
 
   useLayoutEffect(() => {
     const caret = pendingCaret.current
@@ -231,8 +246,8 @@ export function AgentPanel({ width }: { width: number }) {
           {sessions.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
         </select>
         <span className="spacer" />
-        {undoable > 0 && !running && (
-          <Button size="sm" variant="ghost" title="撤销 Agent 的上一轮修改" onClick={() => void useIde.getState().undoAgent()}>撤销</Button>
+        {undoable && !running && (
+          <Button size="sm" variant="ghost" title="把这一轮的对话和 Agent 改过的文件回到发送前。没保存的编辑器内容会留着。" onClick={() => void useIde.getState().undoAgent()}>恢复</Button>
         )}
         <Button size="sm" variant="ghost" onClick={() => useIde.getState().newSession()}>新对话</Button>
         {session && sessions.length > 1 && (
@@ -320,6 +335,15 @@ export function AgentPanel({ width }: { width: number }) {
           deliver(plan.text, mode)
         }}
       >
+        {recoveryDraft && draftHeld && (
+          <div className="chips">
+            <span className="chip">
+              上一句还在，没有覆盖输入框
+              <button type="button" className="text-btn" onClick={() => { setText(recoveryDraft.text); useIde.getState().clearRecoveryDraft() }}>放回</button>
+              <button type="button" aria-label="留下输入框里的文字" onClick={() => useIde.getState().clearRecoveryDraft()}><X size={11} /></button>
+            </span>
+          </div>
+        )}
         {(mentions.length > 0 || selection || images.length > 0) && (
           <div className="chips">
             {selection?.text && <span className="chip">{selection.path}:{selection.startLine}</span>}

@@ -26,7 +26,7 @@ export const paletteEntries = [
   { id: 'sidebar', title: '切换资源管理器', hint: 'Ctrl+B' },
   { id: 'panel', title: '切换 Agent 面板', hint: 'Ctrl+\\' },
   { id: 'new', title: '新的 Agent 对话', hint: '' },
-  { id: 'undo', title: '撤销 Agent 的上一轮修改', hint: '' },
+  { id: 'undo', title: '恢复上一轮', hint: '' },
   { id: 'settings', title: '模型设置', hint: '' },
   { id: 'new-project', title: '新建项目', hint: '' },
   { id: 'folder', title: '打开文件夹', hint: '' },
