@@ -318,6 +318,7 @@ button { cursor: pointer; }
 }
 .statusbar > span { flex: none; }
 .statusbar .live { color: var(--accent); }
+.statusbar .stale { color: var(--faint); }
 .palette-backdrop { position: fixed; inset: 0; z-index: 35; background: rgba(0,0,0,.35); }
 .palette {
   position: fixed;

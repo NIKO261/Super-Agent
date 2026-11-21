@@ -1,0 +1,454 @@
+/**
+ * In-memory execution evidence.
+ *
+ * One slot remembers the last finished command. Another remembers the last command that
+ * actually ran and was recognizably a test runner. The exit code is the evidence. Output is
+ * clipped for the tooltip and is never parsed into a pass or a fail. Nothing here is persisted.
+ *
+ * Commands run through Windows PowerShell (`powershell.exe -Command`), not bash. A compound
+ * statement, a pipeline, or a wrapper can exit 0 while the tests failed, so those strings are
+ * not test commands.
+ */
+
+export type CommandDisposition = 'ran' | 'rejected' | 'aborted'
+
+export type CommandEvidence = {
+  command: string
+  code: number
+  /** Short, clipped output. Never a full transcript. */
+  outputExcerpt: string
+  at: number
+  disposition: CommandDisposition
+}
+
+export type TestEvidence = CommandEvidence & {
+  /** False once the editor or the workspace changed out from under this run. */
+  fresh: boolean
+}
+
+export type VerificationState = {
+  lastCommand: CommandEvidence | null
+  lastTest: TestEvidence | null
+  /**
+   * Bumps on editor and agent edits. The trailing disk sync of a command does not bump it,
+   * so files that command itself wrote do not look like a later edit.
+   */
+  editEpoch: number
+}
+
+export type ExecEvidenceInput = {
+  command: string
+  code: number
+  output?: string
+  now?: number
+  /** Defaults to a command that actually ran. Rejected and aborted runs must say so. */
+  disposition?: CommandDisposition
+  /**
+   * Whether this run still describes the editor. The store passes false when a buffer is
+   * unsaved or an edit landed after the process started. Defaults to true.
+   */
+  fresh?: boolean
+}
+
+export type WorkspaceChange =
+  | string
+  | {
+      path: string
+      /** Directory-only creates are not content changes. Defaults to content. */
+      kind?: 'file' | 'content' | 'write' | 'remove' | 'rename' | 'dir' | 'mkdir'
+    }
+
+export type VerificationVerdict = {
+  /** True only when the command ran and was recognizably a test runner. */
+  isTest: boolean
+  /** True only when the process actually ran and exited 0. */
+  executionOk: boolean
+  /** A recognized test runner that actually ran and exited 0. */
+  testsPassed: boolean
+  /** A recognized test runner that actually ran and did not exit 0. */
+  testsFailed: boolean
+}
+
+export function emptyVerification(): VerificationState {
+  return { lastCommand: null, lastTest: null, editEpoch: 0 }
+}
+
+/** Drop both slots when the workspace itself is switched or cleared. */
+export function clearVerification(): VerificationState {
+  return emptyVerification()
+}
+
+const EXCERPT_LIMIT = 180
+
+/** Clip output to a short tail and strip terminal control noise. */
+export function clipOutput(output: string, limit = EXCERPT_LIMIT): string {
+  const plain = stripControl(output).replace(/\r\n?/g, '\n').trim()
+  if (plain.length <= limit) return plain
+  return `…${plain.slice(-(limit - 1))}`
+}
+
+/** Drop ANSI escapes and other control bytes without a control-character regex. */
+function stripControl(text: string): string {
+  let out = ''
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code === 27 && text[index + 1] === '[') {
+      index += 2
+      while (index < text.length && !(text.charCodeAt(index) >= 0x40 && text.charCodeAt(index) <= 0x7e)) index += 1
+      continue
+    }
+    if (code === 13) {
+      out += '\n'
+      if (text.charCodeAt(index + 1) === 10) index += 1
+      continue
+    }
+    if ((code < 32 && code !== 9 && code !== 10) || code === 127) continue
+    out += text[index]
+  }
+  return out
+}
+
+/** PowerShell `#` comments hide the rest of the line. They are not arguments. */
+function withoutComments(command: string): string {
+  let out = ''
+  let quote: '"' | "'" | null = null
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!
+    if (quote) {
+      out += char
+      if (char === quote) quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      out += char
+      continue
+    }
+    if (char === '#') {
+      while (index + 1 < command.length && command[index + 1] !== '\n') index += 1
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+function tokenize(command: string): string[] {
+  const words: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  const flush = () => {
+    if (!current) return
+    words.push(current)
+    current = ''
+  }
+  for (const char of command) {
+    if (quote) {
+      if (char === quote) quote = null
+      else current += char
+      continue
+    }
+    if (char === '"' || char === "'") {
+      if (current === '&') flush()
+      quote = char
+      continue
+    }
+    if (char === ' ' || char === '\t' || char === '\r') {
+      flush()
+      continue
+    }
+    current += char
+  }
+  flush()
+  return words
+}
+
+/**
+ * Anything that can make PowerShell's process exit code belong to a different statement.
+ * A single leading call operator (`& npm`, `& "C:\Program Files\nodejs\npm.cmd"`) is one command.
+ * `2>&1` is a redirection. `$()`, backticks, and script blocks can hide another statement.
+ */
+function hasCommandChain(command: string): boolean {
+  let quote: '"' | "'" | null = null
+  let started = false
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!
+    if (quote) {
+      if (char === quote) quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      started = true
+      continue
+    }
+    if (char === ' ' || char === '\t' || char === '\r') continue
+    if (char === '\n' || char === ';') return true
+    if (char === '|') return true
+    if (char === '&') {
+      if (command[index - 1] === '>') continue
+      if (!started) {
+        started = true
+        continue
+      }
+      return true
+    }
+    if (char === '$' || char === '`' || char === '@' || char === '(' || char === ')' || char === '{' || char === '}' || char === '<') {
+      return true
+    }
+    started = true
+  }
+  return false
+}
+
+function executable(token: string): string {
+  const name = token.replaceAll('\\', '/').split('/').pop() ?? token
+  return name
+    .toLowerCase()
+    .replace(/\.(cmd|exe|bat|ps1)$/, '')
+    .replace(/^python[\d.]*$/, 'python')
+}
+
+const FLAGS_WITH_VALUE = new Set(['--prefix', '-C', '--dir', '--cwd', '--workspace', '-w', '--filter', '--package', '-p'])
+
+/** Skip leading option words so `npm --silent test` and `npx --yes vitest` still classify. */
+function afterFlags(words: readonly string[]): string[] {
+  let index = 0
+  while (index < words.length) {
+    const word = words[index]!
+    if (!word.startsWith('-')) break
+    index += FLAGS_WITH_VALUE.has(word) && index + 1 < words.length ? 2 : 1
+  }
+  return words.slice(index)
+}
+
+/** Flags that compile or list tests without running them. Exit 0 there is not "tests passed". */
+const NO_RUN_FLAGS = new Set([
+  '--no-run',
+  '--listtests',
+  '--list-tests',
+  '--collect-only',
+  '--co',
+  '--list',
+  '--help',
+  '--version',
+  '-h',
+  '-?',
+])
+
+function onlyListsOrBuilds(args: readonly string[]): boolean {
+  return args.some((word) => NO_RUN_FLAGS.has(word.toLowerCase()))
+}
+
+function isTestScript(name: string | undefined): boolean {
+  if (!name) return false
+  const script = name.toLowerCase()
+  return script === 'test' || script.startsWith('test:')
+}
+
+function positional(args: readonly string[]): string | undefined {
+  return afterFlags(args)[0]?.toLowerCase()
+}
+
+function isDirectRunner(word: string | undefined, args: readonly string[]): boolean {
+  const name = word ? executable(word) : ''
+  if (name !== 'vitest' && name !== 'jest') return false
+  const sub = positional(args)
+  if (sub === 'list' || sub === 'init' || sub === 'help') return false
+  return true
+}
+
+function isPackageManagerTest(manager: string, args: readonly string[]): boolean {
+  const rest = afterFlags(args)
+  const sub = rest[0]?.toLowerCase()
+  if (sub === undefined) return false
+  if (sub === 'test') return true
+  if (sub === 'run' || sub === 'run-script') return isTestScript(rest[1])
+  // `npm test:unit` is not a real npm command. Other managers accept the script name.
+  if (manager !== 'npm' && isTestScript(sub)) return true
+  if (manager !== 'npm' && (sub === 'exec' || sub === 'dlx')) {
+    const after = afterFlags(rest.slice(1))
+    return isDirectRunner(after[0], after.slice(1))
+  }
+  return false
+}
+
+/** `py -3.12 -m pytest` is the Windows launcher. `py script.py` is not a test run. */
+function isPythonModuleTest(args: readonly string[]): boolean {
+  let index = 0
+  while (index < args.length && /^-\d/.test(args[index]!)) index += 1
+  if (args[index] !== '-m') return false
+  const module = args[index + 1]?.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+  return module === 'pytest' || module === 'unittest'
+}
+
+/**
+ * Conservative classifier for one PowerShell command.
+ * Only a single recognizable test runner counts. Wrappers (`powershell -Command`, `cmd /c`),
+ * bash environment prefixes, pipelines, and statement separators do not.
+ */
+export function isTestCommand(command: string): boolean {
+  const cleaned = withoutComments(command)
+  if (hasCommandChain(cleaned)) return false
+  const words = tokenize(cleaned)
+  if (words[0] === '&') words.shift()
+  else if (words[0]?.startsWith('&')) words[0] = words[0].slice(1)
+  if (words.length === 0) return false
+  if (onlyListsOrBuilds(words)) return false
+  const name = executable(words[0]!)
+  const rest = words.slice(1)
+
+  switch (name) {
+    case 'npm':
+    case 'pnpm':
+    case 'yarn':
+    case 'bun':
+      return isPackageManagerTest(name, rest)
+    case 'npx':
+    case 'bunx':
+      return isDirectRunner(afterFlags(rest)[0], afterFlags(rest).slice(1))
+    case 'vitest':
+    case 'jest':
+      return isDirectRunner(name, rest)
+    case 'pytest':
+      return true
+    case 'node':
+      return rest.includes('--test')
+    case 'cargo': {
+      const afterToolchain = rest[0]?.startsWith('+') ? rest.slice(1) : rest
+      return afterFlags(afterToolchain)[0]?.toLowerCase() === 'test'
+    }
+    case 'go': {
+      if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
+      return !rest.some((word) => word === '-c')
+    }
+    case 'python':
+    case 'py':
+      return isPythonModuleTest(rest)
+    default:
+      return false
+  }
+}
+
+export function verificationVerdict(
+  command: string,
+  code: number,
+  disposition: CommandDisposition = 'ran',
+): VerificationVerdict {
+  const executed = disposition === 'ran'
+  const isTest = executed && isTestCommand(command)
+  const executionOk = executed && code === 0
+  return {
+    isTest,
+    executionOk,
+    testsPassed: isTest && executionOk,
+    testsFailed: isTest && !executionOk,
+  }
+}
+
+/** A test run covers the open editors only when nothing dirty or newer sits on top of it. */
+export function evidenceCoversWorkspace(editEpochAtStart: number, editEpochNow: number, dirty: boolean): boolean {
+  return !dirty && editEpochNow === editEpochAtStart
+}
+
+export function buffersAreDirty(buffers: Record<string, { content: string; saved: string }>): boolean {
+  return Object.values(buffers).some((buffer) => buffer.content !== buffer.saved)
+}
+
+export function recordExec(state: VerificationState, input: ExecEvidenceInput): VerificationState
+export function recordExec(state: VerificationState, command: string, code: number, output?: string, now?: number): VerificationState
+export function recordExec(
+  state: VerificationState,
+  input: ExecEvidenceInput | string,
+  code?: number,
+  output = '',
+  now = Date.now(),
+): VerificationState {
+  const evidence: ExecEvidenceInput = typeof input === 'string' ? { command: input, code: code ?? 1, output, now } : input
+  const at = evidence.now ?? Date.now()
+  const disposition = evidence.disposition ?? 'ran'
+  const record: CommandEvidence = {
+    command: evidence.command,
+    code: evidence.code,
+    outputExcerpt: clipOutput(evidence.output ?? ''),
+    at,
+    disposition,
+  }
+  const ranTest = disposition === 'ran' && isTestCommand(evidence.command)
+  return {
+    lastCommand: record,
+    lastTest: ranTest ? { ...record, fresh: evidence.fresh !== false } : state.lastTest,
+    editEpoch: state.editEpoch,
+  }
+}
+
+function isDirectoryOnly(change: WorkspaceChange): boolean {
+  return typeof change === 'object' && (change.kind === 'dir' || change.kind === 'mkdir')
+}
+
+/**
+ * A content edit invalidates the last test run. There is no test graph, so every file counts.
+ * Directory-only mkdir does not. `count: false` is the command's own disk sync: it still
+ * invalidates a previous run, but it does not move `editEpoch`, so the run being recorded
+ * afterwards is not stale merely because it wrote files.
+ */
+export function noteWorkspaceEdit(
+  state: VerificationState,
+  changes: WorkspaceChange | readonly WorkspaceChange[],
+  options?: { count?: boolean },
+): VerificationState {
+  const list: readonly WorkspaceChange[] = typeof changes === 'string' || !Array.isArray(changes) ? [changes as WorkspaceChange] : changes
+  if (list.length === 0 || list.every(isDirectoryOnly)) return state
+  const count = options?.count !== false
+  const editEpoch = count ? state.editEpoch + 1 : state.editEpoch
+  const lastTest = state.lastTest?.fresh ? { ...state.lastTest, fresh: false } : state.lastTest
+  if (editEpoch === state.editEpoch && lastTest === state.lastTest) return state
+  return { ...state, editEpoch, lastTest }
+}
+
+/** Chinese status-bar label. Null means there is nothing to show yet. */
+export function formatVerificationLabel(state: VerificationState): string | null {
+  if (state.lastTest) {
+    if (!state.lastTest.fresh) return `测试已过期 · 此前 exit ${state.lastTest.code}`
+    return state.lastTest.code === 0 ? '测试通过 · exit 0' : `测试失败 · exit ${state.lastTest.code}`
+  }
+  if (!state.lastCommand) return null
+  if (state.lastCommand.disposition === 'rejected') return '未执行 · 已拒绝'
+  if (state.lastCommand.disposition === 'aborted') return '未执行 · 已中止'
+  return state.lastCommand.code === 0 ? '命令成功 · exit 0' : `命令失败 · exit ${state.lastCommand.code}`
+}
+
+export type VerificationTone = 'fail' | 'stale' | 'neutral'
+
+export function verificationTone(state: VerificationState): VerificationTone {
+  if (state.lastTest && !state.lastTest.fresh) return 'stale'
+  if (state.lastTest?.fresh && state.lastTest.code !== 0) return 'fail'
+  return 'neutral'
+}
+
+/** What the status bar shows for the current evidence. Null hides the indicator. */
+export function statusEvidence(state: VerificationState): { label: string; title: string; className?: 'live' | 'stale' } | null {
+  const label = formatVerificationLabel(state)
+  if (!label) return null
+  const tone = verificationTone(state)
+  return {
+    label,
+    title: formatVerificationTitle(state) ?? '',
+    className: tone === 'fail' ? 'live' : tone === 'stale' ? 'stale' : undefined,
+  }
+}
+
+/** Tooltip: command, exit code, and why this is or is not test evidence. */
+export function formatVerificationTitle(state: VerificationState): string | null {
+  const record = state.lastTest ?? state.lastCommand
+  if (!record) return null
+  const command = record.command.replace(/\s+/g, ' ').trim() || '(空命令)'
+  const lines = [`${command} · exit ${record.code}`]
+  if (record.disposition === 'rejected') lines.push('命令被拒绝，没有运行，不能说明测试结果')
+  else if (record.disposition === 'aborted') lines.push('命令已中止，没有完整运行，不能说明测试结果')
+  else if (state.lastTest && record === state.lastTest) {
+    lines.push(state.lastTest.fresh ? '测试证据为最新' : '测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
+  } else lines.push('未识别为测试命令，不能说明测试通过')
+  if (record.outputExcerpt) lines.push(record.outputExcerpt)
+  return lines.join('\n')
+}
