@@ -1,4 +1,3 @@
-import type { EditRecord } from '../ax/run'
 import type { BufferState, SelectionState, TreeComposer } from '../model/types'
 import type { LeaveChoice } from '../window/close-guard'
 import type { DirEntry } from './types'
@@ -65,7 +64,7 @@ export function freshEditorState(): {
   tabs: string[]
   buffers: Record<string, BufferState>
   activePath: null
-  undo: EditRecord[][]
+  undo: []
   selection: SelectionState | null
   diff: null
   composer: TreeComposer | null

@@ -1,7 +1,6 @@
 import type { ToolView } from '../agent/loop'
 import type { OaiMessage, Settings } from '../agent/openai'
 import type { SessionUsage } from '../agent/usage'
-import type { EditRecord } from '../ax/run'
 
 export type IdeSettings = Settings & {
   autoApply: boolean
@@ -89,5 +88,3 @@ export type Persisted = {
   terminalOpen: boolean
   wrap: boolean
 }
-
-export type UndoBatch = EditRecord[]
