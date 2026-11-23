@@ -14,6 +14,7 @@ import { currentWorkspace } from '../workspace/active'
 import { PanelMeter } from './Meter'
 import { RequestPreviewCard } from './RequestPreview'
 import { composePreview } from './request-preview'
+import { retryRequestVisible } from './retry-request'
 import {
   applyCommand,
   composeAction,
@@ -267,7 +268,7 @@ export function AgentPanel({ width }: { width: number }) {
             ))}
           </div>
         )}
-        {session?.messages.map((message) => (
+        {session?.messages.map((message, index) => (
           <article key={message.id} className={`bubble ${message.role}`}>
             {message.role === 'user' ? (
               <>
@@ -297,6 +298,16 @@ export function AgentPanel({ width }: { width: number }) {
                 )}
               </div>
             ))}
+            {session && retryRequestVisible(running, session.messages, index) && (
+              <button
+                type="button"
+                className="text-btn retry-request"
+                title="只重发没成功的那次请求。已经跑完的工具不会再执行。"
+                onClick={() => void useIde.getState().retryRequest()}
+              >
+                重试请求
+              </button>
+            )}
           </article>
         ))}
       </div>

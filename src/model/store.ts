@@ -1,11 +1,11 @@
 import { create } from 'zustand'
-import { budgetStartMessage, checkBudget } from '../agent/budget'
+import { budgetStartMessage, budgetStopMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { diskTranscript, isImageDataUrl } from '../agent/images'
-import { runTurn, type TurnResult } from '../agent/loop'
+import { resumeTurn, runTurn, type TurnResult, type TurnUpdate } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
-import { buildRequestPreview, contextNotes, type MentionFile } from '../agent/preview'
+import { buildRequestPreview, contextNotes, fittedPayload, type MentionFile } from '../agent/preview'
 import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
 import type { AxIo, EditRecord } from '../ax/run'
 import { normalizePath, parentPath } from '../lib/paths'
@@ -22,7 +22,7 @@ import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
 import { dirsToRefresh, reconcileBuffer, type DiskChoice } from './disk-sync'
 import { loadPersisted, prepareUndoForDisk, readPersistedUndo, savePersisted } from './persist'
-import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
+import { emptyUsage, estimateMessages, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage } from './types'
 import {
   alignRestoredCheckpoints,
@@ -119,6 +119,8 @@ type IdeState = {
   setSelection: (selection: SelectionState | null) => void
   /** False when the turn is refused before it starts. True once it has started. */
   send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<boolean>
+  /** Send the failed completion again. False when there is nothing to retry or the budget blocks it. */
+  retryRequest: () => Promise<boolean>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
@@ -301,6 +303,116 @@ async function writeThrough(path: string, content: string) {
 function rememberTurn(checkpoint: TurnCheckpoint) {
   if (!useIde.getState().sessions.some((item) => item.id === checkpoint.sessionId)) return
   useIde.setState((state) => ({ undo: [...state.undo, checkpoint].slice(-20) }))
+}
+
+/** Add files a retry wrote onto the original send's checkpoint. Usage, messages, and transcript stay at the pre-send snapshot. */
+function noteResumeEffects(sessionId: string, edits: readonly EditRecord[], shell: boolean) {
+  if (!edits.length && !shell) return
+  useIde.setState((state) => {
+    const found = latestForSession(state.undo, sessionId)
+    if (!found) return {}
+    const next: TurnCheckpoint = {
+      ...found.checkpoint,
+      edits: edits.length ? [...found.checkpoint.edits, ...edits] : found.checkpoint.edits,
+      shell: found.checkpoint.shell || shell,
+    }
+    return { undo: state.undo.map((item, index) => (index === found.index ? next : item)) }
+  })
+}
+
+function applyTurnUpdate(sessionId: string, assistantId: string, echoed: Set<string>, update: TurnUpdate) {
+  const { content, tools, liveRate, settled } = update
+  patchSession(sessionId, (item) => ({
+    ...item,
+    messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
+    usage: settled ? mergeUsage(item.usage ?? emptyUsage, settled.usage, settled.seconds, 'agent') : item.usage,
+  }))
+  if (settled) {
+    const rate = settled.usage.completionTokens > 0 && settled.seconds > 0 ? settled.usage.completionTokens / settled.seconds : 0
+    if (rate > 0) useIde.setState({ liveRate: rate })
+  } else if (liveRate && liveRate > 0) {
+    useIde.setState({ liveRate })
+  }
+  for (const tool of tools) {
+    if (tool.status === 'running' || echoed.has(tool.id)) continue
+    echoed.add(tool.id)
+    pushTerminal(`\x1b[90m· agent\x1b[0m\r\n${toTerm(colorize(tool.script))}\r\n${toTerm(colorize(tool.output))}\r\n`)
+  }
+}
+
+function publishTurn(sessionId: string, assistantId: string, finished: TurnResult, mode: PromptMode) {
+  const failure = finished.error ? describeFailure(finished.error, useIde.getState().settings.baseUrl) : ''
+  const note = failure || (finished.stopped === 'aborted' ? '已停止' : '')
+  patchSession(sessionId, (item) => ({
+    ...item,
+    transcript: withoutSystem(finished.transcript),
+    updatedAt: Date.now(),
+    messages: item.messages.some((entry) => entry.id === assistantId && (note || entry.retryable || entry.failure))
+      ? item.messages.map((entry) => (entry.id === assistantId ? withTurnEnding(entry, finished, mode, failure, note) : entry))
+      : item.messages,
+  }))
+}
+
+function withTurnEnding(message: UiMessage, finished: TurnResult, mode: PromptMode, failure: string, note: string): UiMessage {
+  const content = note ? (message.content ? `${message.content}\n\n_${note}_` : note) : message.content
+  const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, ...rest } = message
+  if (!failure) return { ...rest, content }
+  return { ...rest, content, failure, retryable: true, requestsSent: finished.requestsSent, promptMode: mode }
+}
+
+function publishThrown(sessionId: string, assistantId: string, error: unknown, mode: PromptMode, signal: AbortSignal) {
+  const aborted = signal.aborted || (error instanceof Error && error.name === 'AbortError')
+  const failure = aborted ? '' : describeFailure(error, useIde.getState().settings.baseUrl)
+  const note = failure || (aborted ? '已停止' : '')
+  patchSession(sessionId, (item) => ({
+    ...item,
+    messages: item.messages.map((entry) => {
+      if (entry.id !== assistantId) return entry
+      const content = entry.content || note
+      if (!failure) {
+        const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, ...rest } = entry
+        return { ...rest, content }
+      }
+      return { ...entry, content, failure, retryable: true, requestsSent: entry.requestsSent ?? 1, promptMode: mode }
+    }),
+  }))
+}
+
+function stripFailure(message: UiMessage): string {
+  if (!message.failure) return message.content
+  const marked = `\n\n_${message.failure}_`
+  if (message.content.endsWith(marked)) return message.content.slice(0, -marked.length)
+  if (message.content === message.failure) return ''
+  return message.content
+}
+
+function storedRequests(message: UiMessage, transcript: readonly OaiMessage[]): number {
+  if (typeof message.requestsSent === 'number' && Number.isFinite(message.requestsSent) && message.requestsSent >= 0) return message.requestsSent
+  let lastUser = -1
+  for (let index = 0; index < transcript.length; index += 1) {
+    if (transcript[index]?.role === 'user') lastUser = index
+  }
+  let count = 0
+  for (const item of transcript.slice(lastUser + 1)) {
+    if (item.role === 'assistant') count += 1
+  }
+  return count + 1
+}
+
+function retryBudgetMessage(session: Session, requestsSent: number, mode: PromptMode): string | null {
+  const settings = useIde.getState().settings
+  const usage = session.usage ?? emptyUsage
+  const sessionTokens = usage.promptTokens + usage.completionTokens
+  const payload = fittedPayload(session.transcript, mode, settings.contextWindow)
+  const decision = checkBudget({
+    maxRequests: settings.maxRequests,
+    maxSessionTokens: settings.maxSessionTokens,
+    requestsSent,
+    sessionTokens,
+    nextPromptTokens: estimateMessages(payload),
+  })
+  if (decision.ok) return null
+  return budgetStopMessage(decision, settings)
 }
 
 type RecoveryApply = 'restored' | 'kept' | 'failed' | 'left' | 'unread'
@@ -1057,41 +1169,12 @@ export const useIde = create<IdeState>((set, get) => ({
             sessionTokens,
             signal: controller.signal,
             io: workspaceIo(controller.signal),
-            onUpdate: ({ content, tools, liveRate, settled }) => {
-              patchSession(sessionId, (item) => ({
-                ...item,
-                messages: item.messages.map((message) => (message.id === assistantId ? { ...message, content, tools } : message)),
-                usage: settled ? mergeUsage(item.usage ?? emptyUsage, settled.usage, settled.seconds, 'agent') : item.usage,
-              }))
-              if (settled) {
-                const rate = settled.usage.completionTokens > 0 && settled.seconds > 0 ? settled.usage.completionTokens / settled.seconds : 0
-                if (rate > 0) set({ liveRate: rate })
-              } else if (liveRate && liveRate > 0) {
-                set({ liveRate })
-              }
-              for (const tool of tools) {
-                if (tool.status === 'running' || echoed.has(tool.id)) continue
-                echoed.add(tool.id)
-                pushTerminal(`\x1b[90m· agent\x1b[0m\r\n${toTerm(colorize(tool.script))}\r\n${toTerm(colorize(tool.output))}\r\n`)
-              }
-            },
+            onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),
           })
           result = finished
-          const ended = finished.error ? describeFailure(finished.error, get().settings.baseUrl) : finished.stopped === 'aborted' ? '已停止' : ''
-          patchSession(sessionId, (item) => ({
-            ...item,
-            transcript: withoutSystem(finished.transcript),
-            updatedAt: Date.now(),
-            messages: ended
-              ? item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content ? `${entry.content}\n\n_${ended}_` : ended } : entry))
-              : item.messages,
-          }))
+          publishTurn(sessionId, assistantId, finished, resolvedMode)
         } catch (error) {
-          const message = describeFailure(error, get().settings.baseUrl)
-          patchSession(sessionId, (item) => ({
-            ...item,
-            messages: item.messages.map((entry) => (entry.id === assistantId ? { ...entry, content: entry.content || message } : entry)),
-          }))
+          publishThrown(sessionId, assistantId, error, resolvedMode, controller.signal)
         } finally {
           rememberTurn({
             sessionId,
@@ -1105,6 +1188,72 @@ export const useIde = create<IdeState>((set, get) => ({
             edits: result?.edits ? [...result.edits] : [],
             usage: usageAtSend,
           })
+          if (inflight === controller) inflight = null
+          set({ running: false })
+          schedulePersist()
+        }
+      })()
+      return true
+    } finally {
+      sendStarting = false
+    }
+  },
+  retryRequest: async () => {
+    if (get().running || sendStarting || recoveryInflight) return false
+    const sessionId = get().activeSessionId
+    const session = get().sessions.find((item) => item.id === sessionId)
+    const message = session?.messages.at(-1)
+    if (!session || !message || message.role !== 'assistant' || !message.retryable) return false
+    const mode = message.promptMode ?? (wantsFrontend([...session.messages].reverse().find((item) => item.role === 'user')?.content ?? '') ? 'frontend' : 'default')
+    const requestsSent = storedRequests(message, session.transcript)
+    const blocked = retryBudgetMessage(session, requestsSent, mode)
+    if (blocked) {
+      get().setStatus(blocked)
+      return false
+    }
+    const assistantId = message.id
+    const priorContent = stripFailure(message)
+    const priorTools = (message.tools ?? []).map((tool) => ({ ...tool }))
+    const priorIds = new Set(priorTools.map((tool) => tool.id))
+    const transcript = session.transcript.slice()
+    const usage = session.usage ?? emptyUsage
+    const sessionTokens = usage.promptTokens + usage.completionTokens
+    sendStarting = true
+    try {
+      patchSession(sessionId, (item) => ({
+        ...item,
+        messages: item.messages.map((entry) => {
+          if (entry.id !== assistantId) return entry
+          const { failure: _failure, ...rest } = entry
+          return { ...rest, content: priorContent }
+        }),
+      }))
+      const controller = new AbortController()
+      inflight = controller
+      const echoed = new Set(priorIds)
+      set({ running: true, agentOpen: true, liveRate: 0 })
+      void (async () => {
+        let result: TurnResult | undefined
+        try {
+          const finished = await resumeTurn({
+            settings: get().settings,
+            transcript,
+            mode,
+            sessionTokens,
+            requestsSent,
+            content: priorContent,
+            tools: priorTools,
+            signal: controller.signal,
+            io: workspaceIo(controller.signal),
+            onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),
+          })
+          result = finished
+          publishTurn(sessionId, assistantId, finished, mode)
+        } catch (error) {
+          publishThrown(sessionId, assistantId, error, mode, controller.signal)
+        } finally {
+          const fresh = result?.tools.filter((tool) => !priorIds.has(tool.id)) ?? []
+          noteResumeEffects(sessionId, result?.edits ?? [], turnUsedShell(fresh))
           if (inflight === controller) inflight = null
           set({ running: false })
           schedulePersist()
