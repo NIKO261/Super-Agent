@@ -399,11 +399,11 @@ function storedRequests(message: UiMessage, transcript: readonly OaiMessage[]): 
   return count + 1
 }
 
-function retryBudgetMessage(session: Session, requestsSent: number, mode: PromptMode): string | null {
+function retryBudgetMessage(session: Session, requestsSent: number, mode: PromptMode, verification: VerificationState): string | null {
   const settings = useIde.getState().settings
   const usage = session.usage ?? emptyUsage
   const sessionTokens = usage.promptTokens + usage.completionTokens
-  const payload = fittedPayload(session.transcript, mode, settings.contextWindow)
+  const payload = fittedPayload(session.transcript, mode, settings.contextWindow, verification)
   const decision = checkBudget({
     maxRequests: settings.maxRequests,
     maxSessionTokens: settings.maxSessionTokens,
@@ -1117,6 +1117,7 @@ export const useIde = create<IdeState>((set, get) => ({
       const usageAtSend = snapshotUsage(session?.usage)
       const sessionTokens = usageAtSend.promptTokens + usageAtSend.completionTokens
       const limits = { maxRequests: get().settings.maxRequests, maxSessionTokens: get().settings.maxSessionTokens }
+      const verification = get().verification
       const preview = buildRequestPreview({
         transcript,
         user,
@@ -1124,6 +1125,7 @@ export const useIde = create<IdeState>((set, get) => ({
         model: get().settings.model,
         contextWindow: get().settings.contextWindow,
         mode: resolvedMode,
+        verification,
       })
       const decision = checkBudget({
         ...limits,
@@ -1167,6 +1169,7 @@ export const useIde = create<IdeState>((set, get) => ({
             images: sendImages,
             mode: resolvedMode,
             sessionTokens,
+            verification,
             signal: controller.signal,
             io: workspaceIo(controller.signal),
             onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),
@@ -1206,7 +1209,8 @@ export const useIde = create<IdeState>((set, get) => ({
     if (!session || !message || message.role !== 'assistant' || !message.retryable) return false
     const mode = message.promptMode ?? (wantsFrontend([...session.messages].reverse().find((item) => item.role === 'user')?.content ?? '') ? 'frontend' : 'default')
     const requestsSent = storedRequests(message, session.transcript)
-    const blocked = retryBudgetMessage(session, requestsSent, mode)
+    const verification = get().verification
+    const blocked = retryBudgetMessage(session, requestsSent, mode, verification)
     if (blocked) {
       get().setStatus(blocked)
       return false
@@ -1243,6 +1247,7 @@ export const useIde = create<IdeState>((set, get) => ({
             requestsSent,
             content: priorContent,
             tools: priorTools,
+            verification,
             signal: controller.signal,
             io: workspaceIo(controller.signal),
             onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),

@@ -1,4 +1,5 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
+import type { VerificationState } from '../model/verification'
 import { budgetStopMessage, checkBudget } from './budget'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { fittedPayload, pendingTranscript } from './preview'
@@ -48,6 +49,8 @@ export async function runTurn(options: {
   images?: readonly string[]
   /** Prompt + completion tokens already counted for this session. */
   sessionTokens?: number
+  /** Status-bar evidence at send time. Rebuilt into the payload; not stored on the transcript. */
+  verification?: VerificationState | null
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
   return resumeTurn({
@@ -58,6 +61,7 @@ export async function runTurn(options: {
     onUpdate: options.onUpdate,
     mode,
     sessionTokens: options.sessionTokens,
+    verification: options.verification,
   })
 }
 
@@ -78,6 +82,8 @@ export async function resumeTurn(options: {
   requestsSent?: number
   content?: string
   tools?: readonly ToolView[]
+  /** Status-bar evidence at this attempt. A retry passes the state at retry time. */
+  verification?: VerificationState | null
 }): Promise<TurnResult> {
   const transcript = options.transcript.slice()
   const tools: ToolView[] = (options.tools ?? []).map((tool) => ({ ...tool }))
@@ -90,7 +96,7 @@ export async function resumeTurn(options: {
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
-      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow)
+      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, options.verification)
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,

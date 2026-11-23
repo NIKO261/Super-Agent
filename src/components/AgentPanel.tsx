@@ -44,6 +44,7 @@ export function AgentPanel({ width }: { width: number }) {
   const vision = supportsVision(model)
   const selection = useIde((state) => state.selection)
   const activePath = useIde((state) => state.activePath)
+  const verification = useIde((state) => state.verification)
   const sessionTokens = useIde((state) => {
     const usage = state.sessions.find((item) => item.id === state.activeSessionId)?.usage ?? emptyUsage
     return usage.promptTokens + usage.completionTokens
@@ -131,8 +132,9 @@ export function AgentPanel({ width }: { width: number }) {
       selection,
       activePath,
       mentions: files,
+      verification,
     })
-  }, [activePath, contextWindow, diskFiles, frontend, images, mentionContents, mentions, model, selection, session?.transcript, text])
+  }, [activePath, contextWindow, diskFiles, frontend, images, mentionContents, mentions, model, selection, session?.transcript, text, verification])
   const limits = { maxRequests, maxSessionTokens }
   const nextPromptTokens = composed.kind === 'ready' ? composed.preview.estimatedTokens : 0
   const budgetDecision = checkBudget({ ...limits, requestsSent: 0, sessionTokens, nextPromptTokens })
