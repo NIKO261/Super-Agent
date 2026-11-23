@@ -1,4 +1,5 @@
 import { splitLines } from '../ax/text'
+import type { VerificationState } from '../model/verification'
 import { supportsVision } from './catalog'
 import { userContentParts } from './images'
 import type { OaiMessage } from './openai'
@@ -18,7 +19,7 @@ export type PreviewLine = {
 }
 
 export type RequestPreview = {
-  /** Estimated tokens of the fitted payload, including the system prompt and any omission notice. */
+  /** Estimated tokens of the fitted payload, including the system prompt and any omission or verification notice. */
   estimatedTokens: number
   contextWindow: number
   /** Earlier non-system messages removed so the prompt fits the context window. */
@@ -29,6 +30,7 @@ export type RequestPreview = {
 }
 
 const OMISSION_PREFIX = 'Earlier conversation was omitted to fit the context window'
+const VERIFICATION_PREFIX = 'Current verification evidence'
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -74,16 +76,25 @@ export function pendingTranscript(
 
 /**
  * The payload `runTurn` sends. History is fitted to `promptBudget`.
- * When that drops earlier turns, a system notice says so. The notice is rebuilt
- * for this request only and is not written into the session transcript.
+ * When that drops earlier turns, a system notice says so. When this session has
+ * last-test or last-command evidence, a separate system notice describes it.
+ * Both notices are rebuilt for this request only and are not written into the
+ * session transcript. The stable system prompt stays the first message.
  */
-export function fittedPayload(transcript: readonly OaiMessage[], mode: PromptMode, contextWindow?: number): OaiMessage[] {
+export function fittedPayload(
+  transcript: readonly OaiMessage[],
+  mode: PromptMode,
+  contextWindow?: number,
+  verification?: VerificationState | null,
+): OaiMessage[] {
   const budget = promptBudget(contextWindow ?? 32_768)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
-  const fitted = fitMessages(full, budget)
+  const evidence = verificationMessage(verification)
+  const reserved = evidence ? estimateMessages([evidence]) : 0
+  const fitted = fitMessages(full, Math.max(1, budget - reserved))
   const dropped = droppedCounts(full, fitted)
-  if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
-  return withOmissionNotice(full, fitted, budget)
+  const history = dropped.messages <= 0 && dropped.turns <= 0 ? fitted : withOmissionNotice(full, fitted, budget, reserved)
+  return evidence ? placeAfterLeadingSystems(history, evidence) : history
 }
 
 export function roleLabel(role: string): string {
@@ -92,7 +103,10 @@ export function roleLabel(role: string): string {
 
 export function messageLabel(message: OaiMessage): string {
   if (message.role === 'system') {
-    return textOf(message.content).startsWith(OMISSION_PREFIX) ? '上下文说明' : '系统提示'
+    const text = textOf(message.content)
+    if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
+    if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
+    return '系统提示'
   }
   const images = imageCount(message.content)
   if (message.role === 'tool') return clip(textOf(message.content)) || '工具结果'
@@ -114,11 +128,13 @@ export function buildRequestPreview(input: {
   model: string
   contextWindow?: number
   mode?: PromptMode
+  /** In-memory status-bar evidence. Omitted when there is nothing to report. */
+  verification?: VerificationState | null
 }): RequestPreview {
   const mode = input.mode ?? (wantsFrontend(input.user) ? 'frontend' : 'default')
   const contextWindow = positive(input.contextWindow) ?? 32_768
   const pending = pendingTranscript(input.transcript, input.user, input.images, input.model)
-  const payload = fittedPayload(pending, mode, contextWindow)
+  const payload = fittedPayload(pending, mode, contextWindow, input.verification)
   const before = pending.filter((message) => message.role !== 'system')
   const after = payload.filter((message) => message.role !== 'system')
   return {
@@ -144,17 +160,19 @@ export function previewSummary(preview: RequestPreview): string {
 }
 
 /**
- * The notice has to fit in the same prompt budget. If the first fit left too
- * little slack, fit again with the notice reserved. The newest turn and image
- * groups still stay; only older turns can leave. Counts are taken from the fit
- * that is actually sent, so a second pass can name a few more dropped turns.
+ * The omission notice has to fit in the same prompt budget, alongside a
+ * verification notice when `reserved` is that notice's token cost. If the
+ * first fit left too little slack, fit again with both reserved. The newest
+ * turn and image groups still stay; only older turns can leave. Counts are
+ * taken from the fit that is actually sent, so a second pass can name a few
+ * more dropped turns.
  */
-function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number): OaiMessage[] {
+function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number, reserved = 0): OaiMessage[] {
   let fitted = first
   let notice = omissionNotice(droppedCounts(full, fitted))
-  let room = budget
+  let room = Math.max(1, budget - reserved)
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const cost = estimateMessages([notice])
+    const cost = estimateMessages([notice]) + reserved
     if (estimateMessages(fitted) + cost <= budget) break
     const next = Math.max(1, budget - cost)
     if (next >= room) break
@@ -195,6 +213,58 @@ function placeNotice(fitted: readonly OaiMessage[], notice: OaiMessage): OaiMess
   const prompt = fitted[0]
   if (!prompt || prompt.role !== 'system') return [notice, ...fitted]
   return [prompt, notice, ...fitted.slice(1)]
+}
+
+/** After the stable prompt and an omission notice, when that notice is present. */
+function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMessage): OaiMessage[] {
+  let index = 0
+  while (fitted[index]?.role === 'system') index += 1
+  if (index === 0) return [notice, ...fitted]
+  return [...fitted.slice(0, index), notice, ...fitted.slice(index)]
+}
+
+/**
+ * Same priority as the status bar: the last real test run, otherwise the last
+ * command. No evidence means no notice. Output excerpts stay out.
+ */
+function verificationMessage(state: VerificationState | null | undefined): OaiMessage | null {
+  const content = verificationNotice(state)
+  if (!content) return null
+  return { role: 'system', content }
+}
+
+function verificationNotice(state: VerificationState | null | undefined): string | null {
+  if (!state?.lastTest && !state?.lastCommand) return null
+  const test = state.lastTest
+  if (test) {
+    const command = shownCommand(test.command)
+    if (!test.fresh) {
+      return `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run. Re-run the project's test if you need current evidence.`
+    }
+    if (test.code === 0) {
+      return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
+    }
+    return `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
+  }
+  const last = state.lastCommand
+  if (!last) return null
+  const command = shownCommand(last.command)
+  if (last.disposition === 'rejected' || last.disposition === 'aborted') {
+    const how = last.disposition === 'rejected' ? 'rejected' : 'aborted'
+    return `${VERIFICATION_PREFIX}: the command "${command}" was ${how} and did not complete. This is not test evidence.`
+  }
+  return `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+}
+
+function shownExit(code: number): string {
+  return Number.isFinite(code) ? String(code) : 'unknown'
+}
+
+function shownCommand(command: string): string {
+  const flat = command.replace(/data:[^\s]+/gi, '[data]').replace(/\s+/g, ' ').trim().replaceAll('"', "'")
+  const shown = flat || '(empty command)'
+  const max = 120
+  return shown.length <= max ? shown : `${shown.slice(0, max)}…`
 }
 
 function positive(value: number | undefined): number | null {

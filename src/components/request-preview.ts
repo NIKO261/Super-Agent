@@ -3,6 +3,7 @@ import { turnToSend } from '../agent/images'
 import type { OaiMessage } from '../agent/openai'
 import { buildRequestPreview, contextNotes, previewSummary, type MentionFile, type RequestPreview } from '../agent/preview'
 import { userContent, wantsFrontend, type PromptMode } from '../agent/prompt'
+import type { VerificationState } from '../model/verification'
 import { resolveSubmit } from './slash'
 
 export type ComposePreview =
@@ -22,6 +23,8 @@ export function composePreview(input: {
   selection: { path: string; startLine: number; endLine: number; text: string } | null
   activePath: string | null
   mentions: readonly MentionFile[]
+  /** Same in-memory evidence the status bar is showing. */
+  verification?: VerificationState | null
 }): ComposePreview {
   const plan = resolveSubmit(input.draft)
   if (plan.type === 'help' || plan.type === 'new') return { kind: 'local' }
@@ -47,6 +50,7 @@ export function composePreview(input: {
       model: input.model,
       contextWindow: input.contextWindow,
       mode: resolved,
+      verification: input.verification,
     }),
   }
 }

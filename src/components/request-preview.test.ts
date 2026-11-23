@@ -110,4 +110,57 @@ describe('compose preview', () => {
     expect(preview.preview.kept.at(-1)?.label).toContain('现在')
     expect(preview.preview.estimatedTokens).toBe(preview.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
   })
+
+  it('includes current verification evidence in the estimate and leaves it out when there is none', () => {
+    const leak = 'LEAK data:image/png;base64,CCCC secret-output'
+    const verification = {
+      editEpoch: 2,
+      lastCommand: { command: 'npm test', code: 0, outputExcerpt: leak, at: 1, disposition: 'ran' as const },
+      lastTest: { command: 'npm test', code: 0, outputExcerpt: leak, at: 1, disposition: 'ran' as const, fresh: true },
+    }
+    const base = {
+      transcript: [] as { role: 'user'; content: string }[],
+      draft: '修一下',
+      images: [] as string[],
+      model: 'qwen2.5-coder:7b',
+      contextWindow: 32_768,
+      frontend: false,
+      selection: null,
+      activePath: null,
+      mentions: [],
+    }
+    const ready = composePreview({ ...base, verification })
+    const bare = composePreview(base)
+    const empty = composePreview({ ...base, verification: { editEpoch: 9, lastCommand: null, lastTest: null } })
+    expect(ready.kind).toBe('ready')
+    expect(bare.kind).toBe('ready')
+    expect(empty.kind).toBe('ready')
+    if (ready.kind !== 'ready' || bare.kind !== 'ready' || empty.kind !== 'ready') return
+    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '修一下'])
+    expect(ready.preview.estimatedTokens).toBeGreaterThan(bare.preview.estimatedTokens)
+    expect(ready.preview.estimatedTokens - bare.preview.estimatedTokens).toBe(ready.preview.kept[1]?.tokens)
+    expect(ready.preview.estimatedTokens).toBe(ready.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(empty.preview.estimatedTokens).toBe(bare.preview.estimatedTokens)
+    expect(empty.preview.kept.some((line) => line.label === '验证证据')).toBe(false)
+    expect(JSON.stringify(ready.preview)).not.toContain('base64')
+    expect(JSON.stringify(ready.preview)).not.toContain('secret-output')
+
+    const tight = composePreview({
+      ...base,
+      transcript: [{ role: 'user', content: '旧'.repeat(9000) }],
+      draft: '现在',
+      contextWindow: 4096,
+      verification,
+    })
+    expect(tight.kind).toBe('ready')
+    if (tight.kind !== 'ready') return
+    const labels = tight.preview.kept.map((line) => line.label)
+    expect(labels.indexOf('上下文说明')).toBeGreaterThanOrEqual(0)
+    expect(labels.indexOf('上下文说明')).toBeLessThan(labels.indexOf('验证证据'))
+    expect(tight.preview.kept.at(-1)?.label).toContain('现在')
+    expect(tight.preview.droppedMessages).toBeGreaterThan(0)
+    expect(tight.preview.estimatedTokens).toBe(tight.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(JSON.stringify(tight.preview)).not.toContain('base64')
+    expect(JSON.stringify(tight.preview)).not.toContain('旧'.repeat(40))
+  })
 })
