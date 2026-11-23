@@ -28,6 +28,8 @@ export type TurnResult = {
   content: string
   tools: ToolView[]
   edits: EditRecord[]
+  /** Chat completions attempted in this turn, including one that failed. */
+  requestsSent: number
   /** Set when the turn ended early. Edits already written are still listed above so they can be undone. */
   error?: unknown
   stopped?: 'aborted' | 'rounds' | 'budget'
@@ -48,18 +50,47 @@ export async function runTurn(options: {
   sessionTokens?: number
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
-  const transcript = pendingTranscript(options.transcript, options.user, options.images, options.settings.model)
-  const tools: ToolView[] = []
+  return resumeTurn({
+    settings: options.settings,
+    transcript: pendingTranscript(options.transcript, options.user, options.images, options.settings.model),
+    signal: options.signal,
+    io: options.io,
+    onUpdate: options.onUpdate,
+    mode,
+    sessionTokens: options.sessionTokens,
+  })
+}
+
+/**
+ * Send the next completion for a turn that already failed.
+ * `transcript` already has the user message and any tool calls that finished.
+ * Nothing here appends a user message, and tools passed in are not run again.
+ * `requestsSent` counts attempts already made in this user turn, including the failed one.
+ */
+export async function resumeTurn(options: {
+  settings: Settings
+  transcript: readonly OaiMessage[]
+  signal: AbortSignal
+  io: AxIo
+  onUpdate: (update: TurnUpdate) => void
+  mode: PromptMode
+  sessionTokens?: number
+  requestsSent?: number
+  content?: string
+  tools?: readonly ToolView[]
+}): Promise<TurnResult> {
+  const transcript = options.transcript.slice()
+  const tools: ToolView[] = (options.tools ?? []).map((tool) => ({ ...tool }))
   const edits: EditRecord[] = []
-  let content = ''
+  let content = options.content ?? ''
   let finished = false
-  let requestsSent = 0
+  let requestsSent = finiteTokens(options.requestsSent)
   let sessionTokens = finiteTokens(options.sessionTokens)
-  const result = (extra: Partial<TurnResult> = {}): TurnResult => ({ transcript, content, tools, edits, ...extra })
+  const result = (extra: Partial<TurnResult> = {}): TurnResult => ({ transcript, content, tools, edits, requestsSent, ...extra })
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
-      const payload = fittedPayload(transcript, mode, options.settings.contextWindow)
+      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow)
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,
@@ -75,6 +106,8 @@ export async function runTurn(options: {
         return result({ stopped: 'budget' })
       }
       const started = performance.now()
+      // Count the attempt before it returns so a failed call still uses up the turn's allowance.
+      requestsSent += 1
       const draft = await chat(options.settings, payload, options.signal, (text) => {
         content = text
         const seconds = (performance.now() - started) / 1000
@@ -82,7 +115,6 @@ export async function runTurn(options: {
         options.onUpdate({ content, tools: tools.slice(), liveRate })
       })
       content = draft.content
-      requestsSent += 1
       sessionTokens += draft.usage.promptTokens + draft.usage.completionTokens
       options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })
       if (draft.toolCalls.length === 0) {

@@ -1,5 +1,6 @@
 import type { ToolView } from '../agent/loop'
 import type { OaiMessage, Settings } from '../agent/openai'
+import type { PromptMode } from '../agent/prompt'
 import type { SessionUsage } from '../agent/usage'
 import type { TurnCheckpoint } from './turn-recovery'
 
@@ -18,6 +19,14 @@ export type UiMessage = {
   tools?: ToolView[]
   /** How many pictures went with this turn. The bytes live only in the live transcript. */
   images?: number
+  /** The last completion failed. Shown only while this bubble is still the latest turn. */
+  retryable?: boolean
+  /** Model error text on the bubble. It is not part of the transcript. */
+  failure?: string
+  /** Completions already attempted in this user turn, including the one that failed. */
+  requestsSent?: number
+  /** Prompt for this turn. A retry uses the same one. */
+  promptMode?: PromptMode
 }
 
 export type Session = {
