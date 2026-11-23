@@ -165,6 +165,37 @@ describe('agent loop', () => {
     }
   })
 
+  it('tells the model when earlier turns were omitted, and does not store that notice', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse([
+      sse({ choices: [{ delta: { content: '好' } }] }),
+      'data: [DONE]\n\n',
+    ]))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const result = await runTurn({
+        settings: { ...settings, contextWindow: 4096 },
+        transcript: [
+          { role: 'user', content: '旧'.repeat(8000) },
+          { role: 'assistant', content: '以前' },
+        ],
+        user: '现在',
+        signal: new AbortController().signal,
+        io: emptyIo,
+        onUpdate: () => undefined,
+      })
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { role: string; content: string | null }[] }
+      expect(body.messages[0]?.content).toBe(systemPrompt())
+      expect(body.messages[1]).toMatchObject({ role: 'system' })
+      expect(body.messages[1]?.content).toContain('Earlier conversation was omitted to fit the context window')
+      expect(body.messages[1]?.content).not.toContain('旧')
+      expect(result.transcript.some((message) => message.role === 'system')).toBe(false)
+      expect(JSON.stringify(result.transcript)).not.toContain('Earlier conversation was omitted')
+      expect(result.transcript.at(-1)).toMatchObject({ role: 'assistant', content: '好' })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('leaves image parts out for a model that does not accept them', async () => {
     const fetchMock = vi.fn().mockResolvedValue(streamResponse([
       sse({ choices: [{ delta: { content: '好' } }] }),
