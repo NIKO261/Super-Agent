@@ -18,7 +18,7 @@ export type PreviewLine = {
 }
 
 export type RequestPreview = {
-  /** Estimated tokens of the fitted payload, including the system prompt. */
+  /** Estimated tokens of the fitted payload, including the system prompt and any omission notice. */
   estimatedTokens: number
   contextWindow: number
   /** Earlier non-system messages removed so the prompt fits the context window. */
@@ -27,6 +27,8 @@ export type RequestPreview = {
   droppedTurns: number
   kept: PreviewLine[]
 }
+
+const OMISSION_PREFIX = 'Earlier conversation was omitted to fit the context window'
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -70,12 +72,18 @@ export function pendingTranscript(
   return [...transcript, { role: 'user', content: userContentParts(user, attached) }]
 }
 
-/** The payload `runTurn` passes to chat: system prompt, then fitMessages within promptBudget. */
+/**
+ * The payload `runTurn` sends. History is fitted to `promptBudget`.
+ * When that drops earlier turns, a system notice says so. The notice is rebuilt
+ * for this request only and is not written into the session transcript.
+ */
 export function fittedPayload(transcript: readonly OaiMessage[], mode: PromptMode, contextWindow?: number): OaiMessage[] {
-  return fitMessages(
-    [{ role: 'system', content: systemPrompt(mode) }, ...transcript],
-    promptBudget(contextWindow ?? 32_768),
-  )
+  const budget = promptBudget(contextWindow ?? 32_768)
+  const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
+  const fitted = fitMessages(full, budget)
+  const dropped = droppedCounts(full, fitted)
+  if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
+  return withOmissionNotice(full, fitted, budget)
 }
 
 export function roleLabel(role: string): string {
@@ -83,7 +91,9 @@ export function roleLabel(role: string): string {
 }
 
 export function messageLabel(message: OaiMessage): string {
-  if (message.role === 'system') return '系统提示'
+  if (message.role === 'system') {
+    return textOf(message.content).startsWith(OMISSION_PREFIX) ? '上下文说明' : '系统提示'
+  }
   const images = imageCount(message.content)
   if (message.role === 'tool') return clip(textOf(message.content)) || '工具结果'
   if (message.tool_calls?.length) {
@@ -131,6 +141,60 @@ export function previewSummary(preview: RequestPreview): string {
       ? `略过 ${preview.droppedMessages} 条更早的消息`
       : `略过 ${preview.droppedTurns} 轮、${preview.droppedMessages} 条更早的消息`
   return `估计 ${formatTokens(preview.estimatedTokens)} / 上下文 ${formatTokens(preview.contextWindow)} · ${dropped}`
+}
+
+/**
+ * The notice has to fit in the same prompt budget. If the first fit left too
+ * little slack, fit again with the notice reserved. The newest turn and image
+ * groups still stay; only older turns can leave. Counts are taken from the fit
+ * that is actually sent, so a second pass can name a few more dropped turns.
+ */
+function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number): OaiMessage[] {
+  let fitted = first
+  let notice = omissionNotice(droppedCounts(full, fitted))
+  let room = budget
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const cost = estimateMessages([notice])
+    if (estimateMessages(fitted) + cost <= budget) break
+    const next = Math.max(1, budget - cost)
+    if (next >= room) break
+    room = next
+    fitted = fitMessages(full, next)
+    const dropped = droppedCounts(full, fitted)
+    if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
+    notice = omissionNotice(dropped)
+  }
+  return placeNotice(fitted, notice)
+}
+
+function omissionNotice(dropped: { messages: number; turns: number }): OaiMessage {
+  const counts = [
+    dropped.turns > 0 ? counted(dropped.turns, 'turn') : '',
+    dropped.messages > 0 ? counted(dropped.messages, 'message') : '',
+  ].filter(Boolean).join(', ')
+  return {
+    role: 'system',
+    content: `${OMISSION_PREFIX}: ${counts}. You do not have that earlier history. Do not assume what you said or did. Re-read files or ask if you need it. The latest user message and the messages that remain are what you have.`,
+  }
+}
+
+function counted(count: number, word: string): string {
+  return `${count} ${word}${count === 1 ? '' : 's'}`
+}
+
+function droppedCounts(before: readonly OaiMessage[], after: readonly OaiMessage[]): { messages: number; turns: number } {
+  const earlier = before.filter((message) => message.role !== 'system')
+  const kept = after.filter((message) => message.role !== 'system')
+  return {
+    messages: earlier.length - kept.length,
+    turns: countTurns(earlier) - countTurns(kept),
+  }
+}
+
+function placeNotice(fitted: readonly OaiMessage[], notice: OaiMessage): OaiMessage[] {
+  const prompt = fitted[0]
+  if (!prompt || prompt.role !== 'system') return [notice, ...fitted]
+  return [prompt, notice, ...fitted.slice(1)]
 }
 
 function positive(value: number | undefined): number | null {
