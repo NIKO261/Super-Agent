@@ -247,7 +247,7 @@ export function AgentPanel({ width }: { width: number }) {
         </select>
         <span className="spacer" />
         {undoable && !running && (
-          <Button size="sm" variant="ghost" title="把这一轮的对话和 Agent 改过的文件回到发送前。没保存的编辑器内容会留着。" onClick={() => void useIde.getState().undoAgent()}>恢复</Button>
+          <Button size="sm" variant="ghost" title="把这一轮的对话、用量和 Agent 改过的文件回到发送前。没保存的编辑器内容会留着。" onClick={() => void useIde.getState().undoAgent()}>恢复</Button>
         )}
         <Button size="sm" variant="ghost" onClick={() => useIde.getState().newSession()}>新对话</Button>
         {session && sessions.length > 1 && (

@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest'
+import { emptyUsage } from '../agent/usage'
 import type { EditRecord } from '../ax/run'
 import {
+  alignRestoredCheckpoints,
   describeRecovery,
   editsNotBlocked,
+  fileRestoreAllowed,
   latestForSession,
+  meterDropped,
   pathsBlockedByLaterTurns,
   planFileRecovery,
+  restoredSessionUsage,
+  sameCheckpointProject,
   scriptUsesShell,
+  snapshotUsage,
+  workspaceStorageKey,
   type TurnCheckpoint,
 } from './turn-recovery'
 
@@ -22,6 +30,7 @@ function checkpoint(sessionId: string, edits: EditRecord[]): TurnCheckpoint {
     hadImages: false,
     shell: false,
     edits,
+    usage: { ...emptyUsage },
   }
 }
 
@@ -150,7 +159,7 @@ describe('later turns and shell commands', () => {
 })
 
 describe('recovery status', () => {
-  const base = { restoredFiles: false, kept: [], left: [], unread: [], failed: [], shell: false, projectChanged: false, hadImages: false }
+  const base = { restoredFiles: false, kept: [], left: [], unread: [], failed: [], shell: false, projectChanged: false, hadImages: false, usageRewound: false }
 
   it('describes a conversation-only recovery', () => {
     expect(describeRecovery(base)).toBe('已回到发送前。这一轮的对话已经拿掉。')
@@ -166,5 +175,81 @@ describe('recovery status', () => {
       '已回到发送前。对话已经拿掉。a.js 后来改过，没有覆盖。b.js 没能读到，没有覆盖。',
     )
     expect(describeRecovery({ ...base, failed: ['a.js'] })).toBe('已回到发送前。对话已经拿掉，但 a.js 没能恢复。')
+    expect(describeRecovery({ ...base, usageRewound: true })).toBe('已回到发送前。这一轮的对话已经拿掉。这一轮的估计 token 已从用量里拿掉。')
+  })
+})
+
+describe('usage snapshot', () => {
+  it('copies the meter from before the turn and does not share the object', () => {
+    const live = { ...emptyUsage, promptTokens: 12, completionTokens: 3, cachedTokens: 1, cachePromptTokens: 4, tokensPerSecond: 8, lastPromptTokens: 12 }
+    const shot = snapshotUsage(live)
+    live.promptTokens = 99
+    expect(shot).toEqual({ ...emptyUsage, promptTokens: 12, completionTokens: 3, cachedTokens: 1, cachePromptTokens: 4, tokensPerSecond: 8, lastPromptTokens: 12 })
+    expect(shot).not.toBe(live)
+    expect(restoredSessionUsage(shot)).toEqual(shot)
+    expect(restoredSessionUsage(shot)).not.toBe(shot)
+  })
+
+  it('restores an empty meter when the session had no usage', () => {
+    expect(snapshotUsage(undefined)).toEqual(emptyUsage)
+    expect(restoredSessionUsage(undefined)).toEqual(emptyUsage)
+    expect(restoredSessionUsage(null)).toEqual(emptyUsage)
+    expect(snapshotUsage({ promptTokens: Number.NaN, completionTokens: -4, cachedTokens: 2, cachePromptTokens: 0, tokensPerSecond: 0, lastPromptTokens: 1 })).toEqual({
+      ...emptyUsage,
+      cachedTokens: 2,
+      lastPromptTokens: 1,
+    })
+  })
+
+  it('reports a rewind only when the restored meter is lower', () => {
+    const before = { ...emptyUsage, promptTokens: 40, completionTokens: 10 }
+    const restored = snapshotUsage({ ...emptyUsage, promptTokens: 12, completionTokens: 3 })
+    expect(meterDropped(before, restored)).toBe(true)
+    expect(meterDropped(restored, restored)).toBe(false)
+    expect(meterDropped(undefined, snapshotUsage(undefined))).toBe(false)
+  })
+})
+
+describe('workspace key and epoch', () => {
+  it('treats a Windows path and its slash form as the same folder', () => {
+    expect(workspaceStorageKey('C:\\Work\\App\\')).toBe('folder:c:/work/app')
+    expect(workspaceStorageKey('c:/Work/App')).toBe(workspaceStorageKey('C:\\Work\\App\\'))
+    expect(workspaceStorageKey(null)).toBe('memory')
+    expect(workspaceStorageKey('   ')).toBe('memory')
+  })
+
+  it('remaps a matching workspace onto the new epoch and leaves a different folder alone', () => {
+    const same = checkpoint('s', [write('a.js', 'v0', 'v1')])
+    same.workspaceEpoch = 9
+    same.workspaceKey = workspaceStorageKey('C:\\Work\\App')
+    const openKey = workspaceStorageKey('c:/work/app')
+    const aligned = alignRestoredCheckpoints([same], 'folder:c:/work/app', openKey, 1)
+    const alignedTurn = aligned[0]
+    expect(alignedTurn?.workspaceEpoch).toBe(1)
+    expect(alignedTurn?.workspaceKey).toBe(openKey)
+    expect(alignedTurn && fileRestoreAllowed(alignedTurn, { epoch: 1, key: openKey })).toBe(true)
+    expect(same.workspaceEpoch).toBe(9)
+
+    const other = alignRestoredCheckpoints([same], 'folder:c:/work/app', workspaceStorageKey('D:\\Else'), 1)
+    const otherTurn = other[0]
+    expect(otherTurn?.workspaceEpoch).toBe(9)
+    expect(otherTurn && fileRestoreAllowed(otherTurn, { epoch: 1, key: workspaceStorageKey('D:\\Else') })).toBe(false)
+    expect(fileRestoreAllowed({ workspaceEpoch: 9, workspaceKey: openKey }, { epoch: 1, key: openKey })).toBe(true)
+    expect(fileRestoreAllowed({ workspaceEpoch: 1 }, { epoch: 1, key: 'memory' })).toBe(true)
+    expect(fileRestoreAllowed({ workspaceEpoch: 9 }, { epoch: 1, key: 'memory' })).toBe(false)
+  })
+
+  it('keeps later turns in the same project blocking paths, even when only the key matches', () => {
+    const older = checkpoint('a', [write('a.js', 'v0', 'v1')])
+    const newer = checkpoint('b', [write('a.js', 'v1', 'v2')])
+    older.workspaceKey = 'memory'
+    newer.workspaceKey = 'memory'
+    newer.workspaceEpoch = 3
+    expect(sameCheckpointProject(older, newer)).toBe(true)
+    newer.workspaceKey = workspaceStorageKey('D:\\Else')
+    expect(sameCheckpointProject(older, newer)).toBe(false)
+    const unkeyed = checkpoint('c', [])
+    unkeyed.workspaceEpoch = older.workspaceEpoch
+    expect(sameCheckpointProject(older, unkeyed)).toBe(true)
   })
 })

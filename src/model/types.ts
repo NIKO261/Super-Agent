@@ -1,6 +1,7 @@
 import type { ToolView } from '../agent/loop'
 import type { OaiMessage, Settings } from '../agent/openai'
 import type { SessionUsage } from '../agent/usage'
+import type { TurnCheckpoint } from './turn-recovery'
 
 export type IdeSettings = Settings & {
   autoApply: boolean
@@ -87,4 +88,11 @@ export type Persisted = {
   agentOpen: boolean
   terminalOpen: boolean
   wrap: boolean
+  /**
+   * Recoverable turns. Missing on older saves, which means none.
+   * `recoveryDraft` is not stored; the prompt stays on the checkpoint until undo.
+   */
+  undo?: TurnCheckpoint[]
+  /** Project id at save time. A matching key is the same workspace after restart. */
+  workspaceKey?: string
 }

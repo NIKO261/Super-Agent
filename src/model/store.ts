@@ -21,17 +21,25 @@ import { closeGuardDecision, deleteGuardDecision, type LeaveChoice, type LeaveRe
 import { sampleFiles } from '../workspace/sample'
 import type { DirEntry, Workspace } from '../workspace/types'
 import { dirsToRefresh, reconcileBuffer, type DiskChoice } from './disk-sync'
-import { loadPersisted, savePersisted } from './persist'
+import { loadPersisted, prepareUndoForDisk, readPersistedUndo, savePersisted } from './persist'
 import { emptyUsage, mergeUsage, type TokenUsage } from '../agent/usage'
 import type { BufferState, IdeSettings, PendingCommand, Persisted, ReviewState, SelectionState, Session, TreeComposer, UiMessage } from './types'
 import {
+  alignRestoredCheckpoints,
   describeRecovery,
   editPaths,
   editsNotBlocked,
+  fileRestoreAllowed,
   latestForSession,
+  MEMORY_WORKSPACE_KEY,
+  meterDropped,
   pathsBlockedByLaterTurns,
+  sameCheckpointProject,
   planFileRecovery,
+  restoredSessionUsage,
+  snapshotUsage,
   turnUsedShell,
+  workspaceStorageKey,
   type DiskText,
   type RecoveryAction,
   type TurnCheckpoint,
@@ -629,8 +637,17 @@ function writePersist() {
       agentOpen: state.agentOpen,
       terminalOpen: state.terminalOpen,
       wrap: state.wrap,
+      undo: prepareUndoForDisk(state.undo),
+      workspaceKey: currentWorkspaceKey(),
     }
   savePersisted(data)
+}
+
+/** Desktop folders keep their path. The in-memory workspace has one stable marker. */
+function currentWorkspaceKey(): string {
+  const workspace = currentWorkspace()
+  if (workspace instanceof DesktopWorkspace) return workspaceStorageKey(workspace.root)
+  return MEMORY_WORKSPACE_KEY
 }
 
 /** Ancestor directories to expand so `path` is visible. A directory includes itself. Root is always included so its listing exists. */
@@ -765,7 +782,17 @@ export const useIde = create<IdeState>((set, get) => ({
       }))
       if (restored.missing.length) get().setStatus(`未恢复 ${restored.missing.join('、')}，文件已经不在`)
     }
-    set((state) => ({ workspaceEpoch: state.workspaceEpoch + 1, verification: clearEvidence() }))
+    const sessionIds = new Set(sessions.map((item) => item.id))
+    set((state) => {
+      const workspaceEpoch = state.workspaceEpoch + 1
+      const undo = alignRestoredCheckpoints(readPersistedUndo(saved), saved?.workspaceKey, currentWorkspaceKey(), workspaceEpoch)
+        .filter((item) => sessionIds.has(item.sessionId))
+      return {
+        workspaceEpoch,
+        verification: clearEvidence(),
+        undo,
+      }
+    })
     bindUnloadPersist()
     flushPersist()
   },
@@ -975,8 +1002,8 @@ export const useIde = create<IdeState>((set, get) => ({
       const sessionId = get().activeSessionId
       const session = get().sessions.find((item) => item.id === sessionId)
       const transcript = session?.transcript ?? []
-      const usage = session?.usage ?? emptyUsage
-      const sessionTokens = usage.promptTokens + usage.completionTokens
+      const usageAtSend = snapshotUsage(session?.usage)
+      const sessionTokens = usageAtSend.promptTokens + usageAtSend.completionTokens
       const limits = { maxRequests: get().settings.maxRequests, maxSessionTokens: get().settings.maxSessionTokens }
       const preview = buildRequestPreview({
         transcript,
@@ -999,6 +1026,7 @@ export const useIde = create<IdeState>((set, get) => ({
       const priorMessages = [...(session?.messages ?? [])]
       const priorTranscript = [...transcript]
       const workspaceEpoch = get().workspaceEpoch
+      const workspaceKey = currentWorkspaceKey()
       set({ recoveryDraft: null })
       const userMessage: UiMessage = {
         id: crypto.randomUUID(),
@@ -1068,12 +1096,14 @@ export const useIde = create<IdeState>((set, get) => ({
           rememberTurn({
             sessionId,
             workspaceEpoch,
+            workspaceKey,
             messages: priorMessages,
             transcript: priorTranscript,
             prompt: trimmed,
             hadImages: sendImages.length > 0,
             shell: result ? turnUsedShell(result.tools) : false,
             edits: result?.edits ? [...result.edits] : [],
+            usage: usageAtSend,
           })
           if (inflight === controller) inflight = null
           set({ running: false })
@@ -1123,10 +1153,12 @@ export const useIde = create<IdeState>((set, get) => ({
     const unread: string[] = []
     const failed: string[] = []
     let restoredFiles = false
-    const projectChanged = checkpoint.workspaceEpoch !== get().workspaceEpoch
+    const restoredUsage = restoredSessionUsage(checkpoint.usage)
+    const usageRewound = meterDropped(session.usage, restoredUsage)
+    const projectChanged = !fileRestoreAllowed(checkpoint, { epoch: get().workspaceEpoch, key: currentWorkspaceKey() })
     try {
       if (!projectChanged && checkpoint.edits.length) {
-        const later = laterTurns.filter((item) => item.workspaceEpoch === checkpoint.workspaceEpoch)
+        const later = laterTurns.filter((item) => sameCheckpointProject(item, checkpoint))
         const blocked = pathsBlockedByLaterTurns(later)
         const split = editsNotBlocked(checkpoint.edits, blocked)
         left.push(...split.left)
@@ -1158,6 +1190,7 @@ export const useIde = create<IdeState>((set, get) => ({
         transcript: checkpoint.transcript,
         title: checkpoint.messages.length === 0 ? '新对话' : item.title,
         updatedAt: Date.now(),
+        usage: restoredUsage,
       }))
       const token = ++recoveryToken
       set({
@@ -1173,6 +1206,7 @@ export const useIde = create<IdeState>((set, get) => ({
         shell: checkpoint.shell,
         projectChanged,
         hadImages: checkpoint.hadImages,
+        usageRewound,
       }))
       schedulePersist()
     }
