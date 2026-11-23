@@ -1,4 +1,5 @@
 import type { OaiMessage } from '../agent/openai'
+import { emptyUsage, type SessionUsage } from '../agent/usage'
 import { parseAx } from '../ax/parse'
 import type { EditRecord } from '../ax/run'
 import type { BufferState, UiMessage } from './types'
@@ -8,13 +9,25 @@ import type { BufferState, UiMessage } from './types'
  * The conversation returns to the moment before that send, and files the agent
  * wrote go back when they still hold the agent's bytes.
  * Open editor text that is not the agent's result is left as the user has it.
- * Shell commands are not reversed. Checkpoints are not persisted.
+ * Shell commands are not reversed. The session meter returns to the snapshot
+ * taken before that turn's tokens were merged.
+ * Checkpoints are saved with the workspace. After a restart, file restore follows
+ * a stable workspace key; a matching key is the same project even when the
+ * process epoch has moved. Image bytes are not put back into the compose box.
  */
+
+/** Browser preview, and any workspace that is not a desktop folder. */
+export const MEMORY_WORKSPACE_KEY = 'memory'
 
 export type TurnCheckpoint = {
   sessionId: string
   /** Workspace generation when the turn started. File restore is refused after a switch. */
   workspaceEpoch: number
+  /**
+   * Stable project id captured at send. When set, file restore follows this
+   * instead of a process epoch that a restart will not repeat.
+   */
+  workspaceKey?: string
   messages: UiMessage[]
   transcript: OaiMessage[]
   /** User text for this turn. Offered back into the compose box, never sent on its own. */
@@ -24,6 +37,92 @@ export type TurnCheckpoint = {
   /** A ps command ran. Those effects are outside the edit list. */
   shell: boolean
   edits: EditRecord[]
+  /** Session meter before this turn's tokens were merged. */
+  usage: SessionUsage
+}
+
+/**
+ * Same folder after a restart, including Windows paths that flip between
+ * backslashes and slashes. An empty folder is the in-memory workspace.
+ */
+export function workspaceStorageKey(folder: string | null | undefined): string {
+  const trimmed = folder?.trim() ?? ''
+  if (!trimmed) return MEMORY_WORKSPACE_KEY
+  let path = trimmed.replaceAll('\\', '/')
+  if (path.length > 1) path = path.replace(/\/+$/, '')
+  return `folder:${path.toLowerCase()}`
+}
+
+/** A copy of the meter. Missing or invalid numbers become zero. The input is not mutated. */
+export function snapshotUsage(usage: Partial<SessionUsage> | null | undefined): SessionUsage {
+  return {
+    promptTokens: finiteUsage(usage?.promptTokens),
+    completionTokens: finiteUsage(usage?.completionTokens),
+    cachedTokens: finiteUsage(usage?.cachedTokens),
+    cachePromptTokens: finiteUsage(usage?.cachePromptTokens),
+    tokensPerSecond: finiteUsage(usage?.tokensPerSecond),
+    lastPromptTokens: finiteUsage(usage?.lastPromptTokens),
+  }
+}
+
+/** Meter to write back. No snapshot means the session had nothing counted yet. */
+export function restoredSessionUsage(usage: Partial<SessionUsage> | null | undefined): SessionUsage {
+  if (!usage) return snapshotUsage(emptyUsage)
+  return snapshotUsage(usage)
+}
+
+/** True when putting the snapshot back takes tokens off the meter. */
+export function meterDropped(current: Partial<SessionUsage> | null | undefined, restored: SessionUsage): boolean {
+  const before = finiteUsage(current?.promptTokens) + finiteUsage(current?.completionTokens)
+  const after = restored.promptTokens + restored.completionTokens
+  return after < before
+}
+
+export type OpenWorkspace = { epoch: number; key: string }
+
+/**
+ * File restore is allowed for the same project.
+ * A stored workspace key wins over the epoch, so a restart can remap the epoch
+ * and still restore. Checkpoints saved before keys existed still use the epoch.
+ */
+export function fileRestoreAllowed(
+  checkpoint: Pick<TurnCheckpoint, 'workspaceEpoch' | 'workspaceKey'>,
+  open: OpenWorkspace,
+): boolean {
+  if (checkpoint.workspaceKey) return checkpoint.workspaceKey === open.key
+  return checkpoint.workspaceEpoch === open.epoch
+}
+
+/** Later turns in another project must not block paths, and later turns in this one must. */
+export function sameCheckpointProject(
+  left: Pick<TurnCheckpoint, 'workspaceEpoch' | 'workspaceKey'>,
+  right: Pick<TurnCheckpoint, 'workspaceEpoch' | 'workspaceKey'>,
+): boolean {
+  if (left.workspaceKey && right.workspaceKey) return left.workspaceKey === right.workspaceKey
+  return left.workspaceEpoch === right.workspaceEpoch
+}
+
+/**
+ * When the saved project is the one just opened, stamp the new epoch so later
+ * turns still line up. A different folder keeps its old epoch and will not restore files.
+ */
+export function alignRestoredCheckpoints(
+  stack: readonly TurnCheckpoint[],
+  savedKey: string | undefined,
+  openKey: string,
+  openEpoch: number,
+): TurnCheckpoint[] {
+  return stack.map((item) => {
+    const key = item.workspaceKey || savedKey
+    if (!key || key !== openKey) return item
+    if (item.workspaceEpoch === openEpoch && item.workspaceKey === openKey) return item
+    return { ...item, workspaceEpoch: openEpoch, workspaceKey: openKey }
+  })
+}
+
+function finiteUsage(value: unknown): number {
+  const number = typeof value === 'number' && Number.isFinite(value) ? value : 0
+  return number > 0 ? number : 0
 }
 
 export type DiskText = string | 'missing' | 'unreadable'
@@ -276,6 +375,8 @@ export type RecoveryReport = {
   shell: boolean
   projectChanged: boolean
   hadImages: boolean
+  /** The undone turn's estimated tokens were taken off the session meter. */
+  usageRewound: boolean
 }
 
 export function describeRecovery(report: RecoveryReport): string {
@@ -294,5 +395,6 @@ export function describeRecovery(report: RecoveryReport): string {
   if (report.kept.length) extra.push(`${report.kept.join('、')} 里没保存的内容还在`)
   if (report.shell) extra.push('终端命令改过的地方没有撤回')
   if (report.hadImages) extra.push('附图没有放回')
+  if (report.usageRewound) extra.push('这一轮的估计 token 已从用量里拿掉')
   return [`已回到发送前。${body}`, ...extra].join('。') + '。'
 }
