@@ -9,7 +9,7 @@ import { sampleFiles } from '../workspace/sample'
 import { AX_HELP } from './help'
 import { completeLine } from './complete'
 import { runAx } from './run'
-import { AX_LIMITS } from './text'
+import { AX_LIMITS, clipBlock } from './text'
 
 const exec = promisify(execFile)
 
@@ -181,6 +181,46 @@ describe('ax', () => {
     expect(result.ok).toBe(true)
     expect(result.output).toBe('ok src/duration.js')
     expect(await passes(workspace.snapshot())).toBe(true)
+  })
+
+  it('returns a ps log that fits, with the same newline folding', async () => {
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 0, output: 'built\r\n' }),
+    }
+    const result = await runAx('ps npm test', hooked)
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe('built')
+  })
+
+  it('reports a failed ps with no output as just the exit code', async () => {
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 1, output: '\r\n' }),
+    }
+    const result = await runAx('ps npm test', hooked)
+    expect(result.ok).toBe(false)
+    expect(result.output).toBe('! exit 1')
+  })
+
+  it('keeps the end of a failed ps log and still reports the exit code', async () => {
+    const lines = Array.from({ length: 90 }, (_, index) => (index === 89 ? 'FAIL 1' : `L${index}`))
+    const output = lines.join('\n')
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 2, output }),
+    }
+    const clipped = clipBlock(output, AX_LIMITS.psLines, AX_LIMITS.psChars)
+    const result = await runAx('ps npm test', hooked)
+    expect(clipped.startsWith('L0\n')).toBe(true)
+    expect(clipped.endsWith('FAIL 1')).toBe(true)
+    expect(clipped).toContain('# +')
+    expect(clipped).not.toContain('# +truncated')
+    expect(result.ok).toBe(false)
+    expect(result.output).toBe(`! ${clipped}\nexit 2`)
   })
 
   it('aborts an in-flight ps and does not run the rest of the script', async () => {
