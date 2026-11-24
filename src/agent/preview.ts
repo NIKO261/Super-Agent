@@ -1,4 +1,4 @@
-import { splitLines } from '../ax/text'
+import { clipLine, splitLines } from '../ax/text'
 import type { VerificationState } from '../model/verification'
 import { supportsVision } from './catalog'
 import { userContentParts } from './images'
@@ -51,6 +51,9 @@ const ROLE_LABEL: Record<string, string> = {
   tool: '工具',
 }
 
+/** @ files at or under this many lines are inlined whole. Longer files keep a head and a tail of this many lines. */
+export const MENTION_INLINE_LINES = 80
+
 /** Same notes `send` attaches: selection or the active path, then each @ file. */
 export function contextNotes(input: {
   selection: { path: string; startLine: number; endLine: number; text: string } | null
@@ -65,14 +68,35 @@ export function contextNotes(input: {
     notes.push(`file ${input.activePath}`)
   }
   for (const mention of input.mentions) {
-    if (mention.content == null) {
-      notes.push(`missing ${mention.path}`)
-      continue
-    }
-    const lines = splitLines(mention.content)
-    notes.push(lines.length <= 80 ? `file ${mention.path}\n${mention.content}` : `file ${mention.path} ${lines.length}L`)
+    notes.push(mention.content == null ? `missing ${mention.path}` : mentionFileNote(mention.path, mention.content))
   }
   return notes
+}
+
+/**
+ * A short file is inlined as-is, with no line numbers. A longer file is a head
+ * and a tail for this request only (`file path 1:40,51:90/90`, then `12|text`).
+ * The tail takes the extra line when `maxLines` is odd, same as `cat` / `clipBlock`.
+ * `# +N` is the lines between the spans. This does not write the file.
+ */
+export function mentionFileNote(path: string, content: string, maxLines = MENTION_INLINE_LINES): string {
+  const lines = splitLines(content)
+  if (lines.length <= maxLines) return `file ${path}\n${content}`
+  const from = 1
+  const last = lines.length
+  const tailCount = Math.ceil(maxLines / 2)
+  const headCount = maxLines - tailCount
+  const headEnd = from + headCount - 1
+  const tailStart = last - tailCount + 1
+  const header = `file ${path} ${from}:${headEnd},${tailStart}:${last}/${last}`
+  return `${header}\n${numberedMentionLines(lines, from, headEnd)}\n# +${tailStart - headEnd - 1}\n${numberedMentionLines(lines, tailStart, last)}`
+}
+
+function numberedMentionLines(lines: string[], start: number, end: number): string {
+  return lines
+    .slice(start - 1, end)
+    .map((line, index) => `${start + index}|${clipLine(line)}`)
+    .join('\n')
 }
 
 /** Transcript plus the pending user turn, before context fitting. */

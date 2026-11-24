@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { emptyVerification, type CommandDisposition, type VerificationState } from '../model/verification'
 import type { OaiMessage } from './openai'
-import { systemPrompt } from './prompt'
+import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
+import { systemPrompt, userContent } from './prompt'
 import { estimateMessages, fitMessages, promptBudget } from './usage'
-import { TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, messageLabel, pendingTranscript, previewSummary } from './preview'
+import { MENTION_INLINE_LINES, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
 
@@ -133,7 +134,8 @@ describe('request preview', () => {
     expect(notes[1]).toBe('file src/b.js\none\n')
     expect(notes[2]).toBe('missing src/gone.js')
     const long = 'x\n'.repeat(90)
-    expect(contextNotes({ selection: null, activePath: null, mentions: [{ path: 'big.js', content: long }] })[0]).toBe('file big.js 90L')
+    expect(contextNotes({ selection: null, activePath: null, mentions: [{ path: 'big.js', content: long }] })[0])
+      .toBe(mentionExcerpt('big.js', 90, () => 'x', 40, 51))
     const labeled = messageLabel({
       role: 'user',
       content: [{ type: 'text', text: `看 ${image}` }, { type: 'image_url', image_url: { url: image } }],
@@ -845,6 +847,144 @@ describe('request preview', () => {
   })
 })
 
+describe('mention excerpts', () => {
+  it('inlines a short file unchanged, including CRLF and a file of exactly 80 lines', () => {
+    expect(MENTION_INLINE_LINES).toBe(80)
+    const crlf = 'one\r\ntwo\r\n'
+    expect(splitLines(crlf)).toEqual(['one', 'two'])
+    const notes = contextNotes({
+      selection: { path: 's.js', startLine: 1, endLine: 2, text: 'keep\nme' },
+      activePath: 'other.js',
+      mentions: [
+        { path: 'short.js', content: crlf },
+        { path: 'gone.js', content: null },
+      ],
+    })
+    expect(notes[0]).toBe('sel s.js:1-2\nkeep\nme')
+    expect(notes[1]).toBe(`file short.js\n${crlf}`)
+    expect(notes[1]).not.toContain('|')
+    expect(notes[2]).toBe('missing gone.js')
+    expect(notes.some((note) => note.startsWith('file other.js'))).toBe(false)
+    expect(contextNotes({ selection: null, activePath: 'only.js', mentions: [] })).toEqual(['file only.js'])
+    const eighty = fileOf(80)
+    const exact = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'fit.js', content: eighty }] })[0]
+    expect(exact).toBe(`file fit.js\n${eighty}`)
+    expect(exact).not.toContain('1|')
+    const withNewline = `${eighty}\n`
+    expect(splitLines(withNewline)).toHaveLength(80)
+    expect(contextNotes({ selection: null, activePath: null, mentions: [{ path: 'fit.js', content: withNewline }] })[0])
+      .toBe(`file fit.js\n${withNewline}`)
+  })
+
+  it('keeps a head and a tail of an 81-line file, with one line between them', () => {
+    const content = fileOf(81)
+    const note = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'over.js', content }] })[0]
+    expect(note).toBe(mentionExcerpt('over.js', 81, (line) => `L${line}`, 40, 42))
+    expect(note).toContain('# +1')
+    expect(note).not.toContain('\n41|')
+  })
+
+  it('keeps both ends of a 90-line file', () => {
+    const content = fileOf(90)
+    const note = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'big.js', content }] })[0]
+    expect(note).toBe(mentionExcerpt('big.js', 90, (line) => `L${line}`, 40, 51))
+    expect(note).toContain('# +10')
+    expect(note).not.toContain('\n41|')
+    expect(note).not.toContain('\n50|')
+    expect(splitLines(note).filter((line) => /^\d+\|/.test(line))).toHaveLength(80)
+  })
+
+  it('gives the extra kept line to the tail when the cap is odd', () => {
+    const content = fileOf(9)
+    expect(mentionFileNote('odd.js', content, 5)).toBe([
+      'file odd.js 1:2,7:9/9',
+      '1|L1',
+      '2|L2',
+      '# +4',
+      '7|L7',
+      '8|L8',
+      '9|L9',
+    ].join('\n'))
+  })
+
+  it('numbers lines the same way splitLines does, including a blank line and a trailing newline', () => {
+    const lines = ['alpha', '', 'beta', ...Array.from({ length: 87 }, (_, index) => `L${index + 4}`)]
+    expect(lines).toHaveLength(90)
+    const content = `${lines.join('\n')}\n`
+    expect(content.split('\n')).toHaveLength(91)
+    expect(splitLines(content)).toEqual(lines)
+    const note = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'lines.js', content }] })[0]
+    expect(note).toBe(mentionExcerpt('lines.js', 90, (line) => lines[line - 1] ?? '', 40, 51))
+    expect(note).toContain('\n2|\n')
+    expect(note).not.toContain('\n91|')
+  })
+
+  it('clips a long line the same way cat does', () => {
+    const wide = 'w'.repeat(AX_LIMITS.line + 20)
+    const clipped = `${'w'.repeat(AX_LIMITS.line)}…`
+    expect(clipLine(wide)).toBe(clipped)
+    const content = fileOf(90, (line) => (line === 1 || line === 90 ? wide : `L${line}`))
+    const note = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'wide.js', content }] })[0]
+    expect(note).toBe(mentionExcerpt('wide.js', 90, (line) => (line === 1 || line === 90 ? clipped : `L${line}`), 40, 51))
+    expect(note).not.toContain(wide)
+    expect(note).not.toContain('w'.repeat(AX_LIMITS.line + 1))
+  })
+
+  it('counts a CRLF file with the same split as an LF file', () => {
+    const lines = Array.from({ length: 90 }, (_, index) => `L${index + 1}`)
+    const lf = `${lines.join('\n')}\n`
+    const crlf = `${lines.join('\r\n')}\r\n`
+    expect(splitLines(crlf)).toEqual(splitLines(lf))
+    const note = (content: string) => contextNotes({
+      selection: null,
+      activePath: null,
+      mentions: [{ path: 'a.js', content }],
+    })[0]
+    expect(note(crlf)).toBe(note(lf))
+    expect(note(crlf)).toBe(mentionExcerpt('a.js', 90, (line) => `L${line}`, 40, 51))
+    expect(note(crlf)).not.toContain('\r')
+  })
+
+  it('leaves a missing mention as missing path', () => {
+    expect(contextNotes({
+      selection: null,
+      activePath: null,
+      mentions: [{ path: 'gone.js', content: null }],
+    })).toEqual(['missing gone.js'])
+  })
+
+  it('includes the excerpt in the request preview and the fitted payload', () => {
+    const content = Array.from({ length: 90 }, (_, index) => `line-${index + 1}-marker`).join('\n')
+    const notes = contextNotes({ selection: null, activePath: null, mentions: [{ path: 'big.js', content }] })
+    const user = userContent('看这个', notes)
+    const preview = buildRequestPreview({
+      transcript: [],
+      user,
+      model: 'test',
+      contextWindow: 32_768,
+    })
+    const pathOnly = buildRequestPreview({
+      transcript: [],
+      user: userContent('看这个', ['file big.js 90L']),
+      model: 'test',
+      contextWindow: 32_768,
+    })
+    expect(preview.estimatedTokens).toBeGreaterThan(pathOnly.estimatedTokens)
+    const payload = fittedPayload(pendingTranscript([], user, [], 'test'), 'default', 32_768)
+    expect(estimateMessages(payload)).toBe(preview.estimatedTokens)
+    const body = JSON.stringify(payload)
+    expect(body).toContain('file big.js 1:40,51:90/90')
+    expect(body).toContain('# +10')
+    expect(body).toContain('1|line-1-marker')
+    expect(body).toContain('40|line-40-marker')
+    expect(body).toContain('51|line-51-marker')
+    expect(body).toContain('90|line-90-marker')
+    expect(body).not.toContain('line-41-marker')
+    expect(body).not.toContain('line-50-marker')
+    expect(content).toBe(Array.from({ length: 90 }, (_, index) => `line-${index + 1}-marker`).join('\n'))
+  })
+})
+
 function userCosting(tokens: number): OaiMessage {
   return { role: 'user', content: 'a'.repeat((tokens - 4) * 4) }
 }
@@ -910,6 +1050,24 @@ function toolText(omitted: number): string {
 
 function overKeep(label: string): string {
   return `${label}${'Z'.repeat(TOOL_RESULT_KEEP_CHARS)}`
+}
+
+function fileOf(count: number, text: (line: number) => string = (line) => `L${line}`): string {
+  return Array.from({ length: count }, (_, index) => text(index + 1)).join('\n')
+}
+
+function mentionExcerpt(path: string, total: number, text: (line: number) => string, headEnd: number, tailStart: number): string {
+  const span = (start: number, end: number) => {
+    const lines: string[] = []
+    for (let line = start; line <= end; line += 1) lines.push(`${line}|${text(line)}`)
+    return lines.join('\n')
+  }
+  return [
+    `file ${path} 1:${headEnd},${tailStart}:${total}/${total}`,
+    span(1, headEnd),
+    `# +${tailStart - headEnd - 1}`,
+    span(tailStart, total),
+  ].join('\n')
 }
 
 function expectedExcerpt(text: string): string {
