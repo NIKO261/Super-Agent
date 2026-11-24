@@ -211,6 +211,114 @@ describe('ax', () => {
     expect(result.output).toContain('# skipped 1 large')
   })
 
+  it('prints a search that already fits, including exactly 40 hits', async () => {
+    expect(AX_LIMITS.rg).toBe(40)
+    const lines = Array.from({ length: 40 }, (_, index) => `hit ${index + 1}`)
+    const workspace = new MemoryWorkspace({ 'a.txt': `${lines.join('\n')}\nother\n` })
+    const before = workspace.snapshot()
+    const result = await runAx('rg hit', io(workspace))
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(searchHits('a.txt', 1, 40))
+    expect(result.output).not.toContain('# +')
+    expect(result.output).not.toContain('# none')
+    expect(workspace.snapshot()).toEqual(before)
+
+    const wide = `hit ${'w'.repeat(AX_LIMITS.line)}`
+    const clipped = await runAx('rg hit', io(new MemoryWorkspace({ 'w.txt': `${wide}\n` })))
+    expect(clipped.output).toBe(`w.txt:1:hit ${'w'.repeat(AX_LIMITS.line - 4)}…`)
+    expect(clipped.output).not.toContain('# +')
+  })
+
+  it('keeps the start and end when a search has more than 40 hits', async () => {
+    const a = Array.from({ length: 30 }, (_, index) => `hit ${index + 1}`)
+    const z = [...Array.from({ length: 10 }, (_, index) => `hit ${index + 31}`), 'hit FAIL last']
+    const workspace = new MemoryWorkspace({ 'a.txt': `${a.join('\n')}\n`, 'z.txt': `${z.join('\n')}\n` })
+    const before = workspace.snapshot()
+    const result = await runAx('rg hit', io(workspace))
+    const head = searchHits('a.txt', 1, 20)
+    const tail = [searchHits('a.txt', 22, 30), searchHits('z.txt', 1, 10, (line) => `hit ${line + 30}`), 'z.txt:11:hit FAIL last'].join('\n')
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`${head}\n# +1\n${tail}`)
+    expect(result.output).not.toContain('a.txt:21:')
+    expect(workspace.snapshot()).toEqual(before)
+
+    const more = new MemoryWorkspace({ 'b.txt': Array.from({ length: 45 }, (_, index) => `hit ${index + 1}`).join('\n') })
+    const omitted = await runAx('rg hit', io(more))
+    expect(omitted.output).toBe(`${searchHits('b.txt', 1, 20)}\n# +5\n${searchHits('b.txt', 26, 45)}`)
+    expect(omitted.output).not.toContain('b.txt:21:')
+    expect(omitted.output).not.toContain('b.txt:25:')
+  })
+
+  it('reports skipped large files after a capped search', async () => {
+    const lines = Array.from({ length: 41 }, (_, index) => `NEEDLE ${index + 1}`)
+    const workspace = new MemoryWorkspace({
+      'a.txt': `${lines.join('\n')}\n`,
+      'bin.txt': 'NEEDLE\0hidden',
+      'huge.txt': `${'y'.repeat(1_000_001)}NEEDLE`,
+    })
+    const before = workspace.snapshot()
+    const result = await runAx('rg NEEDLE', io(workspace))
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`${searchHits('a.txt', 1, 20, (line) => `NEEDLE ${line}`)}\n# +1\n${searchHits('a.txt', 22, 41, (line) => `NEEDLE ${line}`)}\n# skipped 1 large`)
+    expect(result.output).not.toContain('huge.txt')
+    expect(result.output).not.toContain('bin.txt')
+    expect(result.output.endsWith('# skipped 1 large')).toBe(true)
+    expect(workspace.snapshot()).toEqual(before)
+
+    const exact = new MemoryWorkspace({
+      'a.txt': Array.from({ length: 40 }, (_, index) => `NEEDLE ${index + 1}`).join('\n'),
+      'huge.txt': 'y'.repeat(1_000_001),
+    })
+    const fitted = await runAx('rg NEEDLE', io(exact))
+    expect(fitted.output).toBe(`${searchHits('a.txt', 1, 40, (line) => `NEEDLE ${line}`)}\n# skipped 1 large`)
+    expect(fitted.output).not.toContain('# +')
+  })
+
+  it('keeps glob, path, and no-hit searches unchanged', async () => {
+    const workspace = new MemoryWorkspace({
+      'notes.txt': 'nope\n',
+      'src/a.js': 'parseDuration\naxb\n',
+      'src/b.js': 'other\n',
+      'src/bin.js': 'parseDuration\0nope',
+      'tests/a.test.js': 'parseDuration\r\n',
+      't.txt': 'a.b\naxb\nhit hit\n',
+    })
+    const before = workspace.snapshot()
+    const globbed = await runAx('rg parseDuration **/*.js', io(workspace))
+    expect(globbed.ok).toBe(true)
+    expect(globbed.output).toBe('src/a.js:1:parseDuration\ntests/a.test.js:1:parseDuration')
+    expect(globbed.output).not.toContain('bin.js')
+    expect(globbed.output).not.toContain('# +')
+
+    const nested = await runAx('rg parseDuration src', io(workspace))
+    expect(nested.output).toBe('src/a.js:1:parseDuration')
+
+    const one = await runAx('rg parseDuration src/a.js', io(workspace))
+    expect(one.output).toBe('src/a.js:1:parseDuration')
+
+    const regex = await runAx('rg /^parse/ src/a.js', io(workspace))
+    expect(regex.output).toBe('src/a.js:1:parseDuration')
+
+    const literal = await runAx('rg a.b t.txt', io(workspace))
+    expect(literal.output).toBe('t.txt:1:a.b')
+
+    const sameLine = await runAx('rg hit t.txt', io(workspace))
+    expect(sameLine.output).toBe('t.txt:3:hit hit')
+
+    const none = await runAx('rg missing', io(workspace))
+    expect(none.ok).toBe(true)
+    expect(none.output).toBe('# none')
+
+    const absent = await runAx('rg hit missing-dir', io(workspace))
+    expect(absent.ok).toBe(false)
+    expect(absent.output).toBe('! not found missing-dir')
+    expect(workspace.snapshot()).toEqual(before)
+
+    const onlyLarge = new MemoryWorkspace({ 'huge.txt': 'y'.repeat(1_000_001) })
+    const skipped = await runAx('rg NEEDLE', io(onlyLarge))
+    expect(skipped.output).toBe('# none\n# skipped 1 large')
+  })
+
   it('caps a long read', async () => {
     expect(AX_LIMITS.cat).toBe(160)
     const wide = 'w'.repeat(AX_LIMITS.line + 20)
@@ -426,6 +534,12 @@ describe('complete', () => {
     expect(completeLine('cat src/', paths).matches.length).toBe(2)
   })
 })
+
+function searchHits(path: string, from: number, to: number, textAt: (line: number) => string = (line) => `hit ${line}`): string {
+  const rows: string[] = []
+  for (let line = from; line <= to; line += 1) rows.push(`${path}:${line}:${textAt(line)}`)
+  return rows.join('\n')
+}
 
 function fileOf(count: number): string {
   return `${Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')}\n`

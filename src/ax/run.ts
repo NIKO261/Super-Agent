@@ -347,8 +347,13 @@ async function rg(io: AxIo, cwd: string, pattern: string, regex: boolean, path?:
     throw new AxError('bad regex')
   }
   const files = await filesFor(io, cwd, path)
-  const hits: string[] = []
-  let hidden = 0
+  // Same split as cat / clipBlock: the tail takes the extra hit when the cap is odd. # +N is hits omitted between the two spans.
+  const cap = AX_LIMITS.rg
+  const tailCount = Math.ceil(cap / 2)
+  const headCount = cap - tailCount
+  const head: string[] = []
+  const tail: string[] = []
+  let total = 0
   let skipped = 0
   for (const file of files) {
     if (file.bytes > RG_MAX_BYTES) {
@@ -366,12 +371,19 @@ async function rg(io: AxIo, cwd: string, pattern: string, regex: boolean, path?:
     for (let index = 0; index < lines.length; index += 1) {
       source.lastIndex = 0
       if (!source.test(lines[index] ?? '')) continue
-      if (hits.length >= AX_LIMITS.rg) hidden += 1
-      else hits.push(`${file.path}:${index + 1}:${clipLine(lines[index] ?? '')}`)
+      total += 1
+      const hit = `${file.path}:${index + 1}:${clipLine(lines[index] ?? '')}`
+      if (head.length < headCount) head.push(hit)
+      else {
+        tail.push(hit)
+        if (tail.length > tailCount) tail.shift()
+      }
     }
   }
-  if (hits.length === 0) hits.push('# none')
-  if (hidden > 0) hits.push(`# +${hidden}`)
+  const hits: string[] = []
+  if (total === 0) hits.push('# none')
+  else if (total <= cap) hits.push(...head, ...tail)
+  else hits.push(...head, `# +${total - cap}`, ...tail)
   if (skipped > 0) hits.push(`# skipped ${skipped} large`)
   return hits.join('\n')
 }
