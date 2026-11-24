@@ -19,18 +19,30 @@ export type PreviewLine = {
 }
 
 export type RequestPreview = {
-  /** Estimated tokens of the fitted payload, including the system prompt and any omission or verification notice. */
+  /** Estimated tokens of the fitted payload, including the system prompt and any omission, truncation, or verification notice. */
   estimatedTokens: number
   contextWindow: number
   /** Earlier non-system messages removed so the prompt fits the context window. */
   droppedMessages: number
   /** Dropped groups. A tool call and its results count as one turn. */
   droppedTurns: number
+  /** Older tool results shortened for this request. 0 when the history already fit, or nothing was over the keep budget. */
+  shortenedToolResults: number
   kept: PreviewLine[]
 }
 
 const OMISSION_PREFIX = 'Earlier conversation was omitted to fit the context window'
+const TRUNCATION_PREFIX = 'Older tool results were truncated to fit the context window'
 const VERIFICATION_PREFIX = 'Current verification evidence'
+
+/**
+ * Characters of an older tool result kept when the unshortened fit would
+ * drop earlier turns. Split evenly into a head and a tail so a log header and
+ * a trailing summary can both survive. `# +N` is the number of characters
+ * left out between them (JavaScript `string.length`). This excerpt is rebuilt
+ * for the request only. It does not change Ax command caps.
+ */
+export const TOOL_RESULT_KEEP_CHARS = 1_600
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -76,10 +88,14 @@ export function pendingTranscript(
 
 /**
  * The payload `runTurn` sends. History is fitted to `promptBudget`.
- * When that drops earlier turns, a system notice says so. When this session has
- * last-test or last-command evidence, a separate system notice describes it.
- * Both notices are rebuilt for this request only and are not written into the
- * session transcript. The stable system prompt stays the first message.
+ * When that fit would drop earlier turns, older tool results are shortened
+ * first (head, `# +N`, tail) so more of the conversation can stay. Shortened
+ * text is a copy for this request only. When turns are still dropped, a system
+ * notice says so. When any older tool result was shortened, a system notice
+ * says those results are incomplete. When this session has last-test or
+ * last-command evidence, a separate system notice describes it. Notices are
+ * rebuilt for this request and are not written into the session transcript.
+ * The stable system prompt stays the first message.
  */
 export function fittedPayload(
   transcript: readonly OaiMessage[],
@@ -87,14 +103,43 @@ export function fittedPayload(
   contextWindow?: number,
   verification?: VerificationState | null,
 ): OaiMessage[] {
+  return fitForRequest(transcript, mode, contextWindow, verification).messages
+}
+
+function fitForRequest(
+  transcript: readonly OaiMessage[],
+  mode: PromptMode,
+  contextWindow: number | undefined,
+  verification: VerificationState | null | undefined,
+): { messages: OaiMessage[]; shortenedToolResults: number } {
   const budget = promptBudget(contextWindow ?? 32_768)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
-  const reserved = evidence ? estimateMessages([evidence]) : 0
-  const fitted = fitMessages(full, Math.max(1, budget - reserved))
+  const verificationCost = evidence ? estimateMessages([evidence]) : 0
+  const room = Math.max(1, budget - verificationCost)
+  const fitted = fitMessages(full, room)
   const dropped = droppedCounts(full, fitted)
-  const history = dropped.messages <= 0 && dropped.turns <= 0 ? fitted : withOmissionNotice(full, fitted, budget, reserved)
-  return evidence ? placeAfterLeadingSystems(history, evidence) : history
+  if (dropped.messages <= 0 && dropped.turns <= 0) {
+    return { messages: withEvidence(fitted, evidence), shortenedToolResults: 0 }
+  }
+
+  const shrunk = shrinkOlderToolResults(full)
+  if (shrunk.shortened === 0) {
+    const history = withOmissionNotice(full, fitted, budget, verificationCost)
+    return { messages: withEvidence(history, evidence), shortenedToolResults: 0 }
+  }
+
+  const truncation = truncationNotice()
+  const reserved = verificationCost + estimateMessages([truncation])
+  const shrunkFitted = fitMessages(shrunk.messages, Math.max(1, budget - reserved))
+  const shrunkDropped = droppedCounts(shrunk.messages, shrunkFitted)
+  const history = shrunkDropped.messages <= 0 && shrunkDropped.turns <= 0
+    ? shrunkFitted
+    : withOmissionNotice(shrunk.messages, shrunkFitted, budget, reserved)
+  return {
+    messages: withEvidence(placeAfterLeadingSystems(history, truncation), evidence),
+    shortenedToolResults: shrunk.shortened,
+  }
 }
 
 export function roleLabel(role: string): string {
@@ -105,6 +150,7 @@ export function messageLabel(message: OaiMessage): string {
   if (message.role === 'system') {
     const text = textOf(message.content)
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
+    if (text.startsWith(TRUNCATION_PREFIX)) return '工具节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     return '系统提示'
   }
@@ -134,7 +180,8 @@ export function buildRequestPreview(input: {
   const mode = input.mode ?? (wantsFrontend(input.user) ? 'frontend' : 'default')
   const contextWindow = positive(input.contextWindow) ?? 32_768
   const pending = pendingTranscript(input.transcript, input.user, input.images, input.model)
-  const payload = fittedPayload(pending, mode, contextWindow, input.verification)
+  const fitted = fitForRequest(pending, mode, contextWindow, input.verification)
+  const payload = fitted.messages
   const before = pending.filter((message) => message.role !== 'system')
   const after = payload.filter((message) => message.role !== 'system')
   return {
@@ -142,6 +189,7 @@ export function buildRequestPreview(input: {
     contextWindow,
     droppedMessages: before.length - after.length,
     droppedTurns: countTurns(before) - countTurns(after),
+    shortenedToolResults: fitted.shortenedToolResults,
     kept: payload.map((message) => ({
       role: message.role,
       label: messageLabel(message),
@@ -156,16 +204,19 @@ export function previewSummary(preview: RequestPreview): string {
     : preview.droppedTurns === preview.droppedMessages
       ? `略过 ${preview.droppedMessages} 条更早的消息`
       : `略过 ${preview.droppedTurns} 轮、${preview.droppedMessages} 条更早的消息`
-  return `估计 ${formatTokens(preview.estimatedTokens)} / 上下文 ${formatTokens(preview.contextWindow)} · ${dropped}`
+  const shortened = preview.shortenedToolResults > 0
+    ? ` · 缩短了 ${preview.shortenedToolResults} 条更早的工具结果`
+    : ''
+  return `估计 ${formatTokens(preview.estimatedTokens)} / 上下文 ${formatTokens(preview.contextWindow)} · ${dropped}${shortened}`
 }
 
 /**
- * The omission notice has to fit in the same prompt budget, alongside a
- * verification notice when `reserved` is that notice's token cost. If the
- * first fit left too little slack, fit again with both reserved. The newest
- * turn and image groups still stay; only older turns can leave. Counts are
- * taken from the fit that is actually sent, so a second pass can name a few
- * more dropped turns.
+ * The omission notice has to fit in the same prompt budget. `reserved` is the
+ * token cost of notices already set aside (verification, and truncation when
+ * older tool results were shortened). If the first fit left too little slack,
+ * fit again with that cost reserved. The newest turn and image groups still
+ * stay; only older turns can leave. Counts are taken from the fit that is
+ * actually sent, so a second pass can name a few more dropped turns.
  */
 function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number, reserved = 0): OaiMessage[] {
   let fitted = first
@@ -206,6 +257,90 @@ function droppedCounts(before: readonly OaiMessage[], after: readonly OaiMessage
   return {
     messages: earlier.length - kept.length,
     turns: countTurns(earlier) - countTurns(kept),
+  }
+}
+
+function withEvidence(history: OaiMessage[], evidence: OaiMessage | null): OaiMessage[] {
+  return evidence ? placeAfterLeadingSystems(history, evidence) : history
+}
+
+/**
+ * The most recent group that includes a tool result stays complete, including
+ * a mid-turn resume whose last messages are the tool call and its results.
+ * Older tool results are copied only when a head and tail are actually shorter.
+ */
+function shrinkOlderToolResults(messages: readonly OaiMessage[]): { messages: OaiMessage[]; shortened: number } {
+  const protectedTools = latestToolResults(messages)
+  let shortened = 0
+  const next = messages.map((message) => {
+    if (message.role !== 'tool' || protectedTools.has(message)) return message
+    const shrunk = shrinkToolMessage(message)
+    if (shrunk === message) return message
+    shortened += 1
+    return shrunk
+  })
+  return shortened === 0 ? { messages: messages as OaiMessage[], shortened: 0 } : { messages: next, shortened }
+}
+
+function latestToolResults(messages: readonly OaiMessage[]): Set<OaiMessage> {
+  const nonSystem = messages.filter((message) => message.role !== 'system')
+  let current: OaiMessage[] | null = null
+  for (let index = 0; index < nonSystem.length; index += 1) {
+    const message = nonSystem[index]
+    if (!message) continue
+    if (message.role === 'assistant' && message.tool_calls?.length) {
+      const group = [message]
+      while (nonSystem[index + 1]?.role === 'tool') {
+        index += 1
+        const tool = nonSystem[index]
+        if (tool) group.push(tool)
+      }
+      if (group.some((item) => item.role === 'tool')) current = group
+      continue
+    }
+    if (message.role === 'tool') current = [message]
+  }
+  const kept = new Set<OaiMessage>()
+  for (const message of current ?? []) {
+    if (message.role === 'tool') kept.add(message)
+  }
+  return kept
+}
+
+function shrinkToolMessage(message: OaiMessage): OaiMessage {
+  const content = message.content
+  if (typeof content === 'string') {
+    const next = shrinkToolText(content)
+    if (next === content) return message
+    return { ...message, content: next }
+  }
+  if (!Array.isArray(content)) return message
+  let changed = false
+  const parts = content.map((part) => {
+    if (part.type !== 'text') return part
+    const next = shrinkToolText(part.text)
+    if (next === part.text) return part
+    changed = true
+    return { ...part, text: next }
+  })
+  if (!changed) return message
+  return { ...message, content: parts }
+}
+
+function shrinkToolText(text: string): string {
+  if (text.length <= TOOL_RESULT_KEEP_CHARS) return text
+  const omitted = text.length - TOOL_RESULT_KEEP_CHARS
+  const marker = `\n# +${omitted}\n`
+  if (TOOL_RESULT_KEEP_CHARS + marker.length >= text.length) return text
+  const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
+  const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
+  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
+}
+
+function truncationNotice(): OaiMessage {
+  return {
+    role: 'system',
+    content: `${TRUNCATION_PREFIX}. They are incomplete. Do not treat them as the full output. Re-run the tool if you need the missing part.`,
   }
 }
 
