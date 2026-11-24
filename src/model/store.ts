@@ -178,6 +178,8 @@ const tabCloseInflight = new Set<string>()
 let batchTabsInflight = false
 /** One sidebar delete at a time. A second delete while the sheet is open must not delete or discard. */
 let deleteInflight = false
+/** Delete sheet opened by an agent or Ax mutation. Stop and a workspace switch cancel only that one. */
+let mutationLeave = false
 /** User saves in flight. Disk sync must not reload a buffer this write is about to mark. */
 let saveInflight = 0
 let saveGeneration = 0
@@ -205,14 +207,8 @@ export function workspaceIo(signal: AbortSignal): AxIo {
     listAll: () => workspace.listAll(),
     read: (path) => readLive(path),
     write: (path, content) => acceptWrite(path, content),
-    remove: (path) => removeThrough(path),
-    rename: async (from, to) => {
-      await workspace.rename(from, to)
-      noteVerificationEdit([from, to])
-      moveOpenFiles(from, to)
-      await useIde.getState().refreshDir(parentPath(from))
-      await useIde.getState().refreshDir(parentPath(to))
-    },
+    remove: (path) => acceptRemove(path),
+    rename: (from, to) => acceptRename(workspace, from, to),
     mkdir: async (path) => {
       await workspace.mkdir(path)
       await useIde.getState().refreshDir(parentPath(path))
@@ -241,23 +237,95 @@ async function mentionFiles(paths: readonly string[]): Promise<MentionFile[]> {
 
 async function acceptWrite(path: string, content: string) {
   const before = await readLive(path).catch(() => '')
-  if (!useIde.getState().settings.autoApply && before !== content) {
-    const accepted = await new Promise<boolean>((resolve) => {
-      useIde.setState({ review: { path, before, after: content, resolve } })
-    })
-    useIde.setState({ review: null })
+  const dirty = bufferDirty(path)
+  // A clean file still follows autoApply. A dirty buffer is asked even when auto-apply is on,
+  // unless the write is exactly the unsaved text (that only persists it).
+  if (writeNeedsReview(useIde.getState().settings.autoApply, before, content, dirty)) {
+    const accepted = await askReview(path, before, content)
     if (!accepted) throw new Error('rejected')
   }
   await writeThrough(path, content)
 }
 
+function writeNeedsReview(autoApply: boolean, before: string, content: string, dirty: boolean): boolean {
+  if (before === content) return false
+  if (!autoApply) return true
+  return dirty
+}
+
+function bufferDirty(path: string): boolean {
+  const buffer = useIde.getState().buffers[path]
+  return Boolean(buffer && buffer.content !== buffer.saved)
+}
+
+async function askReview(path: string, before: string, after: string): Promise<boolean> {
+  if (useIde.getState().review) return false
+  const accepted = await new Promise<boolean>((resolve) => {
+    useIde.setState({ review: { path, before, after, resolve } })
+  })
+  useIde.setState({ review: null })
+  return accepted
+}
+
+/**
+ * `rm` of a dirty file or folder. The delete sheet already explains that unsaved text would be dropped.
+ * A content diff would look like emptying the file, and a folder is more than one buffer.
+ * Cancel leaves the buffer and the disk copy alone and reports `rejected`.
+ */
+async function acceptRemove(path: string) {
+  const dirty = dirtyUnder(useIde.getState().buffers, path)
+  if (dirty.length > 0 && !(await confirmDirtyDelete(dirty))) throw new Error('rejected')
+  await removeThrough(path)
+}
+
+async function confirmDirtyDelete(paths: string[]): Promise<boolean> {
+  if (useIde.getState().leavePrompt) return false
+  mutationLeave = true
+  try {
+    const choice = await useIde.getState().askToLeave(paths, 'delete')
+    return deleteGuardDecision(choice) === 'delete'
+  } finally {
+    mutationLeave = false
+  }
+}
+
+/**
+ * Move, then keep the moved buffers when they land on an open path.
+ * A destination dirty buffer is a real diff, so it uses the write review.
+ * A dirty source whose text moves with the file is not a diff, so it is not asked.
+ * A destination that already exists on disk fails in `rename` and never touches buffers.
+ */
+async function acceptRename(workspace: Workspace, from: string, to: string) {
+  const losses = dirtyRenameLosses(from, to)
+  if (losses.length > 0 && !(await renameBlockedByExisting(from, to))) {
+    for (const loss of losses) {
+      const accepted = await askReview(loss.path, loss.before, loss.after)
+      if (!accepted) throw new Error('rejected')
+    }
+  }
+  await workspace.rename(from, to)
+  noteVerificationEdit([from, to])
+  moveOpenFiles(from, to, true)
+  await useIde.getState().refreshDir(parentPath(from))
+  await useIde.getState().refreshDir(parentPath(to))
+}
+
+async function renameBlockedByExisting(from: string, to: string): Promise<boolean> {
+  if (caseOnlyChange(from, to)) return false
+  try {
+    return await currentWorkspace().exists(to)
+  } catch {
+    return false
+  }
+}
+
 /** Keep tabs, the active file and unsaved buffers pointing at the right place after a rename or move. */
-function moveOpenFiles(from: string, to: string) {
+function moveOpenFiles(from: string, to: string, preferMoved = false) {
   const remap = (path: string) => (path === from ? to : path.startsWith(`${from}/`) ? to + path.slice(from.length) : path)
   useIde.setState((state) => ({
-    tabs: state.tabs.map(remap),
+    tabs: preferMoved ? uniquePaths(state.tabs.map(remap)) : state.tabs.map(remap),
     activePath: state.activePath ? remap(state.activePath) : null,
-    buffers: renameBuffer(state.buffers, from, to),
+    buffers: preferMoved ? preferMovedBuffers(state.buffers, from, to) : renameBuffer(state.buffers, from, to),
     expanded: Object.fromEntries(Object.entries(state.expanded).map(([path, open]) => [remap(path), open])),
   }))
 }
@@ -1288,8 +1356,9 @@ export const useIde = create<IdeState>((set, get) => ({
     if (rate > 0) set({ liveRate: rate })
   },
   stop: () => {
-    // A pending diff review or PowerShell confirmation would otherwise keep the aborted turn hanging.
+    // A pending diff review, dirty-delete sheet, or PowerShell confirmation would otherwise keep the aborted turn hanging.
     get().review?.resolve(false)
+    if (mutationLeave) get().answerLeave('cancel')
     get().pendingPs?.resolve(false)
     inflight?.abort()
   },
@@ -1656,7 +1725,7 @@ export const useIde = create<IdeState>((set, get) => ({
   },
   cancelComposer: () => set({ composer: null }),
   deletePath: async (path) => {
-    // Sidebar only. Agent and Ax rm call removeThrough so their undo still applies.
+    // Sidebar only. Agent and Ax rm call acceptRemove, which still ends in removeThrough.
     if (get().leavePrompt || deleteInflight) return
     const dirty = dirtyUnder(get().buffers, path)
     if (dirty.length === 0) {
@@ -1715,6 +1784,35 @@ function renameBuffer(buffers: Record<string, BufferState>, from: string, to: st
     else next[path] = buffer
   }
   return next
+}
+
+/** Moved buffers win, so a rename keeps the source text when it lands on another open path. */
+function preferMovedBuffers(buffers: Record<string, BufferState>, from: string, to: string): Record<string, BufferState> {
+  const stayed: Record<string, BufferState> = {}
+  const moved: Record<string, BufferState> = {}
+  for (const [path, buffer] of Object.entries(buffers)) {
+    if (path === from || path.startsWith(`${from}/`)) moved[to + path.slice(from.length)] = buffer
+    else stayed[path] = buffer
+  }
+  return { ...stayed, ...moved }
+}
+
+/** Dirty destination buffers whose visible text would be replaced by an open source. */
+function dirtyRenameLosses(from: string, to: string): { path: string; before: string; after: string }[] {
+  if (!from || from === to) return []
+  const buffers = useIde.getState().buffers
+  const incoming: Record<string, BufferState> = {}
+  for (const [path, buffer] of Object.entries(buffers)) {
+    if (path === from || path.startsWith(`${from}/`)) incoming[to + path.slice(from.length)] = buffer
+  }
+  const losses: { path: string; before: string; after: string }[] = []
+  for (const [path, next] of Object.entries(incoming)) {
+    const current = buffers[path]
+    if (!current || current.content === current.saved || current.content === next.content) continue
+    losses.push({ path, before: current.content, after: next.content })
+  }
+  losses.sort((left, right) => left.path.localeCompare(right.path))
+  return losses
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -2200,6 +2298,7 @@ async function adoptWorkspace(workspace: Workspace, folder: string | null) {
   abandonDiskSync()
   const state = useIde.getState()
   state.review?.resolve(false)
+  if (mutationLeave) state.answerLeave('cancel')
   state.pendingPs?.resolve(false)
   setWorkspace(workspace)
   useIde.setState((current) => ({
