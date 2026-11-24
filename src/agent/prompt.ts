@@ -43,7 +43,7 @@ ax is the only tool. One call is one plain Ax script from the workspace root, no
 - rp for a local edit. write only to create a file or replace it all. The old span must occur once. A line that is only ~ splits old from new. A line that is only . ends the body. No <lines> or </lines>. LF matches a CRLF file; the file keeps its newlines.
 - On "rp matched >1" or "rp no match", cat the slice and retry once. Do not guess or resend the same script.
 - A path changed only if that step printed ok and the path. A line that starts with ! failed. Later steps did not run; earlier ok steps did. Never say a file changed after a !.
-- ps is one PowerShell command for a test, a build, or git, never to read or edit files. ! rejected means stop.
+- ps is one PowerShell command for a test, build, or git, never to read or edit. # +N mid-log omits N chars. ! rejected means stop.
 - Do not invent paths or commands. Paths come from the message, ls, tree, rg, or stat. rg is a literal or /regex/, then an optional glob, with no flags.
 - Do not write secrets into the workspace or the chat.`
 
