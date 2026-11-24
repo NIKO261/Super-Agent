@@ -96,7 +96,12 @@ export async function resumeTurn(options: {
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
-      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, options.verification)
+      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, options.verification, {
+        maxRequests: options.settings.maxRequests,
+        maxSessionTokens: options.settings.maxSessionTokens,
+        requestsSent,
+        sessionTokens,
+      })
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,

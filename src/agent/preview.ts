@@ -1,5 +1,6 @@
 import { clipLine, splitLines } from '../ax/text'
 import type { VerificationState } from '../model/verification'
+import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
 import { supportsVision } from './catalog'
 import { userContentParts } from './images'
 import type { OaiMessage } from './openai'
@@ -19,7 +20,7 @@ export type PreviewLine = {
 }
 
 export type RequestPreview = {
-  /** Estimated tokens of the fitted payload, including the system prompt and any omission, truncation, or verification notice. */
+  /** Estimated tokens of the fitted payload, including the system prompt and any omission, truncation, verification, or budget notice. */
   estimatedTokens: number
   contextWindow: number
   /** Earlier non-system messages removed so the prompt fits the context window. */
@@ -117,7 +118,8 @@ export function pendingTranscript(
  * text is a copy for this request only. When turns are still dropped, a system
  * notice says so. When any older tool result was shortened, a system notice
  * says those results are incomplete. When this session has last-test or
- * last-command evidence, a separate system notice describes it. Notices are
+ * last-command evidence, a separate system notice describes it. When a request
+ * or token cap is active, a budget notice says what remains. Notices are
  * rebuilt for this request and are not written into the session transcript.
  * The stable system prompt stays the first message.
  */
@@ -126,8 +128,9 @@ export function fittedPayload(
   mode: PromptMode,
   contextWindow?: number,
   verification?: VerificationState | null,
+  budget?: RequestBudget | null,
 ): OaiMessage[] {
-  return fitForRequest(transcript, mode, contextWindow, verification).messages
+  return fitForRequest(transcript, mode, contextWindow, verification, budget).messages
 }
 
 function fitForRequest(
@@ -135,12 +138,41 @@ function fitForRequest(
   mode: PromptMode,
   contextWindow: number | undefined,
   verification: VerificationState | null | undefined,
+  budget: RequestBudget | null | undefined,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
-  const budget = promptBudget(contextWindow ?? 32_768)
+  const windowBudget = promptBudget(contextWindow ?? 32_768)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
-  const room = Math.max(1, budget - verificationCost)
+  const limits = activeBudget(budget)
+  const fit = (extraReserved: number) => fitHistory(full, evidence, windowBudget, verificationCost + extraReserved)
+
+  let fitted = fit(0)
+  if (!limits) return fitted
+
+  // The notice names its own prompt size, so reserve that cost and correct once
+  // if the first wording does not fit the same prompt budget.
+  let payload = attachBudgetNotice(fitted.messages, limits)
+  let reserved = estimateMessages(payload) - estimateMessages(fitted.messages)
+  if (reserved > 0 && estimateMessages(payload) > windowBudget) {
+    fitted = fit(reserved)
+    payload = attachBudgetNotice(fitted.messages, limits)
+    const adjusted = estimateMessages(payload) - estimateMessages(fitted.messages)
+    if (adjusted !== reserved && estimateMessages(payload) > windowBudget) {
+      fitted = fit(adjusted)
+      payload = attachBudgetNotice(fitted.messages, limits)
+    }
+  }
+  return { messages: payload, shortenedToolResults: fitted.shortenedToolResults }
+}
+
+function fitHistory(
+  full: OaiMessage[],
+  evidence: OaiMessage | null,
+  budget: number,
+  reservedNotices: number,
+): { messages: OaiMessage[]; shortenedToolResults: number } {
+  const room = Math.max(1, budget - reservedNotices)
   const fitted = fitMessages(full, room)
   const dropped = droppedCounts(full, fitted)
   if (dropped.messages <= 0 && dropped.turns <= 0) {
@@ -149,12 +181,12 @@ function fitForRequest(
 
   const shrunk = shrinkOlderToolResults(full)
   if (shrunk.shortened === 0) {
-    const history = withOmissionNotice(full, fitted, budget, verificationCost)
+    const history = withOmissionNotice(full, fitted, budget, reservedNotices)
     return { messages: withEvidence(history, evidence), shortenedToolResults: 0 }
   }
 
   const truncation = truncationNotice()
-  const reserved = verificationCost + estimateMessages([truncation])
+  const reserved = reservedNotices + estimateMessages([truncation])
   const shrunkFitted = fitMessages(shrunk.messages, Math.max(1, budget - reserved))
   const shrunkDropped = droppedCounts(shrunk.messages, shrunkFitted)
   const history = shrunkDropped.messages <= 0 && shrunkDropped.turns <= 0
@@ -176,6 +208,7 @@ export function messageLabel(message: OaiMessage): string {
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
     if (text.startsWith(TRUNCATION_PREFIX)) return '工具节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
+    if (text.startsWith(BUDGET_NOTICE_PREFIX)) return '预算'
     return '系统提示'
   }
   const images = imageCount(message.content)
@@ -200,11 +233,23 @@ export function buildRequestPreview(input: {
   mode?: PromptMode
   /** In-memory status-bar evidence. Omitted when there is nothing to report. */
   verification?: VerificationState | null
+  /** Same caps and counters the send will use. No notice when both caps are inactive. */
+  maxRequests?: number
+  maxSessionTokens?: number
+  /** Completions already sent in this user turn. The compose box passes 0. */
+  requestsSent?: number
+  /** Prompt + completion tokens already counted for the session. */
+  sessionTokens?: number
 }): RequestPreview {
   const mode = input.mode ?? (wantsFrontend(input.user) ? 'frontend' : 'default')
   const contextWindow = positive(input.contextWindow) ?? 32_768
   const pending = pendingTranscript(input.transcript, input.user, input.images, input.model)
-  const fitted = fitForRequest(pending, mode, contextWindow, input.verification)
+  const fitted = fitForRequest(pending, mode, contextWindow, input.verification, {
+    maxRequests: input.maxRequests,
+    maxSessionTokens: input.maxSessionTokens,
+    requestsSent: input.requestsSent,
+    sessionTokens: input.sessionTokens,
+  })
   const payload = fitted.messages
   const before = pending.filter((message) => message.role !== 'system')
   const after = payload.filter((message) => message.role !== 'system')
@@ -286,6 +331,32 @@ function droppedCounts(before: readonly OaiMessage[], after: readonly OaiMessage
 
 function withEvidence(history: OaiMessage[], evidence: OaiMessage | null): OaiMessage[] {
   return evidence ? placeAfterLeadingSystems(history, evidence) : history
+}
+
+function activeBudget(budget: RequestBudget | null | undefined): RequestBudget | null {
+  if (!budget) return null
+  if (activeLimit(budget.maxRequests) == null && activeLimit(budget.maxSessionTokens) == null) return null
+  return budget
+}
+
+/**
+ * Attach the budget notice after the other leading system notices.
+ * The remaining-token figure includes this notice: write it, measure the
+ * payload, and rewrite once if that cost changes the figure.
+ */
+function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiMessage[] {
+  let promptTokens = estimateMessages(messages)
+  let payload = messages
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const text = budgetNotice({ ...budget, promptTokens })
+    if (!text) return messages
+    payload = placeAfterLeadingSystems(messages, { role: 'system', content: text })
+    const actual = estimateMessages(payload)
+    if (actual === promptTokens) return payload
+    promptTokens = actual
+  }
+  const text = budgetNotice({ ...budget, promptTokens })
+  return text ? placeAfterLeadingSystems(messages, { role: 'system', content: text }) : payload
 }
 
 /**

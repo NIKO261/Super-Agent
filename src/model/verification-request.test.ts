@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { systemPrompt } from '../agent/prompt'
 import { buildRequestPreview, fittedPayload } from '../agent/preview'
-import { estimateMessages } from '../agent/usage'
+import { emptyUsage, estimateMessages } from '../agent/usage'
 import { sse, streamResponse, textChunks } from '../test/helpers'
 import { useIde } from './store'
 import { defaultSettings } from './types'
@@ -84,27 +84,43 @@ describe('verification evidence travels with send and retry', () => {
   })
 
   it('blocks send when the evidence notice would meet the token budget', async () => {
-    const withEvidence = buildRequestPreview({
+    const cap = 80_000
+    const previewAt = (sessionTokens: number, verification?: VerificationState) => buildRequestPreview({
       transcript: [],
       user: '你好',
       model: defaultSettings.model,
       contextWindow: defaultSettings.contextWindow,
-      verification: passed,
+      maxSessionTokens: cap,
+      requestsSent: 0,
+      sessionTokens,
+      verification,
     })
-    const bare = buildRequestPreview({
-      transcript: [],
-      user: '你好',
-      model: defaultSettings.model,
-      contextWindow: defaultSettings.contextWindow,
-    })
-    expect(withEvidence.estimatedTokens).toBeGreaterThan(bare.estimatedTokens)
+    let sessionTokens = cap - previewAt(0, passed).estimatedTokens
+    let evidence = previewAt(sessionTokens, passed)
+    let bare = previewAt(sessionTokens)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      evidence = previewAt(sessionTokens, passed)
+      bare = previewAt(sessionTokens)
+      if (sessionTokens + evidence.estimatedTokens >= cap && sessionTokens + bare.estimatedTokens < cap) break
+      sessionTokens = cap - evidence.estimatedTokens
+    }
+    expect(evidence.estimatedTokens).toBeGreaterThan(bare.estimatedTokens)
+    expect(sessionTokens + evidence.estimatedTokens).toBeGreaterThanOrEqual(cap)
+    expect(sessionTokens + bare.estimatedTokens).toBeLessThan(cap)
+
     const fetchMock = vi.fn().mockResolvedValue(streamResponse([
       sse({ choices: [{ delta: { content: '好' } }] }),
       'data: [DONE]\n\n',
     ]))
     vi.stubGlobal('fetch', fetchMock)
     arm('s-budget', passed)
-    useIde.setState({ settings: { ...defaultSettings, maxSessionTokens: withEvidence.estimatedTokens } })
+    useIde.setState({
+      settings: { ...defaultSettings, maxSessionTokens: cap },
+      sessions: useIde.getState().sessions.map((session) => ({
+        ...session,
+        usage: { ...emptyUsage, promptTokens: sessionTokens },
+      })),
+    })
     expect(await useIde.getState().send('你好', [])).toBe(false)
     expect(fetchMock).not.toHaveBeenCalled()
     expect(useIde.getState().sessions[0]?.messages).toEqual([])
@@ -115,7 +131,12 @@ describe('verification evidence travels with send and retry', () => {
     expect(await useIde.getState().send('你好', [])).toBe(true)
     await settle()
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(systemText(fetchMock.mock.calls[0] ?? [])).toEqual([systemPrompt()])
+    const systems = systemText(fetchMock.mock.calls[0] ?? [])
+    expect(systems[0]).toBe(systemPrompt())
+    expect(systems.some((line) => line.startsWith('Current budget'))).toBe(true)
+    expect(systems.some((line) => line.includes('Current verification evidence'))).toBe(false)
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current budget')
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
   })
 
@@ -131,13 +152,32 @@ describe('verification evidence travels with send and retry', () => {
     expect(session).toBeTruthy()
     if (!session) return
     const mode = session.messages.at(-1)?.promptMode ?? 'default'
-    const used = (session.usage?.promptTokens ?? 0) + (session.usage?.completionTokens ?? 0)
-    const withEvidence = estimateMessages(fittedPayload(session.transcript, mode, defaultSettings.contextWindow, passed))
-    const bare = estimateMessages(fittedPayload(session.transcript, mode, defaultSettings.contextWindow, emptyVerification()))
-    expect(withEvidence).toBeGreaterThan(bare)
+    const requestsSent = session.messages.at(-1)?.requestsSent ?? 1
+    const cap = 80_000
+    const tokensAt = (sessionTokens: number, verification: VerificationState) => estimateMessages(fittedPayload(
+      session.transcript,
+      mode,
+      defaultSettings.contextWindow,
+      verification,
+      { maxSessionTokens: cap, requestsSent, sessionTokens },
+    ))
+    let sessionTokens = cap - tokensAt(0, passed)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const evidence = tokensAt(sessionTokens, passed)
+      const bare = tokensAt(sessionTokens, emptyVerification())
+      if (sessionTokens + evidence >= cap && sessionTokens + bare < cap) break
+      sessionTokens = cap - evidence
+    }
+    expect(tokensAt(sessionTokens, passed)).toBeGreaterThan(tokensAt(sessionTokens, emptyVerification()))
+    expect(sessionTokens + tokensAt(sessionTokens, passed)).toBeGreaterThanOrEqual(cap)
+    expect(sessionTokens + tokensAt(sessionTokens, emptyVerification())).toBeLessThan(cap)
     useIde.setState({
       verification: passed,
-      settings: { ...defaultSettings, maxSessionTokens: used + withEvidence },
+      settings: { ...defaultSettings, maxSessionTokens: cap },
+      sessions: useIde.getState().sessions.map((item) => ({
+        ...item,
+        usage: { ...emptyUsage, promptTokens: sessionTokens },
+      })),
     })
     expect(await useIde.getState().retryRequest()).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -148,7 +188,11 @@ describe('verification evidence travels with send and retry', () => {
     fetchMock.mockResolvedValueOnce(streamResponse(textChunks('好')))
     expect(await useIde.getState().retryRequest()).toBe(true)
     await settle()
-    expect(systemText(fetchMock.mock.calls[1] ?? [])).toEqual([systemPrompt()])
+    const systems = systemText(fetchMock.mock.calls[1] ?? [])
+    expect(systems[0]).toBe(systemPrompt())
+    expect(systems.some((line) => line.startsWith('Current budget'))).toBe(true)
+    expect(systems.some((line) => line.includes('Current verification evidence'))).toBe(false)
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current budget')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
   })
 })

@@ -133,8 +133,12 @@ export function AgentPanel({ width }: { width: number }) {
       activePath,
       mentions: files,
       verification,
+      maxRequests,
+      maxSessionTokens,
+      requestsSent: 0,
+      sessionTokens,
     })
-  }, [activePath, contextWindow, diskFiles, frontend, images, mentionContents, mentions, model, selection, session?.transcript, text, verification])
+  }, [activePath, contextWindow, diskFiles, frontend, images, maxRequests, maxSessionTokens, mentionContents, mentions, model, selection, session?.transcript, sessionTokens, text, verification])
   const limits = { maxRequests, maxSessionTokens }
   const nextPromptTokens = composed.kind === 'ready' ? composed.preview.estimatedTokens : 0
   const budgetDecision = checkBudget({ ...limits, requestsSent: 0, sessionTokens, nextPromptTokens })

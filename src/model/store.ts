@@ -403,7 +403,12 @@ function retryBudgetMessage(session: Session, requestsSent: number, mode: Prompt
   const settings = useIde.getState().settings
   const usage = session.usage ?? emptyUsage
   const sessionTokens = usage.promptTokens + usage.completionTokens
-  const payload = fittedPayload(session.transcript, mode, settings.contextWindow, verification)
+  const payload = fittedPayload(session.transcript, mode, settings.contextWindow, verification, {
+    maxRequests: settings.maxRequests,
+    maxSessionTokens: settings.maxSessionTokens,
+    requestsSent,
+    sessionTokens,
+  })
   const decision = checkBudget({
     maxRequests: settings.maxRequests,
     maxSessionTokens: settings.maxSessionTokens,
@@ -1126,6 +1131,10 @@ export const useIde = create<IdeState>((set, get) => ({
         contextWindow: get().settings.contextWindow,
         mode: resolvedMode,
         verification,
+        maxRequests: limits.maxRequests,
+        maxSessionTokens: limits.maxSessionTokens,
+        requestsSent: 0,
+        sessionTokens,
       })
       const decision = checkBudget({
         ...limits,
