@@ -49,8 +49,13 @@ export async function runTurn(options: {
   images?: readonly string[]
   /** Prompt + completion tokens already counted for this session. */
   sessionTokens?: number
-  /** Status-bar evidence at send time. Rebuilt into the payload; not stored on the transcript. */
+  /** Evidence captured when the turn started. Used when `currentVerification` is omitted or throws. */
   verification?: VerificationState | null
+  /**
+   * Read immediately before each model request. A throw falls back to `verification`.
+   * The notice is rebuilt for that payload and is not written into the transcript.
+   */
+  currentVerification?: () => VerificationState | null | undefined
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
   return resumeTurn({
@@ -62,6 +67,7 @@ export async function runTurn(options: {
     mode,
     sessionTokens: options.sessionTokens,
     verification: options.verification,
+    currentVerification: options.currentVerification,
   })
 }
 
@@ -82,8 +88,13 @@ export async function resumeTurn(options: {
   requestsSent?: number
   content?: string
   tools?: readonly ToolView[]
-  /** Status-bar evidence at this attempt. A retry passes the state at retry time. */
+  /** Evidence captured when this attempt started. Used when `currentVerification` is omitted or throws. */
   verification?: VerificationState | null
+  /**
+   * Read immediately before each model request, including later rounds of a retry.
+   * A throw falls back to `verification` and the turn continues.
+   */
+  currentVerification?: () => VerificationState | null | undefined
 }): Promise<TurnResult> {
   const transcript = options.transcript.slice()
   const tools: ToolView[] = (options.tools ?? []).map((tool) => ({ ...tool }))
@@ -96,7 +107,8 @@ export async function resumeTurn(options: {
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
-      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, options.verification, {
+      const verification = verificationForRequest(options.verification, options.currentVerification)
+      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, verification, {
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,
         requestsSent,
@@ -186,6 +198,20 @@ async function runCall(call: OaiToolCall, io: AxIo, signal: AbortSignal): Promis
   } catch (error) {
     const message = error instanceof Error ? error.message : 'error'
     return { ok: false, output: `! ${message}`, cwd: '', edits: [] }
+  }
+}
+
+/** The getter wins, including a null or undefined result. Only a throw keeps the snapshot. */
+function verificationForRequest(
+  snapshot: VerificationState | null | undefined,
+  current: (() => VerificationState | null | undefined) | undefined,
+): VerificationState | null | undefined {
+  if (!current) return snapshot
+  try {
+    return current()
+  } catch {
+    // A bad read must not abort the turn. The snapshot is the last evidence we still have.
+    return snapshot
   }
 }
 
