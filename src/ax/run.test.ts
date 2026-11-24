@@ -9,6 +9,7 @@ import { sampleFiles } from '../workspace/sample'
 import { AX_HELP } from './help'
 import { completeLine } from './complete'
 import { runAx } from './run'
+import { AX_LIMITS } from './text'
 
 const exec = promisify(execFile)
 
@@ -105,6 +106,48 @@ describe('ax', () => {
     const result = await runAx('cat long.txt', io(workspace))
     expect(result.output).toContain('@ long.txt 1:160/400')
     expect(result.output).toContain('# +240')
+  })
+
+  it('reports how many tree entries the cap left out', async () => {
+    const previous = AX_LIMITS.tree
+    AX_LIMITS.tree = 2
+    try {
+      const workspace = new MemoryWorkspace({
+        'a/b/c.txt': 'ccc',
+        'a/a.txt': 'aa',
+        'e/f.txt': 'ffff',
+        'd.txt': 'd',
+      })
+      const deep = await runAx('tree 3', io(workspace))
+      expect(deep.ok).toBe(true)
+      expect(deep.output).toBe(['d a', '  d a/b', '# +5'].join('\n'))
+      const shallow = await runAx('tree 2', io(workspace))
+      expect(shallow.ok).toBe(true)
+      expect(shallow.output).toBe(['d a', '  d a/b', '# +4'].join('\n'))
+    } finally {
+      AX_LIMITS.tree = previous
+    }
+    expect(AX_LIMITS.tree).toBe(200)
+  })
+
+  it('prints a full tree with no omission line', async () => {
+    const workspace = new MemoryWorkspace({
+      'a/b/c.txt': 'ccc',
+      'a/a.txt': 'aa',
+      'e/f.txt': 'ffff',
+      'd.txt': 'd',
+    })
+    const full = await runAx('tree 3', io(workspace))
+    expect(full.ok).toBe(true)
+    expect(full.output).toBe(
+      ['d a', '  d a/b', '    f a/b/c.txt 3', '  f a/a.txt 2', 'd e', '  f e/f.txt 4', 'f d.txt 1'].join('\n'),
+    )
+    const atDepth = await runAx('tree 1', io(workspace))
+    expect(atDepth.ok).toBe(true)
+    expect(atDepth.output).toBe(['d a', 'd e', 'f d.txt 1'].join('\n'))
+    const empty = await runAx('tree', io(new MemoryWorkspace({})))
+    expect(empty.ok).toBe(true)
+    expect(empty.output).toBe('# empty')
   })
 
   it('fixes lumen with one script', async () => {

@@ -86,9 +86,12 @@ async function runStatement(statement: Statement, io: AxIo, cwd: string, signal:
     }
     case 'ls':
       return { text: await ls(io, cwd, statement.path), cwd }
-    case 'tree':
-      const lines = await tree(io, statement.path ? joinPath(cwd, statement.path) : cwd, statement.depth ?? 2)
+    case 'tree': {
+      const budget: TreeBudget = { left: AX_LIMITS.tree, omitted: 0 }
+      const lines = await tree(io, statement.path ? joinPath(cwd, statement.path) : cwd, statement.depth ?? 2, '', budget)
+      if (budget.omitted > 0) lines.push(`# +${budget.omitted}`)
       return { text: lines.join('\n') || '# empty', cwd }
+    }
     case 'cat':
       return { text: await cat(io, joinPath(cwd, statement.path), statement.start, statement.end), cwd }
     case 'stat':
@@ -213,17 +216,20 @@ function formatEntries(items: DirEntry[], more: number): string {
   return lines.join('\n')
 }
 
-async function tree(io: AxIo, dir: string, depth: number, indent = '', budget = { left: AX_LIMITS.tree }): Promise<string[]> {
-  if (depth < 1 || budget.left <= 0) return []
+type TreeBudget = { left: number; omitted: number }
+
+async function tree(io: AxIo, dir: string, depth: number, indent = '', budget: TreeBudget = { left: AX_LIMITS.tree, omitted: 0 }): Promise<string[]> {
+  // Reaching the requested depth is not truncation. A spent entry budget still walks, only to count what was not printed.
+  if (depth < 1) return []
   const items = await io.list(dir)
   const lines: string[] = []
   for (const item of items) {
-    if (budget.left <= 0) break
-    budget.left -= 1
-    lines.push(item.kind === 'dir' ? `${indent}d ${item.path}` : `${indent}f ${item.path} ${item.bytes}`)
-    if (item.kind === 'dir' && depth > 1) {
-      lines.push(...(await tree(io, item.path, depth - 1, `${indent}  `, budget)))
+    if (budget.left <= 0) budget.omitted += 1
+    else {
+      budget.left -= 1
+      lines.push(item.kind === 'dir' ? `${indent}d ${item.path}` : `${indent}f ${item.path} ${item.bytes}`)
     }
+    if (item.kind === 'dir' && depth > 1) lines.push(...(await tree(io, item.path, depth - 1, `${indent}  `, budget)))
   }
   return lines
 }
