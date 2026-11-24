@@ -3,7 +3,7 @@ import { emptyVerification, type CommandDisposition, type VerificationState } fr
 import type { OaiMessage } from './openai'
 import { systemPrompt } from './prompt'
 import { estimateMessages, fitMessages, promptBudget } from './usage'
-import { buildRequestPreview, contextNotes, fittedPayload, messageLabel, pendingTranscript, previewSummary } from './preview'
+import { TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, messageLabel, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
 
@@ -498,6 +498,351 @@ describe('request preview', () => {
     expect(preview.estimatedTokens).toBe(estimateMessages(payload))
     expect(JSON.stringify(preview)).not.toContain('base64')
   })
+
+  it('shortens older tool results so earlier turns can stay', () => {
+    const oldText = toolText(8_000)
+    const newestText = overKeep('NEW')
+    const shortText = 'd src'
+    const barely = 'b'.repeat(TOOL_RESULT_KEEP_CHARS + 1)
+    const early: OaiMessage = { role: 'user', content: `keep-early ${'U'.repeat(2_000)}` }
+    const ack: OaiMessage = { role: 'assistant', content: `ack-early ${'A'.repeat(2_000)}` }
+    const second: OaiMessage = { role: 'user', content: 'keep-second-instruction' }
+    const oldCall = toolCall('old', 'cat old.log')
+    const shortCall = toolCall('short', 'ls')
+    const barelyCall = toolCall('barely', 'pwd')
+    const newCall = toolCall('new', 'cat new.log')
+    const oldTool = toolResult('old', oldText)
+    const shortTool = toolResult('short', shortText)
+    const barelyTool = toolResult('barely', barely)
+    const newTool = toolResult('new', newestText)
+    const now: OaiMessage = { role: 'user', content: 'now' }
+    const transcript = [early, ack, oldCall, oldTool, shortCall, shortTool, barelyCall, barelyTool, second, newCall, newTool, now]
+    const snapshot = structuredClone(transcript)
+    const excerpt = expectedExcerpt(oldText)
+    const shrunk = transcript.map((message) => message === oldTool ? toolResult('old', excerpt) : message)
+    const shrunkCost = estimateMessages([{ role: 'system', content: systemPrompt() }, { role: 'system', content: TRUNCATION_NOTICE }, ...shrunk])
+    const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
+    const contextWindow = contextWindowCovering(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeGreaterThanOrEqual(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeLessThan(fullCost)
+
+    const payload = fittedPayload(transcript, 'default', contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(oldTool.content).toBe(oldText)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(payload.slice(2).every((message) => message.role !== 'system')).toBe(true)
+    expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(false)
+    const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
+    const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
+    expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(
+      `${'H'.repeat(headChars)}\n# +8000\n${'T'.repeat(tailChars)}`,
+    )
+    expect(payload.find((message) => message.tool_call_id === 'short')).toBe(shortTool)
+    expect(payload.find((message) => message.tool_call_id === 'barely')).toBe(barelyTool)
+    expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
+    expect(newTool.content).toBe(newestText)
+    expect(newestText.length).toBeGreaterThan(TOOL_RESULT_KEEP_CHARS)
+    expect(payload).toContain(early)
+    expect(payload).toContain(ack)
+    expect(payload).toContain(second)
+    expect(payload.at(-1)).toBe(now)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: 'now',
+      model: 'test',
+      contextWindow,
+    })
+    expect(preview.droppedMessages).toBe(0)
+    expect(preview.droppedTurns).toBe(0)
+    expect(preview.shortenedToolResults).toBe(1)
+    expect(preview.estimatedTokens).toBe(estimateMessages(fittedPayload(transcript, 'default', contextWindow)))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '工具节选' })
+    expect(previewSummary(preview)).toContain('没有略过')
+    expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
+    expect(previewSummary(preview)).not.toContain('缩短了 0')
+  })
+
+  it('counts the sent omission after shortening, and still names the truncated results', () => {
+    const contextWindow = 32_768
+    const budget = promptBudget(contextWindow)
+    const oldText = toolText(120_000)
+    const excerpt = expectedExcerpt(oldText)
+    const newestText = overKeep('NEW')
+    const oldCall = toolCall('old', 'cat old.log')
+    const newCall = toolCall('new', 'cat new.log')
+    const oldTool = toolResult('old', oldText)
+    const newTool = toolResult('new', newestText)
+    const newest: OaiMessage = { role: 'user', content: '现在' }
+    const baseMessages = [oldCall, toolResult('old', excerpt), newCall, newTool, newest]
+    const baseCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...baseMessages])
+    const noticeCost = estimateMessages([{ role: 'system', content: TRUNCATION_NOTICE }])
+    const probe = fittedPayload(
+      [{ role: 'user', content: '旧'.repeat(40_000) }, { role: 'user', content: '现在' }],
+      'default',
+      contextWindow,
+    )
+    const omissionCost = estimateMessages([probe[1] ?? { role: 'system', content: '' }])
+    const fillerCost = budget - baseCost - noticeCost + 1
+    expect(fillerCost).toBeGreaterThan(omissionCost)
+    expect(baseCost + noticeCost + omissionCost).toBeLessThanOrEqual(budget)
+    const filler = userCosting(fillerCost)
+    expect(estimateMessages([filler])).toBe(fillerCost)
+    const transcript = [filler, oldCall, oldTool, newCall, newTool, newest]
+    const before = structuredClone(transcript)
+    const unshrunk = fitMessages([{ role: 'system', content: systemPrompt() }, ...transcript], budget)
+    expect(unshrunk.some((message) => message.content === oldText)).toBe(false)
+    expect(unshrunk.some((message) => message.content === filler.content)).toBe(false)
+    const unshrunkKept = unshrunk.filter((message) => message.role !== 'system').length
+    expect(transcript.length - unshrunkKept).toBeGreaterThan(1)
+
+    const payload = fittedPayload(transcript, 'default', contextWindow)
+    expect(transcript).toEqual(before)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(String(payload[1]?.content)).toContain('Earlier conversation was omitted to fit the context window')
+    expect(payload[2]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
+    expect(payload.some((message) => message.content === filler.content)).toBe(false)
+    expect(String(payload[1]?.content)).not.toContain(filler.content.slice(0, 40))
+    expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
+    expect(String(excerpt)).toContain('# +120000')
+    expect(payload.find((message) => message.tool_call_id === 'new')?.content).toBe(newestText)
+    expect(payload.at(-1)).toEqual(newest)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(budget)
+
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: '现在',
+      model: 'test',
+      contextWindow,
+    })
+    expect(preview.droppedMessages).toBe(1)
+    expect(preview.droppedTurns).toBe(1)
+    expect(preview.shortenedToolResults).toBe(1)
+    expect(String(payload[1]?.content)).toContain(`${preview.droppedTurns} turn`)
+    expect(String(payload[1]?.content)).toContain(`${preview.droppedMessages} message`)
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '上下文说明' })
+    expect(preview.kept[2]).toMatchObject({ role: 'system', label: '工具节选' })
+    expect(preview.estimatedTokens).toBe(estimateMessages(payload))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(previewSummary(preview)).toContain('略过 1 条更早的消息')
+    expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(JSON.stringify(transcript)).not.toContain('truncated')
+  })
+
+  it('leaves tool results whole when the transcript already fits', () => {
+    const oldText = toolText(8_000)
+    const newestText = overKeep('NEW')
+    const oldTool = toolResult('old', oldText)
+    const newTool = toolResult('new', newestText)
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'keep-early-instruction' },
+      toolCall('old', 'cat old.log'),
+      oldTool,
+      toolCall('new', 'cat new.log'),
+      newTool,
+      { role: 'user', content: 'now' },
+    ]
+    const snapshot = structuredClone(transcript)
+    const payload = fittedPayload(transcript, 'default', 1_000_000)
+    expect(transcript).toEqual(snapshot)
+    expect(payload.find((message) => message.tool_call_id === 'old')).toBe(oldTool)
+    expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
+    expect(payload.filter((message) => message.role === 'system')).toHaveLength(1)
+    expect(JSON.stringify(payload)).not.toContain('truncated')
+    expect(JSON.stringify(payload)).not.toContain('omitted')
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: 'now',
+      model: 'test',
+      contextWindow: 1_000_000,
+    })
+    expect(preview.droppedMessages).toBe(0)
+    expect(preview.droppedTurns).toBe(0)
+    expect(preview.shortenedToolResults).toBe(0)
+    expect(previewSummary(preview)).toContain('没有略过')
+    expect(previewSummary(preview)).not.toContain('缩短')
+
+    const verified = fittedPayload(transcript, 'default', 1_000_000, evidence('npm test', 0, { fresh: true }))
+    expect(verified.find((message) => message.tool_call_id === 'old')).toBe(oldTool)
+    expect(String(verified[1]?.content)).toContain('Current verification evidence')
+    expect(String(verified[1]?.content)).toContain('passed with exit 0')
+    expect(verified.some((message) => String(message.content).startsWith('Older tool results'))).toBe(false)
+    expect(transcript).toEqual(snapshot)
+  })
+
+  it('does not shorten the tool results a mid-turn resume just produced', () => {
+    const oldText = toolText(8_000)
+    const newestText = overKeep('NEW')
+    const early: OaiMessage = { role: 'user', content: 'keep-early-instruction' }
+    const oldCall = toolCall('old', 'cat old.log')
+    const oldTool = toolResult('old', oldText)
+    const newCall = toolCall('new', 'cat new.log')
+    const newTool = toolResult('new', newestText)
+    const transcript = [early, oldCall, oldTool, newCall, newTool]
+    const snapshot = structuredClone(transcript)
+    const excerpt = expectedExcerpt(oldText)
+    const shrunkCost = estimateMessages([
+      { role: 'system', content: systemPrompt() },
+      { role: 'system', content: TRUNCATION_NOTICE },
+      early,
+      oldCall,
+      toolResult('old', excerpt),
+      newCall,
+      newTool,
+    ])
+    const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
+    const contextWindow = contextWindowCovering(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeLessThan(fullCost)
+    const payload = fittedPayload(transcript, 'default', contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(payload.at(-1)).toBe(newTool)
+    expect(payload.at(-2)).toBe(newCall)
+    expect(newTool.content).toBe(newestText)
+    expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
+    expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(false)
+    expect(payload).toContain(early)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(transcript.at(-1)).toBe(newTool)
+    expect(transcript.some((message) => message.role === 'user' && message !== early)).toBe(false)
+  })
+
+  it('keeps verification evidence and image groups while older tool text is shortened', () => {
+    const picture = `data:image/png;base64,${'C'.repeat(2000)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const textPart = { type: 'text' as const, text: toolText(8_000) }
+    const image: OaiMessage = {
+      role: 'user',
+      content: [
+        { type: 'text', text: '看图' },
+        { type: 'image_url', image_url: { url: picture } },
+      ],
+    }
+    const oldText = textPart.text
+    const oldCall = toolCall('old', 'cat shot.log')
+    const oldTool = toolResult('old', [textPart, imagePart])
+    const newCall = toolCall('new', 'pwd')
+    const newTool = toolResult('new', 'fresh-result')
+    const now: OaiMessage = { role: 'user', content: 'now' }
+    const early: OaiMessage = { role: 'user', content: 'keep-early-instruction' }
+    const transcript: OaiMessage[] = [early, oldCall, oldTool, image, newCall, newTool, now]
+    const verification = evidence('npm test', 1, { fresh: true })
+    const verificationText = noticeOf(verification)
+    const excerpt = expectedExcerpt(oldText)
+    const shrunkTool = toolResult('old', [{ type: 'text' as const, text: excerpt }, imagePart])
+    const shrunkTranscript = transcript.map((message) => message === oldTool ? shrunkTool : message)
+    const verificationCost = estimateMessages([{ role: 'system', content: verificationText }])
+    const shrunkCost = estimateMessages([
+      { role: 'system', content: systemPrompt() },
+      { role: 'system', content: TRUNCATION_NOTICE },
+      ...shrunkTranscript,
+    ]) + verificationCost
+    const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
+    const contextWindow = contextWindowCovering(shrunkCost)
+    expect(promptBudget(contextWindow) - verificationCost).toBeLessThan(fullCost)
+    expect(promptBudget(contextWindow)).toBeGreaterThanOrEqual(shrunkCost)
+
+    const payload = fittedPayload(transcript, 'default', contextWindow, verification)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(String(payload[2]?.content)).toBe(verificationText)
+    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
+    expect(payload).toContain(image)
+    expect(payload).toContain(early)
+    const sent = payload.find((message) => message.tool_call_id === 'old')
+    expect(sent?.content).toEqual([{ type: 'text', text: excerpt }, imagePart])
+    expect(Array.isArray(sent?.content) ? sent.content[1] : null).toBe(imagePart)
+    expect(textPart.text).toBe(oldText)
+    expect(oldTool.content).toEqual([textPart, imagePart])
+    expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(JSON.stringify(payload)).toContain(picture)
+    expect(String(payload[2]?.content)).not.toContain('secret-output')
+    expect(String(payload[2]?.content)).not.toContain('base64')
+
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: 'now',
+      model: 'deepseek/deepseek-v4.1-flash',
+      contextWindow,
+      verification,
+    })
+    expect(preview.droppedMessages).toBe(0)
+    expect(preview.shortenedToolResults).toBe(1)
+    expect(preview.kept.map((line) => line.label).slice(0, 3)).toEqual(['系统提示', '工具节选', '验证证据'])
+    expect(preview.kept.some((line) => line.label.includes('图片'))).toBe(true)
+    expect(preview.estimatedTokens).toBe(estimateMessages(payload))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
+    expect(previewSummary(preview)).toContain('没有略过')
+    expect(JSON.stringify(preview)).not.toContain('base64')
+  })
+
+  it('fits omission, truncation, and verification notices in the budget that is sent', () => {
+    const oldText = toolText(8_000)
+    const excerpt = expectedExcerpt(oldText)
+    const huge: OaiMessage = { role: 'user', content: 'U'.repeat(80_000) }
+    const oldCall = toolCall('old', 'cat old.log')
+    const oldTool = toolResult('old', oldText)
+    const newCall = toolCall('new', 'pwd')
+    const newTool = toolResult('new', 'fresh-result')
+    const now: OaiMessage = { role: 'user', content: '现在' }
+    const transcript = [huge, oldCall, oldTool, newCall, newTool, now]
+    const verification = evidence('npm test', 0, { fresh: false })
+    const verificationText = noticeOf(verification)
+    const probe = fittedPayload(
+      [{ role: 'user', content: '旧'.repeat(40_000) }, { role: 'user', content: '现在' }],
+      'default',
+      32_768,
+    )
+    const omission = probe[1] ?? { role: 'system' as const, content: '' }
+    const kept = [oldCall, toolResult('old', excerpt), newCall, newTool, now]
+    const shrunkCost = estimateMessages([
+      { role: 'system', content: systemPrompt() },
+      omission,
+      { role: 'system', content: TRUNCATION_NOTICE },
+      { role: 'system', content: verificationText },
+      ...kept,
+    ])
+    const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
+    const contextWindow = contextWindowCovering(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeLessThan(fullCost)
+
+    const payload = fittedPayload(transcript, 'default', contextWindow, verification)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(String(payload[1]?.content)).toBe(String(omission.content))
+    expect(payload[2]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(String(payload[3]?.content)).toBe(verificationText)
+    expect(payload.slice(4).every((message) => message.role !== 'system')).toBe(true)
+    expect(payload.some((message) => message.content === huge.content)).toBe(false)
+    expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
+    expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
+    expect(payload.at(-1)?.content).toBe('现在')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(huge.content).toBe('U'.repeat(80_000))
+
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: '现在',
+      model: 'test',
+      contextWindow,
+      verification,
+    })
+    expect(preview.droppedMessages).toBe(1)
+    expect(preview.droppedTurns).toBe(1)
+    expect(preview.shortenedToolResults).toBe(1)
+    expect(String(payload[1]?.content)).toContain('1 turn')
+    expect(String(payload[1]?.content)).toContain('1 message')
+    expect(preview.kept.slice(0, 4).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '工具节选', '验证证据'])
+    expect(preview.estimatedTokens).toBe(estimateMessages(payload))
+    expect(previewSummary(preview)).toContain('略过 1 条更早的消息')
+    expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
+  })
 })
 
 function userCosting(tokens: number): OaiMessage {
@@ -535,4 +880,41 @@ function noticeOf(state: VerificationState): string {
   expect(payload[0]?.content).toBe(systemPrompt())
   expect(payload[1]?.role).toBe('system')
   return String(payload[1]?.content)
+}
+
+const TRUNCATION_NOTICE = 'Older tool results were truncated to fit the context window. They are incomplete. Do not treat them as the full output. Re-run the tool if you need the missing part.'
+
+function contextWindowCovering(minBudget: number): number {
+  let contextWindow = Math.max(1_280, Math.ceil(minBudget / 0.8))
+  while (promptBudget(contextWindow) < minBudget) contextWindow += 1
+  return contextWindow
+}
+
+function toolCall(id: string, script: string): OaiMessage {
+  return {
+    role: 'assistant',
+    content: null,
+    tool_calls: [{ id, type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script }) } }],
+  }
+}
+
+function toolResult(id: string, content: OaiMessage['content']): OaiMessage {
+  return { role: 'tool', tool_call_id: id, content }
+}
+
+function toolText(omitted: number): string {
+  const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
+  const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
+  return `${'H'.repeat(headChars)}${'m'.repeat(omitted)}${'T'.repeat(tailChars)}`
+}
+
+function overKeep(label: string): string {
+  return `${label}${'Z'.repeat(TOOL_RESULT_KEEP_CHARS)}`
+}
+
+function expectedExcerpt(text: string): string {
+  const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
+  const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
+  const omitted = text.length - TOOL_RESULT_KEEP_CHARS
+  return `${text.slice(0, headChars)}\n# +${omitted}\n${text.slice(text.length - tailChars)}`
 }
