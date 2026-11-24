@@ -75,5 +75,45 @@ describe('send budget', () => {
     expect(useIde.getState().sessions[0]?.messages.map((message) => message.role)).toEqual(['user', 'assistant'])
     expect(useIde.getState().sessions[0]?.messages[1]?.content).toBe('好')
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'dirty', saved: 'clean' })
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as { body?: string } | undefined)?.body)) as { messages: { content?: unknown }[] }
+    expect(JSON.stringify(body.messages)).not.toContain('Current budget')
+  })
+
+  it('sends the budget notice with the first request and does not store it', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse([
+      sse({ choices: [{ delta: { content: '好' } }], usage: { prompt_tokens: 12, completion_tokens: 1 } }),
+      'data: [DONE]\n\n',
+    ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const id = 's3'
+    useIde.setState({
+      running: false,
+      activeSessionId: id,
+      settings: { ...defaultSettings, maxRequests: 4, maxSessionTokens: 80_000 },
+      buffers: { 'a.js': { content: 'dirty', saved: 'clean' } },
+      activePath: null,
+      selection: null,
+      sessions: [{
+        id,
+        title: '新对话',
+        messages: [],
+        transcript: [],
+        updatedAt: 1,
+        usage: { ...emptyUsage, promptTokens: 30, completionTokens: 10 },
+      }],
+    })
+    const started = await useIde.getState().send('你好', [])
+    expect(started).toBe(true)
+    await vi.waitFor(() => {
+      expect(useIde.getState().running).toBe(false)
+    })
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as { body?: string } | undefined)?.body)) as { messages: { role: string; content?: unknown }[] }
+    const notice = body.messages.find((message) => message.role === 'system' && String(message.content).startsWith('Current budget'))
+    expect(String(notice?.content)).toContain('This is request 1 of 4, so 3 further completions may follow.')
+    expect(String(notice?.content)).toContain('estimate')
+    expect(String(notice?.content)).toContain('The cap is')
+    expect(useIde.getState().sessions[0]?.messages[1]?.content).toBe('好')
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current budget')
+    expect(useIde.getState().buffers['a.js']).toEqual({ content: 'dirty', saved: 'clean' })
   })
 })

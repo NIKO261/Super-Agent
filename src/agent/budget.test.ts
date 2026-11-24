@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeLimit, budgetStartMessage, budgetStopMessage, checkBudget } from './budget'
+import { activeLimit, BUDGET_NOTICE_PREFIX, budgetNotice, budgetStartMessage, budgetStopMessage, checkBudget } from './budget'
 
 describe('budget gate', () => {
   it('allows a request under the limit', () => {
@@ -52,5 +52,61 @@ describe('budget gate', () => {
     expect(start).not.toContain('继续')
     const already = budgetStartMessage({ ok: false, requests: false, tokens: true }, { maxSessionTokens: 100 }, 150, 20)
     expect(already).toContain('到达上限')
+  })
+})
+
+describe('budget notice', () => {
+  it('stays off when both caps are inactive', () => {
+    const input = { requestsSent: 4, sessionTokens: 9_000, promptTokens: 800 }
+    expect(budgetNotice(input)).toBeNull()
+    expect(budgetNotice({ ...input, maxRequests: 0, maxSessionTokens: 0 })).toBeNull()
+    expect(budgetNotice({ ...input, maxRequests: undefined, maxSessionTokens: undefined })).toBeNull()
+    expect(budgetNotice({ ...input, maxRequests: -3, maxSessionTokens: Number.NaN })).toBeNull()
+    expect(budgetNotice({ ...input, maxRequests: Number.POSITIVE_INFINITY, maxSessionTokens: -1 })).toBeNull()
+  })
+
+  it('counts this attempt the way the loop does, and names how many may follow', () => {
+    expect(budgetNotice({ maxRequests: 5, requestsSent: 0, sessionTokens: 0, promptTokens: 10 })).toBe(
+      `${BUDGET_NOTICE_PREFIX}: This is request 1 of 5, so 4 further completions may follow.`,
+    )
+    expect(budgetNotice({ maxRequests: 5, requestsSent: 2, sessionTokens: 0, promptTokens: 10 })).toBe(
+      `${BUDGET_NOTICE_PREFIX}: This is request 3 of 5, so 2 further completions may follow.`,
+    )
+    expect(budgetNotice({ maxRequests: 5, requestsSent: 3, sessionTokens: 0, promptTokens: 10 })).toBe(
+      `${BUDGET_NOTICE_PREFIX}: This is request 4 of 5, so 1 further completion may follow.`,
+    )
+  })
+
+  it('tells the model to wrap up on the last allowed request', () => {
+    const text = budgetNotice({ maxRequests: 1, requestsSent: 0, sessionTokens: 0, promptTokens: 10 })
+    expect(text).toBe(
+      `${BUDGET_NOTICE_PREFIX}: This is request 1 of 1, so no further completions may follow. This is the last allowed request. Finish in this reply and do not start tool work you cannot finish.`,
+    )
+  })
+
+  it('states the token estimate, including this prompt, and wraps up when the remainder is small', () => {
+    const roomy = budgetNotice({ maxSessionTokens: 8000, requestsSent: 0, sessionTokens: 1200, promptTokens: 800 })
+    expect(roomy).toBe(
+      `${BUDGET_NOTICE_PREFIX}: Session tokens already used are about 1.2k (estimate). This prompt is about 800 (estimate, including this notice). The cap is 8.0k. About 6.0k tokens remain for this completion and later prompts (estimate).`,
+    )
+    expect(roomy).not.toContain('Finish in this reply')
+
+    const tight = budgetNotice({ maxSessionTokens: 2000, requestsSent: 4, sessionTokens: 1000, promptTokens: 800 })
+    expect(tight).toContain('Session tokens already used are about 1.0k (estimate).')
+    expect(tight).toContain('This prompt is about 800 (estimate, including this notice).')
+    expect(tight).toContain('The cap is 2.0k.')
+    expect(tight).toContain('About 200 tokens remain for this completion and later prompts (estimate).')
+    expect(tight).toContain('too small for another meaningful follow-up after this completion')
+    expect(tight).toContain('Finish in this reply and do not start tool work you cannot finish.')
+    expect(tight).not.toContain('request')
+  })
+
+  it('names both caps, and both reasons to wrap up', () => {
+    const text = budgetNotice({ maxRequests: 1, maxSessionTokens: 2000, requestsSent: 0, sessionTokens: 1000, promptTokens: 800 })
+    expect(text?.startsWith(`${BUDGET_NOTICE_PREFIX}: `)).toBe(true)
+    expect(text).toContain('This is request 1 of 1, so no further completions may follow.')
+    expect(text).toContain('About 200 tokens remain for this completion and later prompts (estimate).')
+    expect(text).toContain('This is the last allowed request, and the remaining token room is too small for another meaningful follow-up after this completion.')
+    expect(text).toContain('do not start tool work you cannot finish.')
   })
 })

@@ -25,6 +25,13 @@ export function composePreview(input: {
   mentions: readonly MentionFile[]
   /** Same in-memory evidence the status bar is showing. */
   verification?: VerificationState | null
+  /** Same caps the send will use. Inactive caps add nothing. */
+  maxRequests?: number
+  maxSessionTokens?: number
+  /** Completions already sent in this user turn. The compose box passes 0 before the first send. */
+  requestsSent?: number
+  /** Prompt + completion tokens already counted for the session. */
+  sessionTokens?: number
 }): ComposePreview {
   const plan = resolveSubmit(input.draft)
   if (plan.type === 'help' || plan.type === 'new') return { kind: 'local' }
@@ -51,6 +58,10 @@ export function composePreview(input: {
       contextWindow: input.contextWindow,
       mode: resolved,
       verification: input.verification,
+      maxRequests: input.maxRequests,
+      maxSessionTokens: input.maxSessionTokens,
+      requestsSent: input.requestsSent,
+      sessionTokens: input.sessionTokens,
     }),
   }
 }

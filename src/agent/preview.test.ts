@@ -3,7 +3,8 @@ import { emptyVerification, type CommandDisposition, type VerificationState } fr
 import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
 import { systemPrompt, userContent } from './prompt'
-import { estimateMessages, fitMessages, promptBudget } from './usage'
+import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
+import { estimateMessages, fitMessages, formatTokens, promptBudget } from './usage'
 import { MENTION_INLINE_LINES, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
@@ -844,6 +845,124 @@ describe('request preview', () => {
     expect(preview.estimatedTokens).toBe(estimateMessages(payload))
     expect(previewSummary(preview)).toContain('略过 1 条更早的消息')
     expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
+  })
+})
+
+describe('budget notice on the request', () => {
+  const pending = pendingTranscript([{ role: 'user', content: '先看测试' }], '现在', [], 'test')
+
+  it('adds nothing when both caps are inactive', () => {
+    const plain = fittedPayload(pending, 'default', 32_768)
+    expect(fittedPayload(pending, 'default', 32_768, null, null)).toEqual(plain)
+    expect(fittedPayload(pending, 'default', 32_768, null, { maxRequests: 0, maxSessionTokens: 0, requestsSent: 3, sessionTokens: 90 })).toEqual(plain)
+    expect(fittedPayload(pending, 'default', 32_768, null, { maxRequests: Number.NaN, maxSessionTokens: -2 })).toEqual(plain)
+    expect(JSON.stringify(plain)).not.toContain(BUDGET_NOTICE_PREFIX)
+    const preview = buildRequestPreview({
+      transcript: [{ role: 'user', content: '先看测试' }],
+      user: '现在',
+      model: 'test',
+      contextWindow: 32_768,
+      maxRequests: 0,
+      maxSessionTokens: 0,
+      requestsSent: 0,
+      sessionTokens: 40,
+    })
+    expect(preview.kept.some((line) => line.label === '预算')).toBe(false)
+    expect(preview.estimatedTokens).toBe(estimateMessages(plain))
+  })
+
+  it('rebuilds the notice for this request and counts it in the estimate', () => {
+    const source = pending.map((message) => ({ ...message }))
+    const payload = fittedPayload(pending, 'default', 32_768, null, {
+      maxRequests: 5,
+      maxSessionTokens: 80_000,
+      requestsSent: 2,
+      sessionTokens: 1_200,
+    })
+    expect(source).toEqual(pending)
+    expect(JSON.stringify(pending)).not.toContain(BUDGET_NOTICE_PREFIX)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    const notice = String(payload[1]?.content)
+    expect(notice.startsWith(`${BUDGET_NOTICE_PREFIX}: `)).toBe(true)
+    expect(notice).toContain('This is request 3 of 5, so 2 further completions may follow.')
+    const estimate = estimateMessages(payload)
+    expect(notice).toContain(`This prompt is about ${formatTokens(estimate)} (estimate, including this notice).`)
+    expect(notice).toContain(`Session tokens already used are about ${formatTokens(1_200)} (estimate).`)
+    expect(notice).toContain(`The cap is ${formatTokens(80_000)}.`)
+    expect(notice).toContain(`About ${formatTokens(80_000 - 1_200 - estimate)} tokens remain`)
+    expect(80_000 - 1_200 - estimate).toBeGreaterThan(MEANINGFUL_FOLLOW_UP_TOKENS)
+    expect(notice).not.toContain('Finish in this reply')
+    const preview = buildRequestPreview({
+      transcript: [{ role: 'user', content: '先看测试' }],
+      user: '现在',
+      model: 'test',
+      contextWindow: 32_768,
+      maxRequests: 5,
+      maxSessionTokens: 80_000,
+      requestsSent: 2,
+      sessionTokens: 1_200,
+    })
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '预算' })
+    expect(preview.estimatedTokens).toBe(estimate)
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(preview.estimatedTokens).toBeGreaterThan(estimateMessages(fittedPayload(pending, 'default', 32_768)))
+  })
+
+  it('wraps up when this request is last or the token remainder cannot fund another follow-up', () => {
+    const last = fittedPayload(pending, 'default', 32_768, null, { maxRequests: 1, requestsSent: 0, sessionTokens: 0 })
+    const lastText = String(last[1]?.content)
+    expect(lastText).toContain('This is request 1 of 1, so no further completions may follow.')
+    expect(lastText).toContain('This is the last allowed request.')
+    expect(lastText).toContain('Finish in this reply and do not start tool work you cannot finish.')
+    expect(lastText).not.toContain('too small')
+
+    const cap = 200_000
+    const probe = fittedPayload(pending, 'default', 32_768, null, { maxSessionTokens: cap, sessionTokens: 0, requestsSent: 0 })
+    const sessionTokens = cap - estimateMessages(probe) - 200
+    const tight = fittedPayload(pending, 'default', 32_768, null, { maxSessionTokens: cap, sessionTokens, requestsSent: 0 })
+    const remain = cap - sessionTokens - estimateMessages(tight)
+    expect(remain).toBeGreaterThan(0)
+    expect(remain).toBeLessThan(MEANINGFUL_FOLLOW_UP_TOKENS)
+    const tightText = String(tight[1]?.content)
+    expect(tightText).toContain(`About ${formatTokens(remain)} tokens remain for this completion and later prompts (estimate).`)
+    expect(tightText).toContain('too small for another meaningful follow-up after this completion')
+    expect(tightText).toContain('do not start tool work you cannot finish.')
+    expect(tightText).not.toContain('request')
+  })
+
+  it('sits with the omission and verification notices and still fits the prompt budget', () => {
+    const contextWindow = 4096
+    const verification = evidence('npm test', 0, { fresh: true })
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: '旧'.repeat(8000) },
+      { role: 'assistant', content: '以前' },
+    ]
+    const payload = fittedPayload(transcript, 'default', contextWindow, verification, {
+      maxRequests: 4,
+      maxSessionTokens: 50_000,
+      requestsSent: 1,
+      sessionTokens: 100,
+    })
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(String(payload[1]?.content)).toContain('Earlier conversation was omitted to fit the context window')
+    expect(String(payload[2]?.content)).toContain('Current verification evidence')
+    expect(String(payload[3]?.content)).toContain('This is request 2 of 4, so 2 further completions may follow.')
+    expect(String(payload[3]?.content)).toContain(`This prompt is about ${formatTokens(estimateMessages(payload))} (estimate, including this notice).`)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(JSON.stringify(transcript)).not.toContain(BUDGET_NOTICE_PREFIX)
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: '以前',
+      model: 'test',
+      contextWindow,
+      verification,
+      maxRequests: 4,
+      maxSessionTokens: 50_000,
+      requestsSent: 1,
+      sessionTokens: 100,
+    })
+    expect(preview.kept.slice(0, 4).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '验证证据', '预算'])
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
   })
 })
 

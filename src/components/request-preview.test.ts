@@ -163,4 +163,47 @@ describe('compose preview', () => {
     expect(JSON.stringify(tight.preview)).not.toContain('base64')
     expect(JSON.stringify(tight.preview)).not.toContain('旧'.repeat(40))
   })
+
+  it('shows a budget notice before the first send and can use live counters', () => {
+    const base = {
+      transcript: [] as { role: 'user'; content: string }[],
+      draft: '修一下',
+      images: [] as string[],
+      model: 'qwen2.5-coder:7b',
+      contextWindow: 32_768,
+      frontend: false,
+      selection: null,
+      activePath: null,
+      mentions: [],
+    }
+    const bare = composePreview(base)
+    const ready = composePreview({ ...base, maxRequests: 5, maxSessionTokens: 0, requestsSent: 0, sessionTokens: 30 })
+    const later = composePreview({ ...base, maxRequests: 100, requestsSent: 99, sessionTokens: 30 })
+    expect(bare.kind).toBe('ready')
+    expect(ready.kind).toBe('ready')
+    expect(later.kind).toBe('ready')
+    if (bare.kind !== 'ready' || ready.kind !== 'ready' || later.kind !== 'ready') return
+    expect(bare.preview.kept.some((line) => line.label === '预算')).toBe(false)
+    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '预算', '修一下'])
+    expect(ready.preview.estimatedTokens).toBeGreaterThan(bare.preview.estimatedTokens)
+    expect(ready.preview.estimatedTokens).toBe(ready.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(later.preview.estimatedTokens).not.toBe(ready.preview.estimatedTokens)
+    expect(later.preview.kept.some((line) => line.label === '预算')).toBe(true)
+
+    const withEvidence = composePreview({
+      ...base,
+      maxRequests: 4,
+      maxSessionTokens: 80_000,
+      requestsSent: 0,
+      sessionTokens: 100,
+      verification: {
+        editEpoch: 1,
+        lastCommand: null,
+        lastTest: { command: 'npm test', code: 0, outputExcerpt: 'secret', at: 1, disposition: 'ran', fresh: true },
+      },
+    })
+    expect(withEvidence.kind).toBe('ready')
+    if (withEvidence.kind !== 'ready') return
+    expect(withEvidence.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '预算', '修一下'])
+  })
 })

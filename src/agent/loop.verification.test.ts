@@ -114,35 +114,52 @@ describe('verification evidence on the model request', () => {
     expect(second).not.toContain('base64')
   })
 
-  it('counts the notice in the loop budget', async () => {
-    const bare = buildRequestPreview({ transcript: [], user: 'go', model: 'test', contextWindow: 32_768 })
-    const withEvidence = buildRequestPreview({
-      transcript: [],
+  it('counts the verification notice in the loop budget on top of the budget notice', async () => {
+    const cap = 80_000
+    const shared = {
+      transcript: [] as [],
       user: 'go',
       model: 'test',
       contextWindow: 32_768,
-      verification: passed,
-    })
-    expect(withEvidence.estimatedTokens).toBeGreaterThan(bare.estimatedTokens)
+      maxSessionTokens: cap,
+      requestsSent: 0,
+    }
+    let sessionTokens = 0
+    let bare = buildRequestPreview({ ...shared, sessionTokens })
+    let evidence = buildRequestPreview({ ...shared, sessionTokens, verification: passed })
+    expect(evidence.estimatedTokens).toBeGreaterThan(bare.estimatedTokens)
+    sessionTokens = cap - evidence.estimatedTokens
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      bare = buildRequestPreview({ ...shared, sessionTokens })
+      evidence = buildRequestPreview({ ...shared, sessionTokens, verification: passed })
+      if (sessionTokens + evidence.estimatedTokens >= cap && sessionTokens + bare.estimatedTokens < cap) break
+      sessionTokens = cap - evidence.estimatedTokens
+    }
+    expect(sessionTokens + evidence.estimatedTokens).toBeGreaterThanOrEqual(cap)
+    expect(sessionTokens + bare.estimatedTokens).toBeLessThan(cap)
+
     const fetchMock = vi.fn().mockResolvedValue(streamResponse(textChunks('好')))
     vi.stubGlobal('fetch', fetchMock)
     const io = ioFor(new MemoryWorkspace({}))
     const allowed = await runTurn({
-      settings: { ...settings, maxSessionTokens: withEvidence.estimatedTokens },
+      settings: { ...settings, maxSessionTokens: cap },
       transcript: [],
       user: 'go',
-      sessionTokens: 0,
+      sessionTokens,
       signal: new AbortController().signal,
       io,
       onUpdate: () => undefined,
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(allowed.stopped).toBeUndefined()
+    expect(JSON.stringify(sent(fetchMock.mock.calls[0] ?? []))).toContain('Current budget')
+    expect(JSON.stringify(sent(fetchMock.mock.calls[0] ?? []))).not.toContain('Current verification evidence')
+    expect(JSON.stringify(allowed.transcript)).not.toContain('Current budget')
     const blocked = await runTurn({
-      settings: { ...settings, maxSessionTokens: withEvidence.estimatedTokens },
+      settings: { ...settings, maxSessionTokens: cap },
       transcript: [],
       user: 'go',
-      sessionTokens: 0,
+      sessionTokens,
       verification: passed,
       signal: new AbortController().signal,
       io,
@@ -152,6 +169,7 @@ describe('verification evidence on the model request', () => {
     expect(blocked.stopped).toBe('budget')
     expect(blocked.content).toContain('暂停')
     expect(JSON.stringify(blocked.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(blocked.transcript)).not.toContain('Current budget')
   })
 })
 

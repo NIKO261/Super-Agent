@@ -73,6 +73,71 @@ export function budgetStartMessage(block: BudgetBlock, limits: BudgetLimits, ses
   return '已到预算上限，没有发送。可以在设置里调高上限，或新开一个对话。'
 }
 
-function finite(value: number): number {
+/** Stable prefix for the request-only budget notice. It is not stored on the transcript. */
+export const BUDGET_NOTICE_PREFIX = 'Current budget'
+
+/**
+ * Tokens that must remain after this prompt for a completion and a later prompt.
+ * Below this, another tool round cannot finish, so the notice tells the model to wrap up.
+ */
+export const MEANINGFUL_FOLLOW_UP_TOKENS = 1024
+
+export type RequestBudget = {
+  maxRequests?: number
+  maxSessionTokens?: number
+  /** Completions already sent in this user turn. This attempt is the next one. */
+  requestsSent?: number
+  /** Prompt + completion tokens already counted for the session. */
+  sessionTokens?: number
+}
+
+/**
+ * English system notice for the payload that is about to be sent.
+ * Null when neither cap is active. Counts are exact; token figures are local estimates.
+ * `promptTokens` must be the fitted prompt including this notice.
+ */
+export function budgetNotice(input: RequestBudget & { promptTokens: number }): string | null {
+  const requestLimit = activeLimit(input.maxRequests)
+  const tokenLimit = activeLimit(input.maxSessionTokens)
+  if (requestLimit == null && tokenLimit == null) return null
+
+  const parts: string[] = []
+  let lastRequest = false
+  if (requestLimit != null) {
+    const index = Math.max(0, Math.floor(finite(input.requestsSent))) + 1
+    const follow = Math.max(0, requestLimit - index)
+    lastRequest = follow === 0
+    const followText = follow === 0
+      ? 'no further completions may follow'
+      : follow === 1
+        ? '1 further completion may follow'
+        : `${follow} further completions may follow`
+    parts.push(`This is request ${index} of ${requestLimit}, so ${followText}.`)
+  }
+
+  let tightTokens = false
+  if (tokenLimit != null) {
+    const used = Math.max(0, finite(input.sessionTokens))
+    const prompt = Math.max(0, finite(input.promptTokens))
+    const remain = tokenLimit - used - prompt
+    tightTokens = remain < MEANINGFUL_FOLLOW_UP_TOKENS
+    parts.push(
+      `Session tokens already used are about ${formatTokens(used)} (estimate). This prompt is about ${formatTokens(prompt)} (estimate, including this notice). The cap is ${formatTokens(tokenLimit)}. About ${formatTokens(Math.max(0, remain))} tokens remain for this completion and later prompts (estimate).`,
+    )
+  }
+
+  if (lastRequest || tightTokens) {
+    const why = lastRequest && tightTokens
+      ? 'This is the last allowed request, and the remaining token room is too small for another meaningful follow-up after this completion.'
+      : lastRequest
+        ? 'This is the last allowed request.'
+        : 'The remaining token room is too small for another meaningful follow-up after this completion.'
+    parts.push(`${why} Finish in this reply and do not start tool work you cannot finish.`)
+  }
+
+  return `${BUDGET_NOTICE_PREFIX}: ${parts.join(' ')}`
+}
+
+function finite(value: number | null | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
