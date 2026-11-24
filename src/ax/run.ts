@@ -176,24 +176,90 @@ async function snapshotForDelete(io: AxIo, path: string): Promise<EditRecord[]> 
   return edits
 }
 
+// A long hit list stays one line: a short head, # +N hidden line numbers, and a short tail.
+const RP_LINE_LIST = 12
+
 function replaceOnce(content: string, oldText: string, next: string): string {
-  const exact = findOnce(content, oldText)
-  if (exact === 'many') throw new AxError('rp matched >1')
-  if (exact !== null) return content.slice(0, exact) + next + content.slice(exact + oldText.length)
+  if (oldText.length === 0) throw new AxError('rp matched >1')
+  const exact = matchSpans(content, oldText)
+  if (exact.length > 1) throw new AxError(manyError(content, exact))
+  if (exact.length === 1) {
+    const at = exact[0] ?? 0
+    return content.slice(0, at) + next + content.slice(at + oldText.length)
+  }
   // Windows files usually use CRLF while the agent writes LF. Retry in the file's own line endings.
   if (usesCrlf(content)) {
     const oldCrlf = toCrlf(oldText)
-    const hit = findOnce(content, oldCrlf)
-    if (hit === 'many') throw new AxError('rp matched >1')
-    if (hit !== null) return content.slice(0, hit) + toCrlf(next) + content.slice(hit + oldCrlf.length)
+    const hit = matchSpans(content, oldCrlf)
+    if (hit.length > 1) throw new AxError(manyError(content, hit))
+    if (hit.length === 1) {
+      const at = hit[0] ?? 0
+      return content.slice(0, at) + toCrlf(next) + content.slice(at + oldCrlf.length)
+    }
   }
-  throw new AxError('rp no match')
+  const searched = usesCrlf(content) ? toCrlf(oldText) : oldText
+  throw new AxError(missError(content, searched))
 }
 
-function findOnce(content: string, needle: string): number | 'many' | null {
-  const first = content.indexOf(needle)
-  if (first < 0) return null
-  return content.indexOf(needle, first + needle.length) >= 0 ? 'many' : first
+/** Non-overlapping exact spans, same advance as a single second-match check. */
+function matchSpans(content: string, needle: string): number[] {
+  const spans: number[] = []
+  let from = 0
+  while (from <= content.length) {
+    const at = content.indexOf(needle, from)
+    if (at < 0) break
+    spans.push(at)
+    from = at + needle.length
+  }
+  return spans
+}
+
+function manyError(content: string, spans: readonly number[]): string {
+  return `rp matched >1 ${formatLocations(lineNumbers(content, spans))}`
+}
+
+function missError(content: string, needle: string): string {
+  const lines = firstLineHits(content, needle)
+  if (lines.length === 0) return 'rp no match'
+  return `rp no match ${formatLocations(lines)}`
+}
+
+function formatLocations(lines: readonly number[]): string {
+  return `(${lines.length}) ${formatLineList(lines)}`
+}
+
+function formatLineList(lines: readonly number[]): string {
+  if (lines.length <= RP_LINE_LIST) return lines.join(', ')
+  const tail = Math.ceil(RP_LINE_LIST / 2)
+  const head = RP_LINE_LIST - tail
+  const hidden = lines.length - RP_LINE_LIST
+  return [...lines.slice(0, head), `# +${hidden}`, ...lines.slice(lines.length - tail)].join(', ')
+}
+
+/** 1-based line of each offset. A `\n` starts the next line, matching `splitLines`. */
+function lineNumbers(content: string, offsets: readonly number[]): number[] {
+  const lines: number[] = []
+  let line = 1
+  let cursor = 0
+  for (const offset of offsets) {
+    while (cursor < offset) {
+      if (content[cursor] === '\n') line += 1
+      cursor += 1
+    }
+    lines.push(line)
+  }
+  return lines
+}
+
+function firstLineHits(content: string, needle: string): number[] {
+  const line = splitLines(needle).find((part) => part !== '')
+  if (line === undefined) return []
+  const hits: number[] = []
+  const lines = splitLines(content)
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index] === line) hits.push(index + 1)
+  }
+  return hits
 }
 
 async function ls(io: AxIo, cwd: string, path: string | undefined): Promise<string> {

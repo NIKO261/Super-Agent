@@ -40,8 +40,8 @@ const TOOLS = `# Tools
 ax is the only tool. One call is one plain Ax script from the workspace root, not a markdown fence. cd does not carry over.
 - Batch steps you already know. Not one call per command. Look before you edit unless the turn has the text: rg, then cat path a:b. A long cat keeps a head and a tail (160 lines); # +N mid-output omits N lines. rg at 40.
 - A cat line is 12|text. Drop the 12| and @ header; not file text. … is clipped; cat a shorter range. Copy the rest indented.
-- rp for a local edit. write only to create a file or replace it all. The old span must occur once. A line that is only ~ splits old from new. A line that is only . ends the body. No <lines> or </lines>. LF matches a CRLF file; the file keeps its newlines.
-- On "rp matched >1" or "rp no match", cat the slice and retry once. Do not guess or resend the same script.
+- rp for a local edit. write only creates a file or replaces it all. Span must occur once. A line that is only ~ splits old from new; only . ends the body. No <lines> or </lines>. LF matches a CRLF file; it keeps CRLF.
+- On "rp matched >1" or "rp no match", the error lists the count and line numbers, so tighten the old span or cat that slice; do not resend it.
 - A path changed only if that step printed ok and the path. A line that starts with ! failed. Later steps did not run; earlier ok steps did. Never say a file changed after a !.
 - ps is one PowerShell command for a test, build, or git, never to read or edit. # +N mid-log omits N chars. ! rejected means stop.
 - Do not invent paths or commands. Paths come from the message, ls, tree, rg, or stat. rg is a literal or /regex/, then an optional glob, with no flags.

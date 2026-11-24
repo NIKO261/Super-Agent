@@ -25,9 +25,10 @@ describe('ax line endings', () => {
   it('rp still reports ambiguity and misses on CRLF files', async () => {
     const workspace = new MemoryWorkspace({ 'a.txt': 'x\r\nx\r\n' })
     const many = await runAx(['rp a.txt', 'x', '~', 'y', '.'].join('\n'), ioFor(workspace))
-    expect(many.output).toContain('matched >1')
+    expect(many.output).toBe('! rp matched >1 (2) 1, 2')
+    expect(await workspace.read('a.txt')).toBe('x\r\nx\r\n')
     const none = await runAx(['rp a.txt', 'nope', '~', 'y', '.'].join('\n'), ioFor(workspace))
-    expect(none.output).toContain('no match')
+    expect(none.output).toBe('! rp no match')
   })
 
   it('write keeps the line endings of the file it overwrites', async () => {

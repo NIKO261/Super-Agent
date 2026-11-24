@@ -60,7 +60,118 @@ describe('ax', () => {
     const workspace = new MemoryWorkspace({ 'a.txt': 'same\nsame\n' })
     const result = await runAx(['rp a.txt', 'same', '~', 'other', '.'].join('\n'), io(workspace))
     expect(result.ok).toBe(false)
-    expect(result.output).toContain('rp matched >1')
+    expect(result.output).toBe('! rp matched >1 (2) 1, 2')
+    expect(await workspace.read('a.txt')).toBe('same\nsame\n')
+  })
+
+  it('lists the start line of every match', async () => {
+    const lines = Array.from({ length: 90 }, (_, index) => (index === 3 || index === 17 || index === 89 ? 'same' : `L${index + 1}`))
+    const workspace = new MemoryWorkspace({ 'a.txt': lines.join('\n') })
+    const result = await runAx(['rp a.txt', 'same', '~', 'other', '.'].join('\n'), io(workspace))
+    expect(result.output).toBe('! rp matched >1 (3) 4, 18, 90')
+
+    const block = new MemoryWorkspace({ 'b.txt': 'a\nb\nc\nb\nc\n' })
+    const spans = await runAx(['rp b.txt', 'b', 'c', '~', 'B', 'C', '.'].join('\n'), io(block))
+    expect(spans.output).toBe('! rp matched >1 (2) 2, 4')
+
+    const row = new MemoryWorkspace({ 'c.txt': 'aa aa\n' })
+    const twice = await runAx(['rp c.txt', 'aa', '~', 'Z', '.'].join('\n'), io(row))
+    expect(twice.output).toBe('! rp matched >1 (2) 1, 1')
+    expect(await row.read('c.txt')).toBe('aa aa\n')
+  })
+
+  it('counts non-overlapping spans and stays quiet when only one matches', async () => {
+    const once = new MemoryWorkspace({ 'a.txt': 'aaa\n' })
+    const replaced = await runAx(['rp a.txt', 'aa', '~', 'Z', '.'].join('\n'), io(once))
+    expect(replaced.ok).toBe(true)
+    expect(replaced.output).toBe('ok a.txt')
+    expect(await once.read('a.txt')).toBe('Za\n')
+
+    const twice = new MemoryWorkspace({ 'a.txt': 'aaaa\n' })
+    const ambiguous = await runAx(['rp a.txt', 'aa', '~', 'Z', '.'].join('\n'), io(twice))
+    expect(ambiguous.output).toBe('! rp matched >1 (2) 1, 1')
+    expect(await twice.read('a.txt')).toBe('aaaa\n')
+  })
+
+  it('keeps a short head and tail when many lines match', async () => {
+    const dozen = new MemoryWorkspace({ 'a.txt': Array.from({ length: 12 }, () => 'same').join('\n') })
+    const all = await runAx(['rp a.txt', 'same', '~', 'other', '.'].join('\n'), io(dozen))
+    expect(all.output).toBe('! rp matched >1 (12) 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12')
+    expect(all.output).not.toContain('# +')
+
+    const more = new MemoryWorkspace({ 'a.txt': Array.from({ length: 13 }, () => 'same').join('\n') })
+    const capped = await runAx(['rp a.txt', 'same', '~', 'other', '.'].join('\n'), io(more))
+    expect(capped.output).toBe('! rp matched >1 (13) 1, 2, 3, 4, 5, 6, # +1, 8, 9, 10, 11, 12, 13')
+
+    const sparseLines = Array.from({ length: 105 }, () => 'other')
+    for (const line of [1, 2, 3, 4, 5, 6, 50, 100, 101, 102, 103, 104, 105]) sparseLines[line - 1] = 'same'
+    const sparse = new MemoryWorkspace({ 'a.txt': sparseLines.join('\n') })
+    const hidden = await runAx(['rp a.txt', 'same', '~', 'other', '.'].join('\n'), io(sparse))
+    expect(hidden.output).toBe('! rp matched >1 (13) 1, 2, 3, 4, 5, 6, # +1, 100, 101, 102, 103, 104, 105')
+    expect(hidden.output).not.toContain('omitted')
+  })
+
+  it('hints exact lines of the first old line and stays plain when that line is absent', async () => {
+    const hinted = new MemoryWorkspace({
+      'a.txt': ['alpha', 'keep me', 'beta', 'keep me', 'keep me please'].join('\n'),
+    })
+    const hit = await runAx(['rp a.txt', 'keep me', 'missing', '~', 'x', '.'].join('\n'), io(hinted))
+    expect(hit.output).toBe('! rp no match (2) 2, 4')
+    expect(await hinted.read('a.txt')).toContain('keep me please')
+
+    const lead = new MemoryWorkspace({ 'a.txt': 'above\nkeep\nbelow\n' })
+    const led = await runAx(['rp a.txt', '', 'keep', 'missing', '~', 'x', '.'].join('\n'), io(lead))
+    expect(led.output).toBe('! rp no match (1) 2')
+
+    const spaces = new MemoryWorkspace({ 'a.txt': '  keep\nkeep\n' })
+    const spaced = await runAx(['rp a.txt', '  keep', 'tail', '~', 'x', '.'].join('\n'), io(spaces))
+    expect(spaced.output).toBe('! rp no match (1) 1')
+
+    const partial = new MemoryWorkspace({ 'a.txt': 'hello world\n' })
+    const none = await runAx(['rp a.txt', 'hello', 'nope', '~', 'x', '.'].join('\n'), io(partial))
+    expect(none.output).toBe('! rp no match')
+
+    const absent = new MemoryWorkspace({ 'a.txt': 'alpha\nbeta\n' })
+    const gone = await runAx(['rp a.txt', 'nope', '~', 'x', '.'].join('\n'), io(absent))
+    expect(gone.output).toBe('! rp no match')
+
+    const many = new MemoryWorkspace({ 'a.txt': Array.from({ length: 13 }, () => 'keep').join('\n') })
+    const capped = await runAx(['rp a.txt', 'keep', 'missing', '~', 'x', '.'].join('\n'), io(many))
+    expect(capped.output).toBe('! rp no match (13) 1, 2, 3, 4, 5, 6, # +1, 8, 9, 10, 11, 12, 13')
+  })
+
+  it('numbers a CRLF file the way cat would', async () => {
+    const manyFile = new MemoryWorkspace({ 'a.txt': 'a\r\nb\r\nc\r\nb\r\nc\r\n' })
+    const many = await runAx(['rp a.txt', 'b', 'c', '~', 'B', 'C', '.'].join('\n'), io(manyFile))
+    expect(many.output).toBe('! rp matched >1 (2) 2, 4')
+    expect(await manyFile.read('a.txt')).toBe('a\r\nb\r\nc\r\nb\r\nc\r\n')
+
+    const hinted = new MemoryWorkspace({ 'a.txt': 'one\r\ntwo\r\nthree\r\n' })
+    const miss = await runAx(['rp a.txt', 'two', 'missing', '~', 'x', '.'].join('\n'), io(hinted))
+    expect(miss.output).toBe('! rp no match (1) 2')
+    expect(await hinted.read('a.txt')).toBe('one\r\ntwo\r\nthree\r\n')
+
+    const plain = new MemoryWorkspace({ 'a.txt': 'one\r\ntwo\r\n' })
+    const none = await runAx(['rp a.txt', 'nope', '~', 'x', '.'].join('\n'), io(plain))
+    expect(none.output).toBe('! rp no match')
+
+    const quiet = new MemoryWorkspace({ 'a.txt': 'one\r\ntwo\r\nthree\r\n' })
+    const ok = await runAx(['rp a.txt', 'two', '~', 'dos', '.'].join('\n'), io(quiet))
+    expect(ok.output).toBe('ok a.txt')
+    expect(await quiet.read('a.txt')).toBe('one\r\ndos\r\nthree\r\n')
+  })
+
+  it('stops the script after a failed rp and keeps earlier ok steps', async () => {
+    const workspace = new MemoryWorkspace({ 'a.txt': 'same\nsame\n' })
+    const result = await runAx(
+      ['write b.txt', 'kept', '.', 'rp a.txt', 'same', '~', 'other', '.', 'write c.txt', 'nope', '.'].join('\n'),
+      io(workspace),
+    )
+    expect(result.ok).toBe(false)
+    expect(result.output).toBe('ok b.txt\n! rp matched >1 (2) 1, 2')
+    expect(await workspace.read('b.txt')).toBe('kept\n')
+    expect(await workspace.read('a.txt')).toBe('same\nsame\n')
+    await expect(workspace.read('c.txt')).rejects.toThrow()
   })
 
   it('rejects paths that leave the workspace', async () => {
