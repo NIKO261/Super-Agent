@@ -242,14 +242,22 @@ async function cat(io: AxIo, path: string, start?: number, end?: number): Promis
   const from = start ?? 1
   const to = end ?? lines.length
   if (from > lines.length) throw new AxError(`eof ${path} ${lines.length}L`)
-  const capped = Math.min(to, from + AX_LIMITS.cat - 1, lines.length)
-  const body = lines
-    .slice(from - 1, capped)
-    .map((line, index) => `${from + index}|${clipLine(line)}`)
+  const last = Math.min(to, lines.length)
+  if (last - from + 1 <= AX_LIMITS.cat) return `@ ${path} ${from}:${last}/${lines.length}\n${catLines(lines, from, last)}`
+  // Same split as clipBlock: the tail takes the extra line when the cap is odd. # +N is lines omitted between the two spans.
+  const tailCount = Math.ceil(AX_LIMITS.cat / 2)
+  const headCount = AX_LIMITS.cat - tailCount
+  const headEnd = from + headCount - 1
+  const tailStart = last - tailCount + 1
+  const header = `@ ${path} ${from}:${headEnd},${tailStart}:${last}/${lines.length}`
+  return `${header}\n${catLines(lines, from, headEnd)}\n# +${tailStart - headEnd - 1}\n${catLines(lines, tailStart, last)}`
+}
+
+function catLines(lines: string[], start: number, end: number): string {
+  return lines
+    .slice(start - 1, end)
+    .map((line, index) => `${start + index}|${clipLine(line)}`)
     .join('\n')
-  const header = `@ ${path} ${from}:${capped}/${lines.length}`
-  const more = Math.min(to, lines.length) - capped
-  return more > 0 ? `${header}\n${body}\n# +${more}` : `${header}\n${body}`
 }
 
 async function stat(io: AxIo, path: string): Promise<string> {

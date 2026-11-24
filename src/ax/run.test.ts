@@ -101,11 +101,72 @@ describe('ax', () => {
   })
 
   it('caps a long read', async () => {
-    const lines = Array.from({ length: 400 }, (_, index) => `line ${index + 1}`).join('\n')
-    const workspace = new MemoryWorkspace({ 'long.txt': `${lines}\n` })
+    expect(AX_LIMITS.cat).toBe(160)
+    const wide = 'w'.repeat(AX_LIMITS.line + 20)
+    const lines = Array.from({ length: 400 }, (_, index) => (index === 399 ? wide : `line ${index + 1}`))
+    const workspace = new MemoryWorkspace({ 'long.txt': `${lines.join('\n')}\n` })
     const result = await runAx('cat long.txt', io(workspace))
-    expect(result.output).toContain('@ long.txt 1:160/400')
-    expect(result.output).toContain('# +240')
+    const tailText = (line: number) => (line === 400 ? `${'w'.repeat(AX_LIMITS.line)}…` : `line ${line}`)
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`@ long.txt 1:80,321:400/400\n${numbered(1, 80)}\n# +240\n${numbered(321, 400, tailText)}`)
+    expect(result.output).not.toContain('# +truncated')
+    expect(result.output).not.toContain('w'.repeat(AX_LIMITS.line + 1))
+  })
+
+  it('clips an explicit range without lines outside it', async () => {
+    const workspace = new MemoryWorkspace({ 'long.txt': fileOf(400) })
+    const result = await runAx('cat long.txt 10:200', io(workspace))
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`@ long.txt 10:89,121:200/400\n${numbered(10, 89)}\n# +31\n${numbered(121, 200)}`)
+    expect(result.output).not.toContain('\n9|')
+    expect(result.output).not.toContain('\n90|')
+    expect(result.output).not.toContain('\n201|')
+  })
+
+  it('prints a range that already fits', async () => {
+    const workspace = new MemoryWorkspace({ 'long.txt': fileOf(400), 'fit.txt': fileOf(160) })
+    const slice = await runAx('cat long.txt 10:20', io(workspace))
+    expect(slice.ok).toBe(true)
+    expect(slice.output).toBe(`@ long.txt 10:20/400\n${numbered(10, 20)}`)
+    const exact = await runAx('cat long.txt 1:160', io(workspace))
+    expect(exact.output).toBe(`@ long.txt 1:160/400\n${numbered(1, 160)}`)
+    const whole = await runAx('cat fit.txt', io(workspace))
+    expect(whole.output).toBe(`@ fit.txt 1:160/160\n${numbered(1, 160)}`)
+    expect(slice.output).not.toContain('# +')
+    expect(exact.output).not.toContain('# +')
+    expect(whole.output).not.toContain('# +')
+  })
+
+  it('keeps both ends of a file just over the cap', async () => {
+    const workspace = new MemoryWorkspace({ 'over.txt': fileOf(161) })
+    const result = await runAx('cat over.txt', io(workspace))
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`@ over.txt 1:80,82:161/161\n${numbered(1, 80)}\n# +1\n${numbered(82, 161)}`)
+    expect(result.output).not.toContain('\n81|')
+  })
+
+  it('clips a range that starts after line 1', async () => {
+    const workspace = new MemoryWorkspace({ 'long.txt': fileOf(400) })
+    const result = await runAx('cat long.txt 2:400', io(workspace))
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(`@ long.txt 2:81,321:400/400\n${numbered(2, 81)}\n# +239\n${numbered(321, 400)}`)
+    expect(result.output).not.toContain('\n1|')
+    expect(result.output).not.toContain('\n82|')
+  })
+
+  it('leaves binary, empty, and past-the-end cat results unchanged', async () => {
+    const workspace = new MemoryWorkspace({ 'bin.txt': 'a\0b', 'empty.txt': '', 'short.txt': 'a\nb\nc\n' })
+    const binary = await runAx('cat bin.txt', io(workspace))
+    expect(binary.ok).toBe(false)
+    expect(binary.output).toBe('! binary bin.txt')
+    const empty = await runAx('cat empty.txt', io(workspace))
+    expect(empty.ok).toBe(true)
+    expect(empty.output).toBe('@ empty.txt 0L')
+    const eof = await runAx('cat short.txt 4', io(workspace))
+    expect(eof.ok).toBe(false)
+    expect(eof.output).toBe('! eof short.txt 3L')
+    const clamped = await runAx('cat short.txt 2:9', io(workspace))
+    expect(clamped.output).toBe('@ short.txt 2:3/3\n2|b\n3|c')
   })
 
   it('reports how many tree entries the cap left out', async () => {
@@ -254,6 +315,16 @@ describe('complete', () => {
     expect(completeLine('cat src/', paths).matches.length).toBe(2)
   })
 })
+
+function fileOf(count: number): string {
+  return `${Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')}\n`
+}
+
+function numbered(from: number, to: number, textAt: (line: number) => string = (line) => `line ${line}`): string {
+  const rows: string[] = []
+  for (let line = from; line <= to; line += 1) rows.push(`${line}|${textAt(line)}`)
+  return rows.join('\n')
+}
 
 async function passes(files: Record<string, string>): Promise<boolean> {
   const dir = await mkdtemp(join(tmpdir(), 'lumen-'))
