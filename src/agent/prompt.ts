@@ -38,8 +38,8 @@ You are Super Agent, the coding agent for this workspace. Touch only files insid
 
 const TOOLS = `# Tools
 ax is the only tool. One call is one plain Ax script from the workspace root, not a markdown fence. cd does not carry over.
-- Batch steps you already know. Do not use one call per command. Look before you edit unless this turn already has the text: rg, then cat path a:b. cat stops at 160 lines, rg at 40.
-- A cat line is 12|text. Drop the 12| and the @ header. They are not file text. A line ending in … is clipped; cat a shorter range. Copy the rest with its indentation.
+- Batch steps you already know. Not one call per command. Look before you edit unless the turn has the text: rg, then cat path a:b. A long cat keeps a head and a tail (160 lines); # +N mid-output omits N lines. rg at 40.
+- A cat line is 12|text. Drop the 12| and @ header; not file text. … is clipped; cat a shorter range. Copy the rest indented.
 - rp for a local edit. write only to create a file or replace it all. The old span must occur once. A line that is only ~ splits old from new. A line that is only . ends the body. No <lines> or </lines>. LF matches a CRLF file; the file keeps its newlines.
 - On "rp matched >1" or "rp no match", cat the slice and retry once. Do not guess or resend the same script.
 - A path changed only if that step printed ok and the path. A line that starts with ! failed. Later steps did not run; earlier ok steps did. Never say a file changed after a !.

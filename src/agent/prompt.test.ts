@@ -23,6 +23,8 @@ describe('system prompt', () => {
     expect(prompt).toContain('Do not write secrets')
     expect(prompt).toContain('Do not reply with only a plan')
     expect(prompt).toContain('200L')
+    expect(prompt).toContain('head and a tail')
+    expect(prompt).toContain('# +N mid-output omits N lines')
     expect(prompt).toContain('# +N mid-log omits N chars')
   })
 
