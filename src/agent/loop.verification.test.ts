@@ -22,6 +22,30 @@ const aborted: VerificationState = {
   lastTest: null,
 }
 
+const failed: VerificationState = {
+  editEpoch: 3,
+  lastCommand: { command: 'npm test', code: 1, outputExcerpt: leak, at: 3, disposition: 'ran' },
+  lastTest: { command: 'npm test', code: 1, outputExcerpt: leak, at: 3, disposition: 'ran', fresh: true },
+}
+
+const stale: VerificationState = {
+  editEpoch: 4,
+  lastCommand: { command: 'npm test', code: 0, outputExcerpt: leak, at: 4, disposition: 'ran' },
+  lastTest: { command: 'npm test', code: 0, outputExcerpt: leak, at: 4, disposition: 'ran', fresh: false },
+}
+
+const echoed: VerificationState = {
+  editEpoch: 5,
+  lastCommand: { command: 'echo hi', code: 0, outputExcerpt: leak, at: 5, disposition: 'ran' },
+  lastTest: null,
+}
+
+const rejected: VerificationState = {
+  editEpoch: 6,
+  lastCommand: { command: 'npm test', code: 1, outputExcerpt: leak, at: 6, disposition: 'rejected' },
+  lastTest: null,
+}
+
 afterEach(() => {
   vi.unstubAllGlobals()
 })
@@ -171,10 +195,194 @@ describe('verification evidence on the model request', () => {
     expect(JSON.stringify(blocked.transcript)).not.toContain('Current verification evidence')
     expect(JSON.stringify(blocked.transcript)).not.toContain('Current budget')
   })
+
+  it('reads verification again before every later request in the turn', async () => {
+    const states: Array<VerificationState | null> = [failed, stale, echoed, rejected, aborted, null]
+    let step = 0
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      const index = step
+      step += 1
+      if (index < states.length - 1) return streamResponse(toolCallChunks(`c${index + 1}`, 'pwd'))
+      return streamResponse(textChunks('好'))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: '现在',
+      verification: passed,
+      currentVerification: () => states[step] ?? null,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(states.length)
+    const notices = fetchMock.mock.calls.map((call) => noticeOf(call))
+    expect(notices[0]).toContain('failed with exit 1')
+    expect(notices[0]).not.toContain('passed with exit 0')
+    expect(notices[1]).toContain('previously exited 0')
+    expect(notices[1]).toContain('does not prove the current files')
+    expect(notices[2]).toContain('the command "echo hi" exited 0')
+    expect(notices[2]).toContain('is not a test command')
+    expect(notices[3]).toContain('was rejected and did not complete')
+    expect(notices[3]).not.toContain('failed with exit')
+    expect(notices[4]).toContain('was aborted and did not complete')
+    expect(notices[4]).toContain('This is not test evidence.')
+    expect(notices[5]).not.toContain('Current verification evidence')
+    for (const notice of notices) {
+      expect(notice).not.toContain('secret-output')
+      expect(notice).not.toContain('base64')
+    }
+    expect(result.error).toBeUndefined()
+    expect(result.stopped).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.transcript.some((message) => message.role === 'system')).toBe(false)
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+  })
+
+  it('reads updated evidence on later rounds of a retry', async () => {
+    let live: VerificationState | null = passed
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) {
+        live = failed
+        return streamResponse(toolCallChunks('c2', 'pwd'))
+      }
+      return streamResponse(textChunks('好'))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const transcript = [
+      { role: 'user' as const, content: '你好' },
+      {
+        role: 'assistant' as const,
+        content: null,
+        tool_calls: [{ id: 'c0', type: 'function' as const, function: { name: 'ax', arguments: '{"script":"pwd"}' } }],
+      },
+      { role: 'tool' as const, tool_call_id: 'c0', content: 'ok' },
+    ]
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      mode: 'default',
+      requestsSent: 1,
+      content: '',
+      tools: [{ id: 'c0', script: 'pwd', output: 'ok', status: 'ok' }],
+      verification: passed,
+      currentVerification: () => live,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(noticeOf(fetchMock.mock.calls[0] ?? [])).toContain('passed with exit 0')
+    const second = noticeOf(fetchMock.mock.calls[1] ?? [])
+    expect(second).toContain('failed with exit 1')
+    expect(second).not.toContain('passed with exit 0')
+    expect(second).not.toContain('secret-output')
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.tools).toHaveLength(2)
+    expect(result.tools[0]?.id).toBe('c0')
+    expect(result.transcript.filter((message) => message.role === 'user')).toHaveLength(1)
+    expect(JSON.stringify(transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+  })
+
+  it('keeps the passed snapshot when no getter is given', async () => {
+    let live: VerificationState | null = failed
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      live = null
+      if (fetchMock.mock.calls.length < 2) return streamResponse(toolCallChunks('c1', 'pwd'))
+      return streamResponse(textChunks('好'))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: '现在',
+      verification: passed,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(live).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    for (const call of fetchMock.mock.calls) {
+      const notice = noticeOf(call)
+      expect(notice).toContain('passed with exit 0')
+      expect(notice).not.toContain('failed with exit 1')
+    }
+    expect(result.content).toBe('好')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+  })
+
+  it('falls back to the snapshot when the getter throws and still finishes the turn', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c1', 'pwd')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: '现在',
+      verification: passed,
+      currentVerification: () => {
+        throw new Error('verification read failed')
+      },
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.stopped).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    for (const call of fetchMock.mock.calls) expect(noticeOf(call)).toContain('passed with exit 0')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('verification read failed')
+  })
+
+  it('uses the retry snapshot when a later read throws', async () => {
+    let calls = 0
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c2', 'pwd')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript: [{ role: 'user', content: '你好' }],
+      mode: 'default',
+      requestsSent: 1,
+      verification: aborted,
+      currentVerification: () => {
+        calls += 1
+        if (calls > 1) throw new Error('later read failed')
+        return passed
+      },
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(calls).toBe(2)
+    expect(noticeOf(fetchMock.mock.calls[0] ?? [])).toContain('passed with exit 0')
+    const second = noticeOf(fetchMock.mock.calls[1] ?? [])
+    expect(second).toContain('was aborted and did not complete')
+    expect(second).not.toContain('passed with exit 0')
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('later read failed')
+  })
 })
 
 function sent(call: unknown[]): { role: string; content?: unknown }[] {
   const init = call[1] as { body?: string } | undefined
   const body = JSON.parse(String(init?.body)) as { messages: { role: string; content?: unknown }[] }
   return body.messages
+}
+
+function noticeOf(call: unknown[]): string {
+  return sent(call)
+    .filter((message) => message.role === 'system')
+    .map((message) => String(message.content ?? ''))
+    .join('\n')
 }

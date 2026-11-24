@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { systemPrompt } from '../agent/prompt'
 import { buildRequestPreview, fittedPayload } from '../agent/preview'
 import { emptyUsage, estimateMessages } from '../agent/usage'
-import { sse, streamResponse, textChunks } from '../test/helpers'
-import { useIde } from './store'
+import { sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
+import { replaceWithSample, setWorkspace } from '../workspace/active'
+import { MemoryWorkspace } from '../workspace/memory'
+import { resetDiskSyncForTests, useIde } from './store'
 import { defaultSettings } from './types'
 import { emptyVerification, type VerificationState } from './verification'
 
@@ -22,6 +24,7 @@ const other: VerificationState = {
 }
 
 afterEach(() => {
+  resetDiskSyncForTests()
   useIde.getState().stop()
   useIde.setState({
     running: false,
@@ -36,6 +39,7 @@ afterEach(() => {
     undo: [],
     verification: emptyVerification(),
   })
+  replaceWithSample()
   vi.unstubAllGlobals()
 })
 
@@ -194,6 +198,126 @@ describe('verification evidence travels with send and retry', () => {
     expect(systems.some((line) => line.includes('Current verification evidence'))).toBe(false)
     expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current budget')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
+  })
+
+  it('sends the evidence recorded during the turn on each later request', async () => {
+    const workspace = new MemoryWorkspace({})
+    let tests = 0
+    workspace.exec = async (command) => {
+      if (command === 'npm test') {
+        tests += 1
+        return tests === 1
+          ? { code: 0, output: 'ok LEAK secret-output' }
+          : { code: 1, output: 'fail LEAK secret-output' }
+      }
+      return { code: 0, output: 'hi LEAK secret-output' }
+    }
+    setWorkspace(workspace)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c1', 'ps echo hi')))
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c2', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c3', 'write a.txt\nhi\n.')))
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c4', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    arm('s-live', emptyVerification())
+    resetDiskSyncForTests()
+    useIde.setState({
+      ready: false,
+      buffers: { 'note.js': { content: 'draft', saved: 'draft' } },
+      settings: { ...defaultSettings, confirmTerminal: false, autoApply: true },
+    })
+    expect(await useIde.getState().send('跑一下', [])).toBe(true)
+    await settle()
+
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    const notices = fetchMock.mock.calls.map((call) => systemText(call).slice(1).join('\n'))
+    expect(notices[0]).toBe('')
+    expect(notices[1]).toContain('the command "echo hi" exited 0')
+    expect(notices[1]).toContain('not a test command')
+    expect(notices[2]).toContain('the test command "npm test" passed with exit 0')
+    expect(notices[3]).toContain('previously exited 0')
+    expect(notices[3]).toContain('does not prove the current files')
+    expect(notices[4]).toContain('failed with exit 1')
+    for (const notice of notices) {
+      expect(notice).not.toContain('secret-output')
+      expect(notice).not.toContain('base64')
+    }
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+    expect(useIde.getState().sessions[0]?.messages.at(-1)?.content).toBe('好')
+    expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'npm test', code: 1, fresh: true })
+  })
+
+  it('sends a rejection on the next request when a command is refused', async () => {
+    const workspace = new MemoryWorkspace({})
+    let ran = false
+    workspace.exec = async () => {
+      ran = true
+      return { code: 0, output: 'ok' }
+    }
+    setWorkspace(workspace)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c1', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    arm('s-reject', emptyVerification())
+    resetDiskSyncForTests()
+    useIde.setState({
+      ready: false,
+      buffers: { 'note.js': { content: 'draft', saved: 'draft' } },
+      settings: { ...defaultSettings, confirmTerminal: true, autoApply: true },
+    })
+    expect(await useIde.getState().send('跑测试', [])).toBe(true)
+    await vi.waitFor(() => expect(useIde.getState().pendingPs?.command).toBe('npm test'))
+    expect(systemText(fetchMock.mock.calls[0] ?? []).some((line) => line.includes('Current verification evidence'))).toBe(false)
+    useIde.getState().pendingPs?.resolve(false)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const second = systemText(fetchMock.mock.calls[1] ?? [])
+    expect(second[1]).toContain('was rejected and did not complete')
+    expect(second[1]).not.toContain('failed with exit')
+    await settle()
+    expect(ran).toBe(false)
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+    expect(useIde.getState().sessions[0]?.messages.at(-1)?.content).toBe('好')
+    expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
+  })
+
+  it('uses evidence updated during a retry on the next round of that resume', async () => {
+    const workspace = new MemoryWorkspace({})
+    workspace.exec = async () => ({ code: 1, output: 'nope LEAK secret-output' })
+    setWorkspace(workspace)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(quota())
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c1', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    arm('s-retry-live', passed)
+    resetDiskSyncForTests()
+    useIde.setState({
+      ready: false,
+      buffers: { 'note.js': { content: 'draft', saved: 'draft' } },
+      settings: { ...defaultSettings, confirmTerminal: false, autoApply: true },
+    })
+    expect(await useIde.getState().send('你好', [])).toBe(true)
+    await settle()
+    expect(systemText(fetchMock.mock.calls[0] ?? [])[1]).toContain('passed with exit 0')
+
+    expect(await useIde.getState().retryRequest()).toBe(true)
+    await settle()
+    const retryFirst = systemText(fetchMock.mock.calls[1] ?? [])
+    const retrySecond = systemText(fetchMock.mock.calls[2] ?? [])
+    expect(retryFirst[1]).toContain('passed with exit 0')
+    const retryNotice = retrySecond[1] ?? ''
+    expect(retryNotice).toContain('failed with exit 1')
+    expect(retryNotice).not.toContain('passed with exit 0')
+    expect(retryNotice).not.toContain('secret-output')
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+    const messages = useIde.getState().sessions[0]?.messages ?? []
+    expect(messages.filter((message) => message.role === 'user')).toHaveLength(1)
+    expect(messages.at(-1)?.content).toBe('好')
+    expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
   })
 })
 
