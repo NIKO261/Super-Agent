@@ -710,10 +710,19 @@ fn combine(mut output: String, err: String) -> String {
     output
 }
 
+/// Windows PowerShell `-Command` keeps only 0 or 1. A native program's code is `$LASTEXITCODE`.
+/// The check is its own statement, so a trailing `#` comment cannot skip it. `exit` in the
+/// command ends the process before this line. A cmdlet that never set `$LASTEXITCODE` leaves
+/// it `$null`, so a success still ends at 0. Leave `$ErrorActionPreference` alone.
+fn powershell_command(command: &str) -> String {
+    format!("{command}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}")
+}
+
 fn shell(cwd: &Path, command: &str) -> Command {
     let mut cmd = if cfg!(windows) {
+        let script = powershell_command(command);
         let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()]);
         cmd
     } else {
         let mut cmd = Command::new("bash");
@@ -1147,7 +1156,8 @@ fn clip_match_line(line: &str, column: usize, length: usize) -> (String, u32, bo
 mod tests {
     use super::{
         cancel_all_execs, cancel_exec, case_only_change, explorer_command_line, locate_workspace, normalize_rel,
-        prepare_reveal, register_exec, rename_case_only, run_exec, run_exec_job, strip_verbatim, unregister_exec,
+        powershell_command, prepare_reveal, register_exec, rename_case_only, run_exec, run_exec_job, shell,
+        strip_verbatim, unregister_exec,
         workspace_create_file, workspace_create_project, workspace_exists, workspace_list, workspace_locate,
         workspace_mkdir, workspace_read, workspace_rename, workspace_reveal, workspace_write,
     };
@@ -1299,6 +1309,66 @@ mod tests {
         assert_eq!(result.code, 0);
         assert!(result.output.contains('a'));
         assert!(result.output.contains("# +"));
+    }
+
+    #[test]
+    fn powershell_command_forwards_last_exit_code_on_the_next_line() {
+        let wrapped = powershell_command("cargo test");
+        assert_eq!(
+            wrapped,
+            "cargo test\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"
+        );
+        let commented = powershell_command("cmd /c exit 42 # comment");
+        assert_eq!(
+            commented,
+            "cmd /c exit 42 # comment\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"
+        );
+        let mut lines = commented.lines();
+        assert_eq!(lines.next(), Some("cmd /c exit 42 # comment"));
+        assert_eq!(
+            lines.next(),
+            Some("if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }")
+        );
+        assert_eq!(lines.next(), None);
+        assert!(!commented.contains("ErrorActionPreference"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_shell_passes_the_command_to_bash_unchanged() {
+        let cmd = shell(std::path::Path::new("."), "echo hi # comment");
+        assert_eq!(cmd.get_program().to_string_lossy(), "bash");
+        let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["-lc".to_string(), "echo hi # comment".to_string()]);
+        assert!(!args.iter().any(|arg| arg.contains("LASTEXITCODE")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_keeps_a_native_exit_code() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = run_exec(&cwd, "cmd /c exit 42").unwrap();
+        assert_eq!(result.code, 42, "output: {}", result.output);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_cmdlet_without_last_exit_code_exits_zero_and_keeps_output() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = run_exec(&cwd, "Write-Output 'ok'").unwrap();
+        assert_eq!(result.code, 0, "output: {}", result.output);
+        let text = result.output.replace('\0', "").replace("\r\n", "\n");
+        assert_eq!(text.trim(), "ok");
+        assert!(!text.contains("LASTEXITCODE"), "{text}");
+        assert!(!text.contains("$null"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_explicit_exit_still_wins() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = run_exec(&cwd, "exit 7").unwrap();
+        assert_eq!(result.code, 7, "output: {}", result.output);
     }
 
     #[test]
