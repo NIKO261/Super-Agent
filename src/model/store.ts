@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { budgetStartMessage, budgetStopMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { diskTranscript, isImageDataUrl } from '../agent/images'
-import { resumeTurn, runTurn, stripRoundsPause, transcriptBeforeRoundsPause, type ToolView, type TurnResult, type TurnUpdate } from '../agent/loop'
+import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause, type ToolView, type TurnResult, type TurnUpdate } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
 import { buildRequestPreview, contextNotes, fittedPayload, type MentionFile } from '../agent/preview'
@@ -121,7 +121,7 @@ type IdeState = {
   send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<boolean>
   /** Send the failed completion again. False when there is nothing to retry or the budget blocks it. */
   retryRequest: () => Promise<boolean>
-  /** Resume a turn that paused after MAX_ROUNDS. False when there is nothing to continue or the budget blocks it. */
+  /** Resume a turn that paused on the round cap or a budget cap. False when there is nothing to continue or the budget still blocks it. */
   continueTurn: () => Promise<boolean>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
@@ -413,12 +413,12 @@ function applyTurnUpdate(sessionId: string, assistantId: string, echoed: Set<str
 function publishTurn(sessionId: string, assistantId: string, finished: TurnResult, mode: PromptMode) {
   const failure = finished.error ? describeFailure(finished.error, useIde.getState().settings.baseUrl) : ''
   const note = failure || (finished.stopped === 'aborted' ? '已停止' : '')
-  const roundsPause = !failure && finished.stopped === 'rounds'
+  const pause = !failure && (finished.stopped === 'rounds' || finished.stopped === 'budget')
   patchSession(sessionId, (item) => ({
     ...item,
     transcript: withoutSystem(finished.transcript),
     updatedAt: Date.now(),
-    messages: item.messages.some((entry) => entry.id === assistantId && (note || roundsPause || entry.retryable || entry.failure || entry.continuable))
+    messages: item.messages.some((entry) => entry.id === assistantId && (note || pause || entry.retryable || entry.failure || entry.continuable))
       ? item.messages.map((entry) => (entry.id === assistantId ? withTurnEnding(entry, finished, mode, failure, note) : entry))
       : item.messages,
   }))
@@ -427,7 +427,7 @@ function publishTurn(sessionId: string, assistantId: string, finished: TurnResul
 function withTurnEnding(message: UiMessage, finished: TurnResult, mode: PromptMode, failure: string, note: string): UiMessage {
   const content = note ? (message.content ? `${message.content}\n\n_${note}_` : note) : message.content
   const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, continuable: _continuable, ...rest } = message
-  if (!failure && finished.stopped === 'rounds') {
+  if (!failure && (finished.stopped === 'rounds' || finished.stopped === 'budget')) {
     return { ...rest, content, continuable: true, requestsSent: finished.requestsSent, promptMode: mode }
   }
   if (!failure) return { ...rest, content }
@@ -1392,7 +1392,7 @@ export const useIde = create<IdeState>((set, get) => ({
     const mode = message.promptMode ?? (wantsFrontend([...session.messages].reverse().find((item) => item.role === 'user')?.content ?? '') ? 'frontend' : 'default')
     const requestsSent = storedRequests(message, session.transcript)
     const verification = get().verification
-    const transcript = transcriptBeforeRoundsPause(session.transcript)
+    const transcript = transcriptBeforePause(session.transcript)
     const blocked = retryBudgetMessage(session, requestsSent, mode, verification, transcript)
     if (blocked) {
       get().setStatus(blocked)
@@ -1409,7 +1409,7 @@ export const useIde = create<IdeState>((set, get) => ({
         assistantId,
         mode,
         transcript,
-        content: stripRoundsPause(message.content),
+        content: stripPauseNote(message.content),
         tools: priorTools,
         requestsSent,
         sessionTokens,

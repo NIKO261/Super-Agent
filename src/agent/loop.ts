@@ -1,6 +1,6 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import type { VerificationState } from '../model/verification'
-import { budgetStopMessage, checkBudget } from './budget'
+import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget } from './budget'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { fittedPayload, pendingTranscript } from './preview'
 import { wantsFrontend, type PromptMode } from './prompt'
@@ -125,6 +125,7 @@ export async function resumeTurn(options: {
         nextPromptTokens: estimateMessages(payload),
       })
       if (!decision.ok) {
+        // The note is for the person. Continue drops this assistant message and resumes from the tool results before it.
         const note = budgetStopMessage(decision, options.settings)
         content = content ? `${content}\n\n${note}` : note
         transcript.push({ role: 'assistant', content })
@@ -225,29 +226,56 @@ function finiteTokens(value: number | undefined): number {
 }
 
 /**
- * Transcript to send when resuming a rounds pause.
- * The pause note is an assistant message with no tool call, and some providers
+ * Transcript to send when resuming a rounds pause or a budget stop.
+ * Either note is an assistant message with no tool call, and some providers
  * reject a completion that starts from that. The tool results stay.
  */
-export function transcriptBeforeRoundsPause(transcript: readonly OaiMessage[]): OaiMessage[] {
+export function transcriptBeforePause(transcript: readonly OaiMessage[]): OaiMessage[] {
   const next = transcript.slice()
-  const last = next.at(-1)
-  if (!isRoundsPauseMessage(last)) return next
-  next.pop()
+  while (isPauseMessage(next.at(-1))) next.pop()
   return next
 }
 
-/** Drop the pause sentence from bubble text so a later pause does not repeat it. */
+/** Rounds-continue name. Also drops a trailing budget-stop note. */
+export function transcriptBeforeRoundsPause(transcript: readonly OaiMessage[]): OaiMessage[] {
+  return transcriptBeforePause(transcript)
+}
+
+/** Drop a trailing rounds or budget pause note so a later pause does not repeat it. */
+export function stripPauseNote(content: string): string {
+  let current = content
+  for (;;) {
+    const next = stripTrailingBudgetStop(stripTrailingRoundsNote(current))
+    if (next === current) return current
+    current = next
+  }
+}
+
+/** Rounds-continue name. Also drops a trailing budget-stop note. */
 export function stripRoundsPause(content: string): string {
+  return stripPauseNote(content)
+}
+
+function stripTrailingRoundsNote(content: string): string {
   const marked = `\n\n${ROUNDS_PAUSE_NOTE}`
   if (content.endsWith(marked)) return content.slice(0, -marked.length)
   if (content === ROUNDS_PAUSE_NOTE) return ''
   return content
 }
 
-function isRoundsPauseMessage(message: OaiMessage | undefined): boolean {
+function stripTrailingBudgetStop(content: string): string {
+  if (!content.endsWith(BUDGET_STOP_SUFFIX)) return content
+  const split = content.lastIndexOf('\n\n')
+  if (split < 0) return ''
+  const why = content.slice(split + 2, -BUDGET_STOP_SUFFIX.length)
+  if (why.includes('\n')) return content
+  return content.slice(0, split)
+}
+
+function isPauseMessage(message: OaiMessage | undefined): boolean {
   if (!message || message.role !== 'assistant' || (message.tool_calls && message.tool_calls.length > 0)) return false
-  return typeof message.content === 'string' && message.content.includes(ROUNDS_PAUSE_NOTE)
+  if (typeof message.content !== 'string') return false
+  return message.content.includes(ROUNDS_PAUSE_NOTE) || message.content.endsWith(BUDGET_STOP_SUFFIX)
 }
 
 function scriptOf(call: OaiToolCall): string {
