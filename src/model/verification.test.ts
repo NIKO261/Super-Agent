@@ -63,6 +63,40 @@ describe('isTestCommand', () => {
       String.raw`& dotnet test`,
       'dotnet test 2>&1',
       'dotnet test > out.txt',
+      'mvn test',
+      'mvn.cmd test',
+      'mvn.bat test',
+      'mvn.exe test',
+      'mvnw test',
+      'mvnw.cmd test',
+      'mvnw.bat test',
+      String.raw`& "C:\Program Files\apache-maven\bin\mvnw.cmd" test`,
+      String.raw`& mvnw test`,
+      'mvn verify',
+      'mvnw verify',
+      'mvnw.cmd verify',
+      'mvn -q test',
+      'mvn -q verify',
+      'mvn test --offline',
+      'mvn test -DskipTests=false',
+      'mvn verify -Dmaven.test.skip=false',
+      'mvn test 2>&1',
+      'gradle test',
+      'gradle.bat test',
+      'gradle.cmd test',
+      'gradle.exe test',
+      'gradlew test',
+      'gradlew.bat test',
+      'gradlew.cmd test',
+      String.raw`.\gradlew.bat test`,
+      String.raw`& .\gradlew test`,
+      String.raw`& "C:\src\app\gradlew.bat" test`,
+      'gradle --offline test',
+      'gradle test --tests Foo',
+      'gradlew.bat test > out.txt',
+      'jest -t Foo',
+      'vitest -t Foo',
+      'pytest -m slow',
       'pytest',
       'pytest -q tests/',
       'python -m pytest',
@@ -94,6 +128,7 @@ describe('isTestCommand', () => {
       'npm install',
       'npm test:unit',
       'make build',
+      'make test',
       'cargo build',
       'go build ./...',
       'go test -c',
@@ -109,6 +144,49 @@ describe('isTestCommand', () => {
       'cmd /c dotnet test',
       'dotnet test && echo done',
       'dotnet test | tee out.txt',
+      'mvn package',
+      'mvn install',
+      'mvn compile',
+      'mvn test-compile',
+      'mvn compile-test',
+      'mvn clean',
+      'mvn verify -DskipTests',
+      'mvn test -DskipTests',
+      'mvn test -DskipTests=true',
+      'mvn "-DskipTests" test',
+      'mvn -Dmaven.test.skip test',
+      'mvn verify -Dmaven.test.skip=true',
+      'mvn -Dmaven.test.skip=true verify',
+      'mvn test --help',
+      'mvn test -h',
+      'mvn --version',
+      'mvn test --list',
+      'gradle build',
+      'gradle assemble',
+      'gradle check',
+      'gradle tasks',
+      'gradle test -m',
+      'gradle --dry-run test',
+      'gradle test --dry-run',
+      'gradle test -t',
+      'gradle test --continuous',
+      'gradlew test -t',
+      'gradle --continuous test',
+      'gradlew.bat test --help',
+      'gradle --version',
+      'gradle test --list',
+      'powershell -Command "mvn test"',
+      'powershell -Command "gradlew test"',
+      'cmd /c mvn test',
+      'cmd /c gradle test',
+      'mvn test && echo done',
+      'mvn test || true',
+      'mvn test; exit 0',
+      'mvn test | tee out.txt',
+      'gradle test | tee out.txt',
+      'gradle test && echo done',
+      'CI=1 mvn test',
+      'FOO=bar gradlew test',
       'node src/server.js',
       'python script.py',
       'py script.py',
@@ -235,6 +313,108 @@ describe('verdicts', () => {
 
     const onlyAborted = recordExec(emptyVerification(), {
       command: 'dotnet test',
+      code: 1,
+      output: 'aborted',
+      disposition: 'aborted',
+    })
+    expect(onlyAborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyAborted)).toBe('未执行 · 已中止')
+  })
+
+  it('records a maven test from the exit code and stales it after an edit', () => {
+    const passed = after('mvn test', 0, 'Tests run: 3, Failures: 0, BUILD SUCCESS')
+    expect(passed.lastTest).toMatchObject({ command: 'mvn test', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(verificationVerdict('mvn test', 0)).toMatchObject({
+      isTest: true,
+      executionOk: true,
+      testsPassed: true,
+      testsFailed: false,
+    })
+
+    const failed = after('mvn verify', 1, 'Tests run: 3, Failures: 1, BUILD SUCCESS')
+    expect(failed.lastTest).toMatchObject({ command: 'mvn verify', code: 1, fresh: true })
+    expect(formatVerificationLabel(failed)).toBe('测试失败 · exit 1')
+    expect(verificationVerdict('mvn verify', 1)).toMatchObject({ testsPassed: false, testsFailed: true })
+    expect(formatVerificationTitle(failed)).not.toContain('测试通过')
+
+    const stale = noteWorkspaceEdit(passed, 'src/main/java/App.java')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+
+    const packaged = after('mvn package', 0, 'BUILD SUCCESS. Tests run: 3, Failures: 0')
+    expect(packaged.lastTest).toBeNull()
+    expect(formatVerificationLabel(packaged)).toBe('命令成功 · exit 0')
+
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const skipped = recordExec(passed, { command: 'mvn test', code: 1, output: 'stopped', disposition })
+      expect(skipped.lastTest).toEqual(passed.lastTest)
+      expect(verificationVerdict('mvn test', 1, disposition).isTest).toBe(false)
+      expect(verificationVerdict('mvn verify', 0, disposition).testsPassed).toBe(false)
+    }
+
+    const onlyRejected = recordExec(emptyVerification(), {
+      command: 'mvn test',
+      code: 1,
+      output: 'rejected',
+      disposition: 'rejected',
+    })
+    expect(onlyRejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyRejected)).toBe('未执行 · 已拒绝')
+
+    const onlyAborted = recordExec(emptyVerification(), {
+      command: 'mvnw.cmd test',
+      code: 1,
+      output: 'aborted',
+      disposition: 'aborted',
+    })
+    expect(onlyAborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyAborted)).toBe('未执行 · 已中止')
+  })
+
+  it('records a gradle test from the exit code and stales it after an edit', () => {
+    const passed = after('gradle test', 0, 'BUILD SUCCESSFUL')
+    expect(passed.lastTest).toMatchObject({ command: 'gradle test', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(verificationVerdict('gradlew.bat test', 0)).toMatchObject({
+      isTest: true,
+      executionOk: true,
+      testsPassed: true,
+      testsFailed: false,
+    })
+
+    const failed = after('gradlew test --tests Foo', 1, 'BUILD SUCCESSFUL')
+    expect(failed.lastTest).toMatchObject({ command: 'gradlew test --tests Foo', code: 1, fresh: true })
+    expect(formatVerificationLabel(failed)).toBe('测试失败 · exit 1')
+    expect(verificationVerdict('gradle test', 1)).toMatchObject({ testsPassed: false, testsFailed: true })
+    expect(formatVerificationTitle(failed)).not.toContain('测试通过')
+
+    const stale = noteWorkspaceEdit(passed, 'src/test/kotlin/AppTest.kt')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+
+    const checked = after('gradle check', 0, 'BUILD SUCCESSFUL')
+    expect(checked.lastTest).toBeNull()
+    expect(formatVerificationLabel(checked)).toBe('命令成功 · exit 0')
+
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const skipped = recordExec(passed, { command: 'gradle test', code: 1, output: 'stopped', disposition })
+      expect(skipped.lastTest).toEqual(passed.lastTest)
+      expect(verificationVerdict('gradle test', 1, disposition).isTest).toBe(false)
+      expect(verificationVerdict('gradlew test', 0, disposition).testsPassed).toBe(false)
+    }
+
+    const onlyRejected = recordExec(emptyVerification(), {
+      command: 'gradle test',
+      code: 1,
+      output: 'rejected',
+      disposition: 'rejected',
+    })
+    expect(onlyRejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyRejected)).toBe('未执行 · 已拒绝')
+
+    const onlyAborted = recordExec(emptyVerification(), {
+      command: 'gradlew.bat test',
       code: 1,
       output: 'aborted',
       disposition: 'aborted',
