@@ -285,9 +285,12 @@ function isPythonModuleTest(args: readonly string[]): boolean {
 /**
  * `-DskipTests` and `-Dmaven.test.skip` skip the tests. A bare property means true.
  * `=false` still runs them, so that command stays a test run.
+ * `--define=skipTests` is the same property.
  */
 function mavenSkipsTests(word: string): boolean {
-  const match = /^-D(skipTests|maven\.test\.skip)(?:=(.*))?$/.exec(word)
+  const defined = /^--define=(.*)$/.exec(word)
+  const property = defined ? `-D${defined[1]}` : word
+  const match = /^-D(skipTests|maven\.test\.skip)(?:=(.*))?$/.exec(property)
   if (!match) return false
   const value = match[2]
   return value === undefined || value.toLowerCase() === 'true'
@@ -296,6 +299,124 @@ function mavenSkipsTests(word: string): boolean {
 /** Gradle `-t` is `--continuous`, not a test filter. `-m` is `--dry-run`. Neither finishes one run. */
 function gradleDoesNotFinish(word: string): boolean {
   return word === '-t' || word === '--continuous' || word === '-m' || word === '--dry-run'
+}
+
+/**
+ * Next word is an argument, not a Maven goal.
+ * Local on purpose: `-f` is not added to FLAGS_WITH_VALUE, and `-C` in that set
+ * means a directory for other runners. Here `-C` is `--strict-checksums`.
+ */
+const MAVEN_FLAGS_WITH_VALUE = new Set([
+  '-b',
+  '--builder',
+  '-emp',
+  '--encrypt-master-password',
+  '-ep',
+  '--encrypt-password',
+  '-f',
+  '--file',
+  '-gs',
+  '--global-settings',
+  '-gt',
+  '--global-toolchains',
+  '-l',
+  '--log-file',
+  '-P',
+  '--activate-profiles',
+  '-pl',
+  '--projects',
+  '-rf',
+  '--resume-from',
+  '-s',
+  '--settings',
+  '-t',
+  '--toolchains',
+  '-T',
+  '--threads',
+])
+
+/**
+ * Next word is an argument, not a Gradle task.
+ * `--tests` and `-x` stay here so a filter or an excluded task named `test` is not a run.
+ */
+const GRADLE_FLAGS_WITH_VALUE = new Set([
+  '-b',
+  '--build-file',
+  '-c',
+  '--settings-file',
+  '--configuration',
+  '--configuration-cache-problems',
+  '--console',
+  '-D',
+  '--system-prop',
+  '--dependency',
+  '-F',
+  '--dependency-verification',
+  '-g',
+  '--gradle-user-home',
+  '-I',
+  '--init-script',
+  '--include-build',
+  '-M',
+  '--write-verification-metadata',
+  '--max-workers',
+  '-P',
+  '--project-prop',
+  '-p',
+  '--project-dir',
+  '--priority',
+  '--project-cache-dir',
+  '--task',
+  '--tests',
+  '--update-locks',
+  '--warning-mode',
+  '-x',
+  '--exclude-task',
+])
+
+/** `test` and `verify` are goals. `clean` before them is not. A file or profile named `test` is not. */
+function isMavenTest(args: readonly string[]): boolean {
+  if (args.some(mavenSkipsTests)) return false
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index]!
+    if (word === '-D' || word === '--define') {
+      const property = args[index + 1]
+      index += 1
+      if (property !== undefined && mavenSkipsTests(property.startsWith('-D') ? property : `-D${property}`)) return false
+      continue
+    }
+    if (MAVEN_FLAGS_WITH_VALUE.has(word)) {
+      index += 1
+      continue
+    }
+    if (word.startsWith('-')) continue
+    const goal = word.toLowerCase()
+    if (goal === 'test' || goal === 'verify') return true
+  }
+  return false
+}
+
+/** The task itself, so `:app:test` counts and `connectedAndroidTest` does not. */
+function isGradleTestTask(task: string): boolean {
+  const name = task.toLowerCase()
+  const colon = name.lastIndexOf(':')
+  const leaf = colon === -1 ? name : name.slice(colon + 1)
+  return leaf === 'test'
+}
+
+/** `test` and `:app:test` are one test run. The value of `--tests` or `-x` is not a task. */
+function isGradleTest(args: readonly string[]): boolean {
+  if (args.some(gradleDoesNotFinish)) return false
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index]!
+    if (GRADLE_FLAGS_WITH_VALUE.has(word)) {
+      index += 1
+      continue
+    }
+    if (word.startsWith('-')) continue
+    if (isGradleTestTask(word)) return true
+  }
+  return false
 }
 
 /**
@@ -344,19 +465,15 @@ export function isTestCommand(command: string): boolean {
       return !rest.some((word) => word === '-t')
     }
     case 'mvn':
-    case 'mvnw': {
-      // `test` and `verify` run the test lifecycle. package, install, and compile do not.
-      const goal = afterFlags(rest)[0]?.toLowerCase()
-      if (goal !== 'test' && goal !== 'verify') return false
-      return !rest.some(mavenSkipsTests)
-    }
+    case 'mvnw':
+      // `test` and `verify` run the test lifecycle, including after `clean` or `-f` / `-pl`.
+      // package, install, and compile do not.
+      return isMavenTest(rest)
     case 'gradle':
-    case 'gradlew': {
-      // `test` is one test run. build, check, and assemble are broader than that.
+    case 'gradlew':
+      // `test` and `:app:test` are one test run. build, check, and assemble are broader.
       // `-t` here is watch mode, unlike dotnet's `--list-tests`.
-      if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
-      return !rest.some(gradleDoesNotFinish)
-    }
+      return isGradleTest(rest)
     case 'python':
     case 'py':
       return isPythonModuleTest(rest)
