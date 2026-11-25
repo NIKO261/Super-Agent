@@ -9,7 +9,7 @@ import { sampleFiles } from '../workspace/sample'
 import { AX_HELP } from './help'
 import { completeLine } from './complete'
 import { runAx } from './run'
-import { AX_LIMITS, clipBlock } from './text'
+import { AX_LIMITS, clipBlock, clipFailedPs } from './text'
 
 const exec = promisify(execFile)
 
@@ -483,6 +483,52 @@ describe('ax', () => {
     const result = await runAx('ps npm test', hooked)
     expect(result.ok).toBe(false)
     expect(result.output).toBe('! exit 1')
+  })
+
+  it('keeps a passing ps on head and tail when the middle says error', async () => {
+    const lines = Array.from({ length: 90 }, (_, index) => (index === 40 ? 'ERROR: ignored on success' : `L${index}`))
+    const output = lines.join('\n')
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 0, output }),
+    }
+    const clipped = clipBlock(output, AX_LIMITS.psLines, AX_LIMITS.psChars)
+    const result = await runAx('ps npm test', hooked)
+    expect(clipped).not.toContain('ERROR')
+    expect(result.ok).toBe(true)
+    expect(result.output).toBe(clipped)
+  })
+
+  it('keeps a mid-log failure from a failed ps and reports the exit code', async () => {
+    const lines = Array.from({ length: 90 }, (_, index) => `L${index}`)
+    lines[38] = 'src/app.test.ts:12:1'
+    lines[40] = 'AssertionError: expected 1 to be 2'
+    const output = lines.join('\r\n')
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 3, output }),
+    }
+    const clipped = clipFailedPs(output, AX_LIMITS.psLines, AX_LIMITS.psChars)
+    const result = await runAx('ps npm test', hooked)
+    expect(clipBlock(output, AX_LIMITS.psLines, AX_LIMITS.psChars)).not.toContain('AssertionError')
+    expect(clipped).toContain('src/app.test.ts:12:1')
+    expect(clipped).toContain('AssertionError: expected 1 to be 2')
+    expect(clipped).not.toContain('\r')
+    expect(result.ok).toBe(false)
+    expect(result.output).toBe(`! ${clipped}\nexit 3`)
+  })
+
+  it('returns a failed ps log that already fits', async () => {
+    const workspace = new MemoryWorkspace({})
+    const hooked = {
+      ...io(workspace),
+      exec: async () => ({ code: 4, output: 'AssertionError: x\r\n' }),
+    }
+    const result = await runAx('ps npm test', hooked)
+    expect(result.ok).toBe(false)
+    expect(result.output).toBe('! AssertionError: x\nexit 4')
   })
 
   it('keeps the end of a failed ps log and still reports the exit code', async () => {
