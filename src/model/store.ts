@@ -486,7 +486,7 @@ function retryBudgetMessage(
     maxSessionTokens: settings.maxSessionTokens,
     requestsSent,
     sessionTokens,
-  })
+  }, undefined, dirtyPaths(useIde.getState().buffers))
   const decision = checkBudget({
     maxRequests: settings.maxRequests,
     maxSessionTokens: settings.maxSessionTokens,
@@ -893,6 +893,8 @@ function launchResume(options: {
         tools: options.tools,
         verification: options.verification,
         currentVerification: () => useIde.getState().verification,
+        unsavedPaths: dirtyPaths(useIde.getState().buffers),
+        currentUnsavedPaths: () => dirtyPaths(useIde.getState().buffers),
         signal: controller.signal,
         io: workspaceIo(controller.signal),
         onUpdate: (update) => applyTurnUpdate(options.sessionId, options.assistantId, echoed, update),
@@ -1249,6 +1251,7 @@ export const useIde = create<IdeState>((set, get) => ({
       const sessionTokens = usageAtSend.promptTokens + usageAtSend.completionTokens
       const limits = { maxRequests: get().settings.maxRequests, maxSessionTokens: get().settings.maxSessionTokens }
       const verification = get().verification
+      const unsavedPaths = dirtyPaths(get().buffers)
       const preview = buildRequestPreview({
         transcript,
         user,
@@ -1261,6 +1264,7 @@ export const useIde = create<IdeState>((set, get) => ({
         maxSessionTokens: limits.maxSessionTokens,
         requestsSent: 0,
         sessionTokens,
+        unsavedPaths,
       })
       const decision = checkBudget({
         ...limits,
@@ -1306,6 +1310,8 @@ export const useIde = create<IdeState>((set, get) => ({
             sessionTokens,
             verification,
             currentVerification: () => get().verification,
+            unsavedPaths,
+            currentUnsavedPaths: () => dirtyPaths(get().buffers),
             signal: controller.signal,
             io: workspaceIo(controller.signal),
             onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),

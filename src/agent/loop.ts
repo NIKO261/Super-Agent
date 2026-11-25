@@ -60,6 +60,13 @@ export async function runTurn(options: {
    * The notice is rebuilt for that payload and is not written into the transcript.
    */
   currentVerification?: () => VerificationState | null | undefined
+  /** Dirty paths captured when the turn started. Used when `currentUnsavedPaths` is omitted or throws. */
+  unsavedPaths?: readonly string[] | null
+  /**
+   * Read immediately before each model request. A throw falls back to `unsavedPaths`.
+   * Null, undefined, or an empty list omits the notice. It is not written into the transcript.
+   */
+  currentUnsavedPaths?: () => readonly string[] | null | undefined
 }): Promise<TurnResult> {
   const mode = options.mode ?? (wantsFrontend(options.user) ? 'frontend' : 'default')
   return resumeTurn({
@@ -72,6 +79,8 @@ export async function runTurn(options: {
     sessionTokens: options.sessionTokens,
     verification: options.verification,
     currentVerification: options.currentVerification,
+    unsavedPaths: options.unsavedPaths,
+    currentUnsavedPaths: options.currentUnsavedPaths,
   })
 }
 
@@ -99,6 +108,13 @@ export async function resumeTurn(options: {
    * A throw falls back to `verification` and the turn continues.
    */
   currentVerification?: () => VerificationState | null | undefined
+  /** Dirty paths captured when this attempt started. Used when `currentUnsavedPaths` is omitted or throws. */
+  unsavedPaths?: readonly string[] | null
+  /**
+   * Read immediately before each model request, including later rounds of a retry or continue.
+   * A throw falls back to `unsavedPaths` and the turn continues.
+   */
+  currentUnsavedPaths?: () => readonly string[] | null | undefined
 }): Promise<TurnResult> {
   const transcript = options.transcript.slice()
   const tools: ToolView[] = (options.tools ?? []).map((tool) => ({ ...tool }))
@@ -107,17 +123,19 @@ export async function resumeTurn(options: {
   let finished = false
   let requestsSent = finiteTokens(options.requestsSent)
   let sessionTokens = finiteTokens(options.sessionTokens)
+  const unsavedSnapshot = options.unsavedPaths?.slice()
   const result = (extra: Partial<TurnResult> = {}): TurnResult => ({ transcript, content, tools, edits, requestsSent, ...extra })
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
       const verification = verificationForRequest(options.verification, options.currentVerification)
+      const unsavedPaths = pathsForRequest(unsavedSnapshot, options.currentUnsavedPaths)
       const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, verification, {
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,
         requestsSent,
         sessionTokens,
-      }, { round, maxRounds: MAX_ROUNDS })
+      }, { round, maxRounds: MAX_ROUNDS }, unsavedPaths)
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,
@@ -217,6 +235,20 @@ function verificationForRequest(
     return current()
   } catch {
     // A bad read must not abort the turn. The snapshot is the last evidence we still have.
+    return snapshot
+  }
+}
+
+/** The getter wins, including a null, undefined, or empty result. Only a throw keeps the snapshot. */
+function pathsForRequest(
+  snapshot: readonly string[] | null | undefined,
+  current: (() => readonly string[] | null | undefined) | undefined,
+): readonly string[] | null | undefined {
+  if (!current) return snapshot
+  try {
+    return current()
+  } catch {
+    // A bad read must not abort the turn. The snapshot is the last dirty list we still have.
     return snapshot
   }
 }

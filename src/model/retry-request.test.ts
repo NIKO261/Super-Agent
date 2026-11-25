@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { retryRequestVisible } from '../components/retry-request'
+import { unsavedNotice } from '../agent/unsaved'
 import { emptyUsage } from '../agent/usage'
 import { sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { replaceWithSample, setWorkspace } from '../workspace/active'
@@ -58,10 +59,10 @@ async function settle() {
   await vi.waitFor(() => expect(useIde.getState().running).toBe(false))
 }
 
-function sentRoles(call: unknown[]): string[] {
+function sentMessages(call: unknown[]): { role: string; content?: unknown }[] {
   const init = call[1] as { body?: string } | undefined
-  const body = JSON.parse(String(init?.body)) as { messages: { role: string }[] }
-  return body.messages.map((message) => message.role)
+  const body = JSON.parse(String(init?.body)) as { messages: { role: string; content?: unknown }[] }
+  return body.messages
 }
 
 describe('retry a failed request', () => {
@@ -127,7 +128,11 @@ describe('retry a failed request', () => {
     expect(await workspace.read('b.txt')).toBe('yo\n')
     expect(useIde.getState().buffers['a.txt']).toEqual({ content: 'typed', saved: 'hi\n' })
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
-    expect(sentRoles(fetchMock.mock.calls[2] ?? [])).toEqual(['system', 'system', 'user', 'user', 'assistant', 'tool'])
+    const retried = sentMessages(fetchMock.mock.calls[2] ?? [])
+    expect(retried.map((message) => message.role)).toEqual(['system', 'system', 'system', 'user', 'user', 'assistant', 'tool'])
+    expect(retried[1]?.content).toBe(unsavedNotice(['a.txt', 'note.js']))
+    expect(String(retried[1]?.content)).not.toContain('typed')
+    expect(String(retried[1]?.content)).not.toContain('draft')
     const kept = useIde.getState().undo
     expect(kept).toHaveLength(1)
     expect(kept[0]?.messages).toEqual([prior])
@@ -176,7 +181,7 @@ describe('retry a failed request', () => {
     expect(session?.messages[2]?.content).toBe('好')
     expect(session?.messages[2]?.retryable).toBeUndefined()
     expect(session?.transcript.map((message) => message.role)).toEqual(['user', 'user', 'assistant'])
-    expect(sentRoles(fetchMock.mock.calls[1] ?? []).filter((role) => role === 'user')).toEqual(['user', 'user'])
+    expect(sentMessages(fetchMock.mock.calls[1] ?? []).filter((message) => message.role === 'user')).toHaveLength(2)
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
     expect(useIde.getState().undo[0]?.usage).toEqual(priorUsage)
     expect((session?.usage?.promptTokens ?? 0) + (session?.usage?.completionTokens ?? 0)).toBeGreaterThan(priorUsage.promptTokens + priorUsage.completionTokens)
