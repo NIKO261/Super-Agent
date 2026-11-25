@@ -1,6 +1,7 @@
 import { clipLine, splitLines } from '../ax/text'
 import type { VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
+import { TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice, type ToolRoundBudget } from './rounds'
 import { supportsVision } from './catalog'
 import { userContentParts } from './images'
 import type { OaiMessage } from './openai'
@@ -20,7 +21,7 @@ export type PreviewLine = {
 }
 
 export type RequestPreview = {
-  /** Estimated tokens of the fitted payload, including the system prompt and any omission, truncation, verification, or budget notice. */
+  /** Estimated tokens of the fitted payload, including the system prompt and any omission, truncation, verification, budget, or tool-round notice. */
   estimatedTokens: number
   contextWindow: number
   /** Earlier non-system messages removed so the prompt fits the context window. */
@@ -118,10 +119,11 @@ export function pendingTranscript(
  * text is a copy for this request only. When turns are still dropped, a system
  * notice says so. When any older tool result was shortened, a system notice
  * says those results are incomplete. When this session has last-test or
- * last-command evidence, a separate system notice describes it. When a request
- * or token cap is active, a budget notice says what remains. Notices are
- * rebuilt for this request and are not written into the session transcript.
- * The stable system prompt stays the first message.
+ * last-command evidence, a separate system notice describes it. A tool-round
+ * notice always names this round in the current stretch and how many tool
+ * rounds may follow. When a request or token cap is active, a budget notice
+ * says what remains. Notices are rebuilt for this request and are not written
+ * into the session transcript. The stable system prompt stays the first message.
  */
 export function fittedPayload(
   transcript: readonly OaiMessage[],
@@ -129,8 +131,9 @@ export function fittedPayload(
   contextWindow?: number,
   verification?: VerificationState | null,
   budget?: RequestBudget | null,
+  toolRound?: ToolRoundBudget | null,
 ): OaiMessage[] {
-  return fitForRequest(transcript, mode, contextWindow, verification, budget).messages
+  return fitForRequest(transcript, mode, contextWindow, verification, budget, toolRound).messages
 }
 
 function fitForRequest(
@@ -139,13 +142,16 @@ function fitForRequest(
   contextWindow: number | undefined,
   verification: VerificationState | null | undefined,
   budget: RequestBudget | null | undefined,
+  toolRound: ToolRoundBudget | null | undefined,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   const windowBudget = promptBudget(contextWindow ?? 32_768)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
+  const rounds = roundNoticeMessage(toolRound)
+  const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
-  const fit = (extraReserved: number) => fitHistory(full, evidence, windowBudget, verificationCost + extraReserved)
+  const fit = (extraReserved: number) => fitHistory(full, evidence, rounds, windowBudget, verificationCost + roundsCost + extraReserved)
 
   let fitted = fit(0)
   if (!limits) return fitted
@@ -169,20 +175,22 @@ function fitForRequest(
 function fitHistory(
   full: OaiMessage[],
   evidence: OaiMessage | null,
+  rounds: OaiMessage,
   budget: number,
   reservedNotices: number,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
+  const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withEvidence(history, evidence), rounds)
   const room = Math.max(1, budget - reservedNotices)
   const fitted = fitMessages(full, room)
   const dropped = droppedCounts(full, fitted)
   if (dropped.messages <= 0 && dropped.turns <= 0) {
-    return { messages: withEvidence(fitted, evidence), shortenedToolResults: 0 }
+    return { messages: seal(fitted), shortenedToolResults: 0 }
   }
 
   const shrunk = shrinkOlderToolResults(full)
   if (shrunk.shortened === 0) {
     const history = withOmissionNotice(full, fitted, budget, reservedNotices)
-    return { messages: withEvidence(history, evidence), shortenedToolResults: 0 }
+    return { messages: seal(history), shortenedToolResults: 0 }
   }
 
   const truncation = truncationNotice()
@@ -193,7 +201,7 @@ function fitHistory(
     ? shrunkFitted
     : withOmissionNotice(shrunk.messages, shrunkFitted, budget, reserved)
   return {
-    messages: withEvidence(placeAfterLeadingSystems(history, truncation), evidence),
+    messages: seal(placeAfterLeadingSystems(history, truncation)),
     shortenedToolResults: shrunk.shortened,
   }
 }
@@ -208,6 +216,7 @@ export function messageLabel(message: OaiMessage): string {
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
     if (text.startsWith(TRUNCATION_PREFIX)) return '工具节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
+    if (text.startsWith(TOOL_ROUND_NOTICE_PREFIX)) return '轮次'
     if (text.startsWith(BUDGET_NOTICE_PREFIX)) return '预算'
     return '系统提示'
   }
@@ -240,6 +249,14 @@ export function buildRequestPreview(input: {
   requestsSent?: number
   /** Prompt + completion tokens already counted for the session. */
   sessionTokens?: number
+  /**
+   * 0-based tool round in this stretch. Omit to preview round 1 of `MAX_ROUNDS`,
+   * which is the first request of a new send and of a fresh 继续 stretch.
+   * A mid-stretch resume passes that stretch's current round.
+   */
+  toolRound?: number
+  /** Stretch length. Omit to use `MAX_ROUNDS`. */
+  maxToolRounds?: number
 }): RequestPreview {
   const mode = input.mode ?? (wantsFrontend(input.user) ? 'frontend' : 'default')
   const contextWindow = positive(input.contextWindow) ?? 32_768
@@ -249,6 +266,9 @@ export function buildRequestPreview(input: {
     maxSessionTokens: input.maxSessionTokens,
     requestsSent: input.requestsSent,
     sessionTokens: input.sessionTokens,
+  }, {
+    round: input.toolRound,
+    maxRounds: input.maxToolRounds,
   })
   const payload = fitted.messages
   const before = pending.filter((message) => message.role !== 'system')
@@ -281,8 +301,8 @@ export function previewSummary(preview: RequestPreview): string {
 
 /**
  * The omission notice has to fit in the same prompt budget. `reserved` is the
- * token cost of notices already set aside (verification, and truncation when
- * older tool results were shortened). If the first fit left too little slack,
+ * token cost of notices already set aside (verification, the tool-round notice,
+ * and truncation when older tool results were shortened). If the first fit left too little slack,
  * fit again with that cost reserved. The newest turn and image groups still
  * stay; only older turns can leave. Counts are taken from the fit that is
  * actually sent, so a second pass can name a few more dropped turns.
@@ -331,6 +351,10 @@ function droppedCounts(before: readonly OaiMessage[], after: readonly OaiMessage
 
 function withEvidence(history: OaiMessage[], evidence: OaiMessage | null): OaiMessage[] {
   return evidence ? placeAfterLeadingSystems(history, evidence) : history
+}
+
+function roundNoticeMessage(position: ToolRoundBudget | null | undefined): OaiMessage {
+  return { role: 'system', content: toolRoundNotice(position) }
 }
 
 function activeBudget(budget: RequestBudget | null | undefined): RequestBudget | null {

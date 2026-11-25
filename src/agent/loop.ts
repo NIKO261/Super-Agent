@@ -4,7 +4,10 @@ import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget } from './budget'
 import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { fittedPayload, pendingTranscript } from './preview'
 import { wantsFrontend, type PromptMode } from './prompt'
+import { MAX_ROUNDS } from './rounds'
 import { estimateMessages, estimateText, type TokenUsage } from './usage'
+
+export { MAX_ROUNDS }
 
 export type ToolView = {
   id: string
@@ -14,8 +17,6 @@ export type ToolView = {
   /** What this script changed. Kept in memory for diff and undo; dropped before persisting. */
   edits?: EditRecord[]
 }
-
-export const MAX_ROUNDS = 12
 
 /** Shown when a turn stops because the model still wanted tools after `MAX_ROUNDS`. */
 const ROUNDS_PAUSE_NOTE = `已连续调用 ${MAX_ROUNDS} 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。`
@@ -116,7 +117,7 @@ export async function resumeTurn(options: {
         maxSessionTokens: options.settings.maxSessionTokens,
         requestsSent,
         sessionTokens,
-      })
+      }, { round, maxRounds: MAX_ROUNDS })
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,

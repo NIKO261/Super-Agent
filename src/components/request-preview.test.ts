@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { MAX_ROUNDS, toolRoundNotice } from '../agent/rounds'
+import { estimateMessages } from '../agent/usage'
 import { composePreview } from './request-preview'
 
 const image = `data:image/png;base64,${'B'.repeat(2000)}`
@@ -136,7 +138,7 @@ describe('compose preview', () => {
     expect(bare.kind).toBe('ready')
     expect(empty.kind).toBe('ready')
     if (ready.kind !== 'ready' || bare.kind !== 'ready' || empty.kind !== 'ready') return
-    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '修一下'])
+    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '轮次', '修一下'])
     expect(ready.preview.estimatedTokens).toBeGreaterThan(bare.preview.estimatedTokens)
     expect(ready.preview.estimatedTokens - bare.preview.estimatedTokens).toBe(ready.preview.kept[1]?.tokens)
     expect(ready.preview.estimatedTokens).toBe(ready.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
@@ -184,7 +186,7 @@ describe('compose preview', () => {
     expect(later.kind).toBe('ready')
     if (bare.kind !== 'ready' || ready.kind !== 'ready' || later.kind !== 'ready') return
     expect(bare.preview.kept.some((line) => line.label === '预算')).toBe(false)
-    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '预算', '修一下'])
+    expect(ready.preview.kept.map((line) => line.label)).toEqual(['系统提示', '轮次', '预算', '修一下'])
     expect(ready.preview.estimatedTokens).toBeGreaterThan(bare.preview.estimatedTokens)
     expect(ready.preview.estimatedTokens).toBe(ready.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
     expect(later.preview.estimatedTokens).not.toBe(ready.preview.estimatedTokens)
@@ -204,6 +206,36 @@ describe('compose preview', () => {
     })
     expect(withEvidence.kind).toBe('ready')
     if (withEvidence.kind !== 'ready') return
-    expect(withEvidence.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '预算', '修一下'])
+    expect(withEvidence.preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '轮次', '预算', '修一下'])
+  })
+
+  it('previews round 1 of a new stretch, or the current round of a mid-stretch resume', () => {
+    const base = {
+      transcript: [] as { role: 'user'; content: string }[],
+      draft: '修一下',
+      images: [] as string[],
+      model: 'qwen2.5-coder:7b',
+      contextWindow: 32_768,
+      frontend: false,
+      selection: null,
+      activePath: null,
+      mentions: [],
+    }
+    const first = composePreview(base)
+    const later = composePreview({ ...base, toolRound: 4 })
+    const last = composePreview({ ...base, toolRound: MAX_ROUNDS - 1 })
+    expect(first.kind).toBe('ready')
+    expect(later.kind).toBe('ready')
+    expect(last.kind).toBe('ready')
+    if (first.kind !== 'ready' || later.kind !== 'ready' || last.kind !== 'ready') return
+    const tokens = (label: string, preview: typeof first.preview) => preview.kept.find((line) => line.label === label)?.tokens
+    expect(first.preview.kept.some((line) => line.label === '轮次')).toBe(true)
+    expect(first.preview.kept.some((line) => line.label === '预算')).toBe(false)
+    expect(tokens('轮次', first.preview)).toBe(estimateMessages([{ role: 'system', content: toolRoundNotice() }]))
+    expect(tokens('轮次', later.preview)).toBe(estimateMessages([{ role: 'system', content: toolRoundNotice({ round: 4 }) }]))
+    expect(tokens('轮次', last.preview)).toBe(estimateMessages([{ role: 'system', content: toolRoundNotice({ round: MAX_ROUNDS - 1 }) }]))
+    expect(last.preview.estimatedTokens).toBeGreaterThan(first.preview.estimatedTokens)
+    expect(first.preview.estimatedTokens).toBe(first.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(last.preview.estimatedTokens).toBe(last.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
   })
 })

@@ -4,6 +4,7 @@ import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
 import { systemPrompt, userContent } from './prompt'
 import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
+import { MAX_ROUNDS, TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice } from './rounds'
 import { estimateMessages, fitMessages, formatTokens, promptBudget } from './usage'
 import { MENTION_INLINE_LINES, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, pendingTranscript, previewSummary } from './preview'
 
@@ -24,8 +25,9 @@ describe('request preview', () => {
     expect(preview.droppedMessages).toBe(0)
     expect(preview.droppedTurns).toBe(0)
     expect(preview.contextWindow).toBe(32_768)
-    expect(preview.kept.map((line) => line.role)).toEqual(['system', 'user', 'assistant', 'user'])
+    expect(preview.kept.map((line) => line.role)).toEqual(['system', 'system', 'user', 'assistant', 'user'])
     expect(preview.kept[0]?.label).toBe('系统提示')
+    expect(preview.kept[1]?.label).toBe('轮次')
     expect(preview.kept.at(-1)?.label).toContain('现在修 duration')
     expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
     expect(preview.estimatedTokens).toBe(estimateMessages(fittedPayload(
@@ -70,7 +72,7 @@ describe('request preview', () => {
     })
     expect(wide.droppedMessages).toBe(0)
     expect(wide.droppedTurns).toBe(0)
-    expect(wide.kept.map((line) => line.role)).toEqual(['system', 'user', 'assistant', 'tool', 'user', 'user'])
+    expect(wide.kept.map((line) => line.role)).toEqual(['system', 'system', 'user', 'assistant', 'tool', 'user', 'user'])
     const tool = wide.kept.find((line) => line.role === 'assistant')
     expect(tool?.label).toBe('ax')
     expect(wide.estimatedTokens).toBeGreaterThan(tight.estimatedTokens)
@@ -152,11 +154,16 @@ describe('request preview', () => {
     ]
     const pending = pendingTranscript(transcript, '现在修 duration', [], 'qwen2.5-coder:7b')
     const payload = fittedPayload(pending, 'default', 32_768)
-    expect(payload).toEqual(fitMessages(
+    const history = fitMessages(
       [{ role: 'system', content: systemPrompt() }, ...pending],
       promptBudget(32_768),
-    ))
-    expect(payload.filter((message) => message.role === 'system')).toHaveLength(1)
+    )
+    expect(payload).toEqual([
+      history[0],
+      { role: 'system', content: toolRoundNotice() },
+      ...history.slice(1),
+    ])
+    expect(payload.filter((message) => message.role === 'system')).toHaveLength(2)
     expect(JSON.stringify(payload)).not.toContain('omitted')
     const preview = buildRequestPreview({
       transcript,
@@ -203,7 +210,8 @@ describe('request preview', () => {
     expect(notice).not.toContain('旧')
     expect(notice).not.toContain('ls')
     expect(payload.at(-1)?.content).toBe('现在')
-    expect(payload.slice(2).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
     expect(preview.kept[1]).toMatchObject({ role: 'system', label: '上下文说明' })
     expect(preview.kept.filter((line) => line.role !== 'system')).toHaveLength(
       pending.filter((message) => message.role !== 'system').length - preview.droppedMessages,
@@ -374,8 +382,9 @@ describe('request preview', () => {
     expect(notice).not.toContain('base64')
     expect(notice).not.toContain('x'.repeat(180))
     expect(notice.endsWith('…') || notice.includes('…')).toBe(true)
-    expect(payload[2]?.content).toBe('现在')
-    expect(payload.slice(2).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload[3]?.content).toBe('现在')
+    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
 
     const blank = noticeOf(evidence('  \n\t ', 0, { fresh: true }))
     expect(blank).toContain('(empty command)')
@@ -405,7 +414,7 @@ describe('request preview', () => {
     })
     expect(preview.droppedMessages).toBe(0)
     expect(preview.droppedTurns).toBe(0)
-    expect(preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '先看测试', '现在修 duration'])
+    expect(preview.kept.map((line) => line.label)).toEqual(['系统提示', '验证证据', '轮次', '先看测试', '现在修 duration'])
     expect(preview.kept[0]?.role).toBe('system')
     expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
     expect(preview.estimatedTokens).toBeGreaterThan(bare.estimatedTokens)
@@ -424,8 +433,9 @@ describe('request preview', () => {
     expect(evidenceMessage?.role).toBe('system')
     const evidenceCost = estimateMessages([evidenceMessage ?? { role: 'system', content: '' }])
     const systemCost = estimateMessages([{ role: 'system', content: systemPrompt() }])
+    const roundsCost = estimateMessages([{ role: 'system', content: toolRoundNotice() }])
     const newest: OaiMessage = { role: 'user', content: '现在' }
-    const oldCost = budget - systemCost - estimateMessages([newest])
+    const oldCost = budget - systemCost - roundsCost - estimateMessages([newest])
     expect(oldCost).toBeGreaterThan(evidenceCost)
     const old = userCosting(oldCost)
     const bare = fittedPayload([old, newest], 'default', contextWindow)
@@ -523,7 +533,7 @@ describe('request preview', () => {
     const snapshot = structuredClone(transcript)
     const excerpt = expectedExcerpt(oldText)
     const shrunk = transcript.map((message) => message === oldTool ? toolResult('old', excerpt) : message)
-    const shrunkCost = estimateMessages([{ role: 'system', content: systemPrompt() }, { role: 'system', content: TRUNCATION_NOTICE }, ...shrunk])
+    const shrunkCost = estimateMessages([{ role: 'system', content: systemPrompt() }, { role: 'system', content: TRUNCATION_NOTICE }, { role: 'system', content: toolRoundNotice() }, ...shrunk])
     const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
     const contextWindow = contextWindowCovering(shrunkCost)
     expect(promptBudget(contextWindow)).toBeGreaterThanOrEqual(shrunkCost)
@@ -534,7 +544,8 @@ describe('request preview', () => {
     expect(oldTool.content).toBe(oldText)
     expect(payload[0]?.content).toBe(systemPrompt())
     expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
-    expect(payload.slice(2).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
     expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(false)
     const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
     const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
@@ -607,7 +618,8 @@ describe('request preview', () => {
     expect(payload[0]?.content).toBe(systemPrompt())
     expect(String(payload[1]?.content)).toContain('Earlier conversation was omitted to fit the context window')
     expect(payload[2]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
-    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[3]?.content)).toBe(toolRoundNotice())
+    expect(payload.slice(4).every((message) => message.role !== 'system')).toBe(true)
     expect(payload.some((message) => message.content === filler.content)).toBe(false)
     expect(String(payload[1]?.content)).not.toContain(filler.content.slice(0, 40))
     expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
@@ -655,7 +667,8 @@ describe('request preview', () => {
     expect(transcript).toEqual(snapshot)
     expect(payload.find((message) => message.tool_call_id === 'old')).toBe(oldTool)
     expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
-    expect(payload.filter((message) => message.role === 'system')).toHaveLength(1)
+    expect(payload.filter((message) => message.role === 'system')).toHaveLength(2)
+    expect(String(payload[1]?.content)).toBe(toolRoundNotice())
     expect(JSON.stringify(payload)).not.toContain('truncated')
     expect(JSON.stringify(payload)).not.toContain('omitted')
     const preview = buildRequestPreview({
@@ -692,6 +705,7 @@ describe('request preview', () => {
     const shrunkCost = estimateMessages([
       { role: 'system', content: systemPrompt() },
       { role: 'system', content: TRUNCATION_NOTICE },
+      { role: 'system', content: toolRoundNotice() },
       early,
       oldCall,
       toolResult('old', excerpt),
@@ -743,6 +757,7 @@ describe('request preview', () => {
     const shrunkCost = estimateMessages([
       { role: 'system', content: systemPrompt() },
       { role: 'system', content: TRUNCATION_NOTICE },
+      { role: 'system', content: toolRoundNotice() },
       ...shrunkTranscript,
     ]) + verificationCost
     const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
@@ -754,7 +769,8 @@ describe('request preview', () => {
     expect(payload[0]?.content).toBe(systemPrompt())
     expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
     expect(String(payload[2]?.content)).toBe(verificationText)
-    expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[3]?.content)).toBe(toolRoundNotice())
+    expect(payload.slice(4).every((message) => message.role !== 'system')).toBe(true)
     expect(payload).toContain(image)
     expect(payload).toContain(early)
     const sent = payload.find((message) => message.tool_call_id === 'old')
@@ -810,6 +826,7 @@ describe('request preview', () => {
       omission,
       { role: 'system', content: TRUNCATION_NOTICE },
       { role: 'system', content: verificationText },
+      { role: 'system', content: toolRoundNotice() },
       ...kept,
     ])
     const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
@@ -821,7 +838,8 @@ describe('request preview', () => {
     expect(String(payload[1]?.content)).toBe(String(omission.content))
     expect(payload[2]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
     expect(String(payload[3]?.content)).toBe(verificationText)
-    expect(payload.slice(4).every((message) => message.role !== 'system')).toBe(true)
+    expect(String(payload[4]?.content)).toBe(toolRoundNotice())
+    expect(payload.slice(5).every((message) => message.role !== 'system')).toBe(true)
     expect(payload.some((message) => message.content === huge.content)).toBe(false)
     expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
     expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
@@ -841,7 +859,7 @@ describe('request preview', () => {
     expect(preview.shortenedToolResults).toBe(1)
     expect(String(payload[1]?.content)).toContain('1 turn')
     expect(String(payload[1]?.content)).toContain('1 message')
-    expect(preview.kept.slice(0, 4).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '工具节选', '验证证据'])
+    expect(preview.kept.slice(0, 5).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '工具节选', '验证证据', '轮次'])
     expect(preview.estimatedTokens).toBe(estimateMessages(payload))
     expect(previewSummary(preview)).toContain('略过 1 条更早的消息')
     expect(previewSummary(preview)).toContain('缩短了 1 条更早的工具结果')
@@ -882,7 +900,8 @@ describe('budget notice on the request', () => {
     expect(source).toEqual(pending)
     expect(JSON.stringify(pending)).not.toContain(BUDGET_NOTICE_PREFIX)
     expect(payload[0]?.content).toBe(systemPrompt())
-    const notice = String(payload[1]?.content)
+    expect(String(payload[1]?.content)).toBe(toolRoundNotice())
+    const notice = String(payload[2]?.content)
     expect(notice.startsWith(`${BUDGET_NOTICE_PREFIX}: `)).toBe(true)
     expect(notice).toContain('This is request 3 of 5, so 2 further completions may follow.')
     const estimate = estimateMessages(payload)
@@ -902,7 +921,8 @@ describe('budget notice on the request', () => {
       requestsSent: 2,
       sessionTokens: 1_200,
     })
-    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '预算' })
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '轮次' })
+    expect(preview.kept[2]).toMatchObject({ role: 'system', label: '预算' })
     expect(preview.estimatedTokens).toBe(estimate)
     expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
     expect(preview.estimatedTokens).toBeGreaterThan(estimateMessages(fittedPayload(pending, 'default', 32_768)))
@@ -910,7 +930,7 @@ describe('budget notice on the request', () => {
 
   it('wraps up when this request is last or the token remainder cannot fund another follow-up', () => {
     const last = fittedPayload(pending, 'default', 32_768, null, { maxRequests: 1, requestsSent: 0, sessionTokens: 0 })
-    const lastText = String(last[1]?.content)
+    const lastText = String(last[2]?.content)
     expect(lastText).toContain('This is request 1 of 1, so no further completions may follow.')
     expect(lastText).toContain('This is the last allowed request.')
     expect(lastText).toContain('Finish in this reply and do not start tool work you cannot finish.')
@@ -923,7 +943,7 @@ describe('budget notice on the request', () => {
     const remain = cap - sessionTokens - estimateMessages(tight)
     expect(remain).toBeGreaterThan(0)
     expect(remain).toBeLessThan(MEANINGFUL_FOLLOW_UP_TOKENS)
-    const tightText = String(tight[1]?.content)
+    const tightText = String(tight[2]?.content)
     expect(tightText).toContain(`About ${formatTokens(remain)} tokens remain for this completion and later prompts (estimate).`)
     expect(tightText).toContain('too small for another meaningful follow-up after this completion')
     expect(tightText).toContain('do not start tool work you cannot finish.')
@@ -946,8 +966,9 @@ describe('budget notice on the request', () => {
     expect(payload[0]?.content).toBe(systemPrompt())
     expect(String(payload[1]?.content)).toContain('Earlier conversation was omitted to fit the context window')
     expect(String(payload[2]?.content)).toContain('Current verification evidence')
-    expect(String(payload[3]?.content)).toContain('This is request 2 of 4, so 2 further completions may follow.')
-    expect(String(payload[3]?.content)).toContain(`This prompt is about ${formatTokens(estimateMessages(payload))} (estimate, including this notice).`)
+    expect(String(payload[3]?.content)).toBe(toolRoundNotice())
+    expect(String(payload[4]?.content)).toContain('This is request 2 of 4, so 2 further completions may follow.')
+    expect(String(payload[4]?.content)).toContain(`This prompt is about ${formatTokens(estimateMessages(payload))} (estimate, including this notice).`)
     expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
     expect(JSON.stringify(transcript)).not.toContain(BUDGET_NOTICE_PREFIX)
     const preview = buildRequestPreview({
@@ -961,8 +982,124 @@ describe('budget notice on the request', () => {
       requestsSent: 1,
       sessionTokens: 100,
     })
-    expect(preview.kept.slice(0, 4).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '验证证据', '预算'])
+    expect(preview.kept.slice(0, 5).map((line) => line.label)).toEqual(['系统提示', '上下文说明', '验证证据', '轮次', '预算'])
     expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+  })
+})
+
+describe('tool-round notice on the request', () => {
+  const pending = pendingTranscript([{ role: 'user', content: '先看测试' }], '现在', [], 'test')
+
+  it('names the round and how many may follow, and wraps up on the last round', () => {
+    expect(toolRoundNotice()).toBe(
+      `${TOOL_ROUND_NOTICE_PREFIX}: This is tool round 1 of ${MAX_ROUNDS}, so ${MAX_ROUNDS - 1} further tool rounds may follow.`,
+    )
+    expect(toolRoundNotice({ round: 0, maxRounds: MAX_ROUNDS })).toBe(toolRoundNotice())
+    expect(toolRoundNotice({ round: 10 })).toBe(
+      `${TOOL_ROUND_NOTICE_PREFIX}: This is tool round 11 of ${MAX_ROUNDS}, so 1 further tool round may follow.`,
+    )
+    const last = toolRoundNotice({ round: MAX_ROUNDS - 1 })
+    expect(last).toBe(
+      `${TOOL_ROUND_NOTICE_PREFIX}: This is tool round ${MAX_ROUNDS} of ${MAX_ROUNDS}, so no further tool rounds may follow. This is the last tool round in this stretch. Finish in this reply and do not start tool work you cannot finish. Leave the workspace consistent. The user can continue the turn if needed.`,
+    )
+    expect(last).not.toContain('secret')
+    expect(last).not.toContain('pwd')
+
+    const first = fittedPayload(pending, 'default', 32_768)
+    const later = fittedPayload(pending, 'default', 32_768, null, null, { round: 4 })
+    const finalRound = fittedPayload(pending, 'default', 32_768, null, null, { round: MAX_ROUNDS - 1 })
+    expect(String(first[1]?.content)).toBe(toolRoundNotice())
+    expect(String(later[1]?.content)).toBe(toolRoundNotice({ round: 4 }))
+    expect(String(finalRound[1]?.content)).toBe(last)
+    expect(JSON.stringify(pending)).not.toContain(TOOL_ROUND_NOTICE_PREFIX)
+  })
+
+  it('labels the notice 轮次 and counts it in the preview', () => {
+    const preview = buildRequestPreview({
+      transcript: [{ role: 'user', content: '先看测试' }],
+      user: '现在',
+      model: 'test',
+      contextWindow: 32_768,
+    })
+    const resumed = buildRequestPreview({
+      transcript: [{ role: 'user', content: '先看测试' }],
+      user: '现在',
+      model: 'test',
+      contextWindow: 32_768,
+      toolRound: 4,
+    })
+    const last = buildRequestPreview({
+      transcript: [{ role: 'user', content: '先看测试' }],
+      user: '现在',
+      model: 'test',
+      contextWindow: 32_768,
+      toolRound: MAX_ROUNDS - 1,
+    })
+    const roundLine = preview.kept.find((line) => line.label === '轮次')
+    expect(preview.kept[0]?.label).toBe('系统提示')
+    expect(roundLine?.role).toBe('system')
+    expect(roundLine?.label).not.toBe('预算')
+    expect(roundLine?.label).not.toBe('验证证据')
+    expect(roundLine?.tokens).toBe(estimateMessages([{ role: 'system', content: toolRoundNotice() }]))
+    expect(preview.estimatedTokens).toBe(estimateMessages(fittedPayload(pending, 'default', 32_768)))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(resumed.kept.find((line) => line.label === '轮次')?.tokens).toBe(
+      estimateMessages([{ role: 'system', content: toolRoundNotice({ round: 4 }) }]),
+    )
+    expect(last.estimatedTokens).toBeGreaterThan(preview.estimatedTokens)
+    expect(last.kept.find((line) => line.label === '轮次')?.tokens).toBe(
+      estimateMessages([{ role: 'system', content: toolRoundNotice({ round: MAX_ROUNDS - 1 }) }]),
+    )
+  })
+
+  it('sits with omission, truncation, verification, and budget notices and still fits', () => {
+    const marker = 'fresh-marker-not-in-the-notice'
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: '旧'.repeat(20_000) },
+      toolCall('old', 'cat old.log'),
+      toolResult('old', toolText(20_000)),
+      toolCall('new', 'pwd'),
+      toolResult('new', marker),
+      { role: 'user', content: '现在' },
+    ]
+    const verification = evidence('npm test', 0, { fresh: true })
+    const contextWindow = 8192
+    const payload = fittedPayload(transcript, 'default', contextWindow, verification, {
+      maxRequests: 4,
+      requestsSent: 1,
+      sessionTokens: 100,
+    }, { round: 2 })
+    const systems = payload.filter((message) => message.role === 'system').map((message) => String(message.content))
+    const line = (prefix: string) => systems.find((item) => item.startsWith(prefix)) ?? ''
+    expect(line('Earlier conversation was omitted')).toContain('omitted')
+    expect(line('Older tool results were truncated')).toContain('truncated')
+    expect(line('Current verification evidence')).toContain('npm test')
+    expect(line(TOOL_ROUND_NOTICE_PREFIX)).toBe(toolRoundNotice({ round: 2 }))
+    expect(line(BUDGET_NOTICE_PREFIX)).toContain('This is request 2 of 4, so 2 further completions may follow.')
+    expect(line(TOOL_ROUND_NOTICE_PREFIX)).not.toContain(marker)
+    expect(line(TOOL_ROUND_NOTICE_PREFIX)).not.toContain('npm test')
+    expect(line(TOOL_ROUND_NOTICE_PREFIX)).not.toContain('secret-output')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(JSON.stringify(transcript)).not.toContain(TOOL_ROUND_NOTICE_PREFIX)
+    const labels = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: '现在',
+      model: 'test',
+      contextWindow,
+      verification,
+      maxRequests: 4,
+      requestsSent: 1,
+      sessionTokens: 100,
+      toolRound: 2,
+    })
+    expect(labels.estimatedTokens).toBe(estimateMessages(payload))
+    const names = labels.kept.map((item) => item.label)
+    for (const name of ['上下文说明', '工具节选', '验证证据', '轮次', '预算']) {
+      expect(names).toContain(name)
+    }
+    expect(names.indexOf('轮次')).toBeGreaterThan(names.indexOf('验证证据'))
+    expect(names.indexOf('预算')).toBeGreaterThan(names.indexOf('轮次'))
+    expect(names.indexOf('轮次')).not.toBe(names.indexOf('系统提示'))
   })
 })
 

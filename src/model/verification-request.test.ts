@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { systemPrompt } from '../agent/prompt'
+import { toolRoundNotice } from '../agent/rounds'
 import { buildRequestPreview, fittedPayload } from '../agent/preview'
 import { emptyUsage, estimateMessages } from '../agent/usage'
 import { sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
@@ -82,7 +83,8 @@ describe('verification evidence travels with send and retry', () => {
     expect(await useIde.getState().send('你好', [])).toBe(true)
     await settle()
     const systems = systemText(fetchMock.mock.calls[0] ?? [])
-    expect(systems).toEqual([systemPrompt()])
+    expect(systems).toEqual([systemPrompt(), toolRoundNotice()])
+    expect(systems.some((line) => line.includes('Current verification evidence'))).toBe(false)
     expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
   })
@@ -232,7 +234,8 @@ describe('verification evidence travels with send and retry', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(5)
     const notices = fetchMock.mock.calls.map((call) => systemText(call).slice(1).join('\n'))
-    expect(notices[0]).toBe('')
+    expect(notices[0]).toBe(toolRoundNotice())
+    expect(notices[0]).not.toContain('Current verification evidence')
     expect(notices[1]).toContain('the command "echo hi" exited 0')
     expect(notices[1]).toContain('not a test command')
     expect(notices[2]).toContain('the test command "npm test" passed with exit 0')
