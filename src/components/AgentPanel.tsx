@@ -14,6 +14,7 @@ import { currentWorkspace } from '../workspace/active'
 import { PanelMeter } from './Meter'
 import { RequestPreviewCard } from './RequestPreview'
 import { composePreview } from './request-preview'
+import { continueTurnVisible } from './continue-turn'
 import { retryRequestVisible } from './retry-request'
 import {
   applyCommand,
@@ -312,6 +313,16 @@ export function AgentPanel({ width }: { width: number }) {
                 onClick={() => void useIde.getState().retryRequest()}
               >
                 重试请求
+              </button>
+            )}
+            {session && continueTurnVisible(running, session.messages, index) && (
+              <button
+                type="button"
+                className="text-btn continue-turn"
+                title="接着做这一轮，不新开一句。已经跑完的工具不会再执行。"
+                onClick={() => void useIde.getState().continueTurn()}
+              >
+                继续
               </button>
             )}
           </article>

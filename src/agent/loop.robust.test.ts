@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
-import { MAX_ROUNDS, runTurn } from './loop'
+import { MAX_ROUNDS, runTurn, stripRoundsPause, transcriptBeforeRoundsPause } from './loop'
 import { retryPolicy, type Settings } from './openai'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
@@ -168,7 +168,27 @@ describe('agent loop robustness', () => {
     expect(fetchMock).toHaveBeenCalledTimes(MAX_ROUNDS)
     expect(result.stopped).toBe('rounds')
     expect(result.content).toContain('继续')
+    expect(result.requestsSent).toBe(MAX_ROUNDS)
     expect(result.transcript.at(-1)).toMatchObject({ role: 'assistant' })
+    const continued = transcriptBeforeRoundsPause(result.transcript)
+    expect(continued).toHaveLength(result.transcript.length - 1)
+    expect(continued.at(-1)?.role).toBe('tool')
+    expect(JSON.stringify(continued)).not.toContain('轮工具后暂停')
+    expect(stripRoundsPause(result.content)).not.toContain('轮工具后暂停')
+  })
+
+  it('drops only the trailing pause note so the next completion starts at the tool results', () => {
+    const note = '已连续调用 12 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。'
+    const transcript = [
+      { role: 'user' as const, content: 'go' },
+      { role: 'assistant' as const, content: '先看', tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'ax', arguments: '{}' } }] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'ok' },
+      { role: 'assistant' as const, content: `先看\n\n${note}` },
+    ]
+    expect(transcriptBeforeRoundsPause(transcript).map((message) => message.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(stripRoundsPause(`先看\n\n${note}`)).toBe('先看')
+    expect(stripRoundsPause(note)).toBe('')
+    expect(transcriptBeforeRoundsPause(transcript.slice(0, 3))).toHaveLength(3)
   })
 
   it('reports unknown tools back to the model', async () => {
