@@ -6,7 +6,7 @@ import { systemPrompt, userContent } from './prompt'
 import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
 import { MAX_ROUNDS, TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice } from './rounds'
 import { estimateMessages, fitMessages, formatTokens, promptBudget } from './usage'
-import { MENTION_INLINE_LINES, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, pendingTranscript, previewSummary } from './preview'
+import { MENTION_INLINE_LINES, OMISSION_DIGEST_ITEMS, OMISSION_TASK_CHARS, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
 
@@ -165,6 +165,7 @@ describe('request preview', () => {
     ])
     expect(payload.filter((message) => message.role === 'system')).toHaveLength(2)
     expect(JSON.stringify(payload)).not.toContain('omitted')
+    expect(JSON.stringify(payload)).not.toContain('Omitted prefix')
     const preview = buildRequestPreview({
       transcript,
       user: '现在修 duration',
@@ -176,7 +177,7 @@ describe('request preview', () => {
     expect(preview.kept.some((line) => line.label === '上下文说明')).toBe(false)
   })
 
-  it('tells the model how many earlier turns were omitted, without the omitted text', () => {
+  it('tells the model how many earlier turns were omitted, with a clipped digest', () => {
     const transcript: OaiMessage[] = [
       { role: 'user', content: '旧'.repeat(4000) },
       {
@@ -207,8 +208,11 @@ describe('request preview', () => {
     expect(notice).toContain('Do not assume what you said or did')
     expect(notice).toContain('Re-read files or ask if you need it')
     expect(notice).toContain('The latest user message and the messages that remain are what you have.')
-    expect(notice).not.toContain('旧')
+    expect(notice).toContain('Omitted prefix, rebuilt for this request only.')
+    expect(notice).toContain(`user: ${'旧'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(notice).not.toContain('旧'.repeat(OMISSION_TASK_CHARS + 1))
     expect(notice).not.toContain('ls')
+    expect(notice).not.toContain('d src')
     expect(payload.at(-1)?.content).toBe('现在')
     expect(String(payload[2]?.content)).toBe(toolRoundNotice())
     expect(payload.slice(3).every((message) => message.role !== 'system')).toBe(true)
@@ -243,7 +247,10 @@ describe('request preview', () => {
     const notice = String(payload[1]?.content)
     expect(notice).toContain('omitted')
     expect(notice).not.toContain(picture)
-    expect(notice).not.toContain('旧')
+    expect(notice).not.toContain('base64')
+    expect(notice).toContain(`user: ${'旧'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(notice).not.toContain('旧'.repeat(OMISSION_TASK_CHARS + 1))
+    expect(notice).not.toContain('看图')
     expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(8192))
     const preview = buildRequestPreview({
       transcript,
@@ -288,8 +295,11 @@ describe('request preview', () => {
     const notice = String(payload[1]?.content)
     expect(notice).toContain('2 turns')
     expect(notice).toContain('2 messages')
-    expect(notice).not.toContain('旧')
-    expect(notice).not.toContain(filler.content.slice(0, 40))
+    expect(notice).toContain(`user: ${'旧'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(notice).toContain(`user: ${'a'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(notice).not.toContain('旧'.repeat(OMISSION_TASK_CHARS + 1))
+    expect(notice).not.toContain('a'.repeat(OMISSION_TASK_CHARS + 1))
+    expect(notice).not.toContain(filler.content)
   })
 
   it('omits a verification notice when nothing was recorded', () => {
@@ -621,7 +631,9 @@ describe('request preview', () => {
     expect(String(payload[3]?.content)).toBe(toolRoundNotice())
     expect(payload.slice(4).every((message) => message.role !== 'system')).toBe(true)
     expect(payload.some((message) => message.content === filler.content)).toBe(false)
-    expect(String(payload[1]?.content)).not.toContain(filler.content.slice(0, 40))
+    expect(String(payload[1]?.content)).toContain(`user: ${'a'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(String(payload[1]?.content)).not.toContain('a'.repeat(OMISSION_TASK_CHARS + 1))
+    expect(String(payload[1]?.content)).not.toContain(filler.content)
     expect(payload.find((message) => message.tool_call_id === 'old')?.content).toBe(excerpt)
     expect(String(excerpt)).toContain('# +120000')
     expect(payload.find((message) => message.tool_call_id === 'new')?.content).toBe(newestText)
@@ -835,7 +847,11 @@ describe('request preview', () => {
 
     const payload = fittedPayload(transcript, 'default', contextWindow, verification)
     expect(payload[0]?.content).toBe(systemPrompt())
-    expect(String(payload[1]?.content)).toBe(String(omission.content))
+    expect(String(payload[1]?.content)).toContain('Earlier conversation was omitted to fit the context window')
+    expect(String(payload[1]?.content)).toContain(`user: ${'U'.repeat(OMISSION_TASK_CHARS)}…`)
+    expect(String(payload[1]?.content)).not.toContain('U'.repeat(OMISSION_TASK_CHARS + 1))
+    expect(String(payload[1]?.content)).not.toContain('old.log')
+    expect(estimateMessages([payload[1] ?? { role: 'system', content: '' }])).toBeLessThanOrEqual(estimateMessages([omission]))
     expect(payload[2]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
     expect(String(payload[3]?.content)).toBe(verificationText)
     expect(String(payload[4]?.content)).toBe(toolRoundNotice())
@@ -1100,6 +1116,182 @@ describe('tool-round notice on the request', () => {
     expect(names.indexOf('轮次')).toBeGreaterThan(names.indexOf('验证证据'))
     expect(names.indexOf('预算')).toBeGreaterThan(names.indexOf('轮次'))
     expect(names.indexOf('轮次')).not.toBe(names.indexOf('系统提示'))
+  })
+
+  it('digests omitted tasks and paths, and leaves file contents, secrets, and the transcript alone', () => {
+    const fileSecret = 'FILE_NOTE_SECRET'
+    const selSecret = 'SEL_BODY_SECRET'
+    const toolSecret = 'TOOL_BODY_SECRET'
+    const rpSecret = 'RP_BODY_SECRET'
+    const psCommand = 'PLAIN_PS_COMMAND'
+    const pattern = 'needle-pattern'
+    const key = 'sk-digestsecretvalue'
+    const picture = `data:image/png;base64,${'B'.repeat(80)}`
+    const noted = userContent(`fix the parser and do not print ${key} ${'N'.repeat(30_000)}`, [
+      `file src/note.ts\nconst ${fileSecret} = 1\n\nstill ${fileSecret}`,
+      `file src/lines.ts 1:1,3:3/3\n1|${fileSecret}\n# +1\n3|tail`,
+      `sel src/sel.ts:3-4\ntoken = "${selSecret}"\n\nmore ${selSecret}`,
+    ])
+    const plain = `crop the icon ${picture} @src/badge.ts ${'x'.repeat(30_000)}`
+    const script = [
+      'cd ..',
+      'cat src/read.ts',
+      `rg ${pattern} src/search.ts`,
+      'rp src/edit.ts',
+      `const ${rpSecret} = 1`,
+      '~',
+      'const next = 2',
+      '.',
+      `ps echo ${psCommand}`,
+    ].join('\n')
+    const unclosed = [
+      'rp src/open.ts',
+      `const ${rpSecret} = 9`,
+      '~',
+      'const next = 8',
+    ].join('\n')
+    const assistant = `Edited src\\win.ts.\nconst ${fileSecret} = 99\nSee github.com/NIKO261/Super-Agent.`
+    const toolBody = `@ src/from-tool.ts 1:2/9\n1|${toolSecret}\n2|${'T'.repeat(40_000)}`
+    const newest = '现在看 src/kept.ts'
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: noted },
+      { role: 'user', content: plain },
+      {
+        role: 'assistant',
+        content: assistant,
+        tool_calls: [
+          { id: 'a', type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script }) } },
+          { id: 'b', type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script: unclosed }) } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'a', content: toolBody },
+      { role: 'user', content: newest },
+    ]
+    const snapshot = structuredClone(transcript)
+    const contextWindow = 8192
+    const verification = evidence('npm test', 0, { fresh: true })
+    const unsaved = ['src/dirty.ts']
+    const payload = fittedPayload(transcript, 'default', contextWindow, verification, {
+      maxRequests: 4,
+      maxSessionTokens: 80_000,
+      requestsSent: 1,
+      sessionTokens: 100,
+    }, { round: 2 }, unsaved)
+    expect(transcript).toEqual(snapshot)
+    expect(JSON.stringify(transcript)).not.toContain('Omitted prefix')
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload.at(-1)?.content).toBe(newest)
+    const notice = String(payload[1]?.content)
+    expect(notice.startsWith('Earlier conversation was omitted to fit the context window')).toBe(true)
+    expect(notice).toContain('Omitted prefix, rebuilt for this request only.')
+    expect(notice).toContain('user: fix the parser and do not print [secret]')
+    expect(notice).toContain('user: crop the icon [data] @src/badge.ts')
+    for (const path of ['src/note.ts', 'src/lines.ts', 'src/sel.ts', 'src/badge.ts', 'src/win.ts', 'src/read.ts', 'src/search.ts', 'src/edit.ts', 'src/open.ts', 'src/from-tool.ts']) {
+      expect(notice).toContain(path)
+    }
+    expect(notice).not.toContain('# +')
+    expect(notice).not.toContain('Some omitted items were left out of this digest.')
+    for (const secret of [fileSecret, selSecret, toolSecret, rpSecret, psCommand, pattern, key, picture, 'base64', 'github.com/NIKO261/Super-Agent', 'src/kept.ts', 'src/dirty.ts', 'npm test', '现在看', '3|tail', 'still FILE']) {
+      expect(notice).not.toContain(secret)
+    }
+    expect(notice).not.toContain('N'.repeat(OMISSION_TASK_CHARS))
+    expect(notice).not.toContain('x'.repeat(OMISSION_TASK_CHARS))
+    expect(notice).not.toContain('T'.repeat(80))
+    const systems = payload.filter((message) => message.role === 'system').map((message) => String(message.content))
+    expect(systems.some((item) => item.startsWith('Current verification evidence'))).toBe(true)
+    expect(systems.some((item) => item.startsWith('Unsaved editor buffers'))).toBe(true)
+    expect(systems.some((item) => item.startsWith(TOOL_ROUND_NOTICE_PREFIX))).toBe(true)
+    expect(systems.some((item) => item.startsWith(BUDGET_NOTICE_PREFIX))).toBe(true)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: newest,
+      model: 'test',
+      contextWindow,
+      verification,
+      maxRequests: 4,
+      maxSessionTokens: 80_000,
+      requestsSent: 1,
+      sessionTokens: 100,
+      toolRound: 2,
+      unsavedPaths: unsaved,
+    })
+    expect(preview.droppedMessages).toBeGreaterThan(0)
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '上下文说明' })
+    expect(preview.kept[1]?.tokens).toBe(estimateMessages([payload[1] ?? { role: 'system', content: '' }]))
+    expect(preview.estimatedTokens).toBe(estimateMessages(payload))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(JSON.stringify(preview)).not.toContain(fileSecret)
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(transcript).toEqual(snapshot)
+  })
+
+  it('keeps both paragraphs of an ask that follows a path-only note', () => {
+    const content = userContent(`fix the duration\n\nthen add a test ${'y'.repeat(30_000)}`, ['file src/active.ts'])
+    const payload = fittedPayload(
+      [{ role: 'user', content }, { role: 'user', content: '现在' }],
+      'default',
+      8192,
+    )
+    const notice = String(payload[1]?.content)
+    expect(notice).toContain('user: fix the duration then add a test')
+    expect(notice).toContain('src/active.ts')
+    expect(notice).not.toContain('y'.repeat(OMISSION_TASK_CHARS))
+    expect(notice).not.toContain('现在')
+    expect(payload.at(-1)?.content).toBe('现在')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(8192))
+  })
+
+  it('says when an omitted prefix has no user task or workspace path', () => {
+    const blob = `data:image/png;base64,${'C'.repeat(200)}`
+    const payload = fittedPayload([
+      { role: 'user', content: blob },
+      { role: 'assistant', content: `好${'。'.repeat(30_000)}` },
+      { role: 'tool', tool_call_id: 'z', content: `ok ${'o'.repeat(30_000)}` },
+      { role: 'user', content: '现在' },
+    ], 'default', 8192)
+    const notice = String(payload[1]?.content)
+    expect(notice).toContain('No user task or workspace path was left to name.')
+    expect(notice).not.toContain('base64')
+    expect(notice).not.toContain('CCCC')
+    expect(notice).not.toContain('# +')
+    expect(notice).not.toContain('Some omitted items were left out of this digest.')
+    expect(notice).not.toContain('现在')
+    expect(payload.at(-1)?.content).toBe('现在')
+  })
+
+  it('keeps a head and a tail when the omission digest is long', () => {
+    const count = OMISSION_DIGEST_ITEMS + 4
+    const transcript: OaiMessage[] = []
+    for (let index = 0; index < count; index += 1) {
+      transcript.push({ role: 'user', content: `task-${String(index).padStart(2, '0')} ${'测'.repeat(30_000)}` })
+    }
+    transcript.push({ role: 'user', content: '现在' })
+    const snapshot = structuredClone(transcript)
+    const payload = fittedPayload(transcript, 'default', 32_768)
+    expect(transcript).toEqual(snapshot)
+    const notice = String(payload[1]?.content)
+    const tailCount = Math.ceil(OMISSION_DIGEST_ITEMS / 2)
+    const headCount = OMISSION_DIGEST_ITEMS - tailCount
+    const hidden = count - OMISSION_DIGEST_ITEMS
+    expect(notice).toContain(`${count} turns`)
+    expect(notice).toContain(`${count} messages`)
+    expect(notice).toContain(`# +${hidden}`)
+    expect(notice).toContain('Some omitted items were left out of this digest.')
+    for (let index = 0; index < headCount; index += 1) {
+      expect(notice).toContain(`task-${String(index).padStart(2, '0')}`)
+    }
+    for (let index = count - tailCount; index < count; index += 1) {
+      expect(notice).toContain(`task-${String(index).padStart(2, '0')}`)
+    }
+    for (let index = headCount; index < count - tailCount; index += 1) {
+      expect(notice).not.toContain(`task-${String(index).padStart(2, '0')}`)
+    }
+    expect(notice).not.toContain('现在')
+    expect(notice).not.toContain('测'.repeat(OMISSION_TASK_CHARS))
+    expect(payload.at(-1)?.content).toBe('现在')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(32_768))
+    expect(JSON.stringify(transcript)).not.toContain('Omitted prefix')
   })
 })
 

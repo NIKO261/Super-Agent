@@ -1,3 +1,4 @@
+import { parseAx, tokenize, type Statement } from '../ax/parse'
 import { clipLine, splitLines } from '../ax/text'
 import type { VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
@@ -35,6 +36,21 @@ export type RequestPreview = {
 }
 
 const OMISSION_PREFIX = 'Earlier conversation was omitted to fit the context window'
+
+/**
+ * Characters of one omitted user task kept in the omission digest.
+ * JavaScript `string.length`, after secrets are redacted and whitespace is
+ * collapsed. Longer tasks keep a head and `…`.
+ */
+export const OMISSION_TASK_CHARS = 80
+
+/**
+ * How many digest lines are listed in full. A longer digest keeps a short
+ * head, `# +N`, and a short tail, same split as the unsaved-path notice.
+ * The tail takes the extra line when the cap is odd.
+ */
+export const OMISSION_DIGEST_ITEMS = 12
+
 const TRUNCATION_PREFIX = 'Older tool results were truncated to fit the context window'
 const VERIFICATION_PREFIX = 'Current verification evidence'
 
@@ -118,7 +134,9 @@ export function pendingTranscript(
  * When that fit would drop earlier turns, older tool results are shortened
  * first (head, `# +N`, tail) so more of the conversation can stay. Shortened
  * text is a copy for this request only. When turns are still dropped, a system
- * notice says so. When any older tool result was shortened, a system notice
+ * notice says how many, and names a short digest of those omitted turns
+ * (clipped user tasks and workspace paths). The digest is rebuilt for this
+ * request only. When any older tool result was shortened, a system notice
  * says those results are incomplete. When this session has last-test or
  * last-command evidence, a separate system notice describes it. When editor
  * buffers are dirty, a separate system notice lists those paths. A tool-round
@@ -315,38 +333,340 @@ export function previewSummary(preview: RequestPreview): string {
 /**
  * The omission notice has to fit in the same prompt budget. `reserved` is the
  * token cost of notices already set aside (verification, the unsaved-buffer notice,
- * the tool-round notice, and truncation when older tool results were shortened). If the first fit left too little slack,
- * fit again with that cost reserved. The newest turn and image groups still
+ * the tool-round notice, and truncation when older tool results were shortened).
+ * The digest is part of that notice, so its cost is reserved the same way.
+ * If the first fit left too little slack, fit again with that cost reserved.
+ * A longer digest can name more dropped turns, so the notice is rebuilt from
+ * the fit that is about to be sent. The newest turn and image groups still
  * stay; only older turns can leave. Counts are taken from the fit that is
- * actually sent, so a second pass can name a few more dropped turns.
+ * actually sent, so a later pass can name a few more dropped turns.
  */
 function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number, reserved = 0): OaiMessage[] {
   let fitted = first
-  let notice = omissionNotice(droppedCounts(full, fitted))
   let room = Math.max(1, budget - reserved)
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const cost = estimateMessages([notice]) + reserved
-    if (estimateMessages(fitted) + cost <= budget) break
-    const next = Math.max(1, budget - cost)
-    if (next >= room) break
-    room = next
-    fitted = fitMessages(full, next)
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     const dropped = droppedCounts(full, fitted)
     if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
-    notice = omissionNotice(dropped)
+    const notice = omissionNotice(dropped, omittedMessages(full, fitted))
+    const cost = estimateMessages([notice]) + reserved
+    if (estimateMessages(fitted) + cost <= budget) return placeNotice(fitted, notice)
+    const next = Math.max(1, budget - cost)
+    if (next >= room) return placeNotice(fitted, notice)
+    room = next
+    fitted = fitMessages(full, next)
   }
-  return placeNotice(fitted, notice)
+  const dropped = droppedCounts(full, fitted)
+  if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
+  return placeNotice(fitted, omissionNotice(dropped, omittedMessages(full, fitted)))
 }
 
-function omissionNotice(dropped: { messages: number; turns: number }): OaiMessage {
+function omissionNotice(dropped: { messages: number; turns: number }, omitted: readonly OaiMessage[]): OaiMessage {
   const counts = [
     dropped.turns > 0 ? counted(dropped.turns, 'turn') : '',
     dropped.messages > 0 ? counted(dropped.messages, 'message') : '',
   ].filter(Boolean).join(', ')
   return {
     role: 'system',
-    content: `${OMISSION_PREFIX}: ${counts}. You do not have that earlier history. Do not assume what you said or did. Re-read files or ask if you need it. The latest user message and the messages that remain are what you have.`,
+    content: `${OMISSION_PREFIX}: ${counts}. You do not have that earlier history. Do not assume what you said or did. Re-read files or ask if you need it. The latest user message and the messages that remain are what you have.\n${omissionDigest(omitted)}`,
   }
+}
+
+const DIGEST_INTRO = 'Omitted prefix, rebuilt for this request only. Lines are clipped user tasks and workspace paths. They are not the omitted messages, file contents, or tool output.'
+const DIGEST_EMPTY = 'Omitted prefix, rebuilt for this request only. No user task or workspace path was left to name.'
+const DIGEST_MORE = 'Some omitted items were left out of this digest.'
+
+/**
+ * Deterministic digest of the messages that did not survive the fit.
+ * Rebuilt for this request. It is not written into the transcript.
+ */
+function omissionDigest(omitted: readonly OaiMessage[]): string {
+  const lines = digestLines(omitted)
+  if (lines.length === 0) return DIGEST_EMPTY
+  const more = lines.length > OMISSION_DIGEST_ITEMS ? `\n${DIGEST_MORE}` : ''
+  return `${DIGEST_INTRO}\n${clipDigest(lines)}${more}`
+}
+
+function clipDigest(lines: readonly string[]): string {
+  if (lines.length <= OMISSION_DIGEST_ITEMS) return lines.join('\n')
+  const tail = Math.ceil(OMISSION_DIGEST_ITEMS / 2)
+  const head = OMISSION_DIGEST_ITEMS - tail
+  const hidden = lines.length - OMISSION_DIGEST_ITEMS
+  return [...lines.slice(0, head), `# +${hidden}`, ...lines.slice(lines.length - tail)].join('\n')
+}
+
+function digestLines(omitted: readonly OaiMessage[]): string[] {
+  const seen = new Set<string>()
+  const lines: string[] = []
+  const addPath = (raw: string) => {
+    const path = cleanDigestPath(raw)
+    if (!path || seen.has(path)) return
+    seen.add(path)
+    lines.push(path)
+  }
+  for (const message of omitted) {
+    if (message.role === 'user') {
+      const parsed = userDigest(textOf(message.content))
+      if (parsed.task) lines.push(`user: ${parsed.task}`)
+      for (const path of parsed.paths) addPath(path)
+      continue
+    }
+    if (message.role === 'assistant') {
+      for (const path of assistantPaths(message)) addPath(path)
+      continue
+    }
+    if (message.role === 'tool') {
+      for (const path of headerPaths(textOf(message.content))) addPath(path)
+    }
+  }
+  return lines
+}
+
+function omittedMessages(before: readonly OaiMessage[], after: readonly OaiMessage[]): OaiMessage[] {
+  const kept = new Set<OaiMessage>(after)
+  return before.filter((message) => message.role !== 'system' && !kept.has(message))
+}
+
+function userDigest(text: string): { task: string; paths: string[] } {
+  const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n')
+  const taskSource = userTaskSource(normalized)
+  const paths: string[] = []
+  for (const line of normalized.split('\n')) {
+    const path = noteHeaderPath(line)
+    if (path) paths.push(path)
+  }
+  paths.push(...mentionPaths(taskSource), ...prosePaths(taskSource))
+  return { task: clipTask(taskSource), paths }
+}
+
+/**
+ * A message that starts with file / sel / missing notes keeps the ask, not the
+ * attached file or selection. Path-only and numbered notes have no raw blank
+ * line, so the text after the first blank line is the ask. A raw file or
+ * selection can contain a blank line, so only the last paragraph is the ask:
+ * `userContent` appends that ask at the end.
+ */
+function userTaskSource(text: string): string {
+  if (!/^(?:file |missing |sel )/.test(text)) return text
+  if (notesHaveRawBody(text)) {
+    const parts = text.split(/\n\n/)
+    return parts.length < 2 ? '' : (parts[parts.length - 1] ?? '')
+  }
+  const parts = text.split(/\n\n/)
+  return parts.slice(1).join('\n\n')
+}
+
+function notesHaveRawBody(text: string): boolean {
+  const lines = text.split('\n')
+  let raw = false
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    if (line === '') break
+    const kind = noteKind(line)
+    if (!kind) break
+    if (kind === 'numbered') {
+      while (isExcerptLine(lines[index + 1] ?? '')) index += 1
+      continue
+    }
+    if (kind === 'plain') continue
+    const next = lines[index + 1]
+    if (next == null || next === '' || noteKind(next)) continue
+    raw = true
+    while (lines[index + 1] != null && lines[index + 1] !== '' && !noteKind(lines[index + 1] ?? '')) index += 1
+  }
+  return raw
+}
+
+function noteKind(line: string): 'plain' | 'numbered' | 'sel' | 'file' | null {
+  if (/^sel \S+:\d+-\d+$/.test(line)) return 'sel'
+  if (/^file \S+ \d+:\d+/.test(line)) return 'numbered'
+  if (/^missing \S+$/.test(line)) return 'plain'
+  if (/^file \S+$/.test(line)) return 'file'
+  return null
+}
+
+function noteHeaderPath(line: string): string | null {
+  const sel = /^sel (\S+):\d+-\d+$/.exec(line)
+  if (sel?.[1]) return sel[1]
+  const numbered = /^file (\S+) \d+:\d+/.exec(line)
+  if (numbered?.[1]) return numbered[1]
+  const plain = /^(?:file|missing) (\S+)$/.exec(line)
+  if (plain?.[1]) return plain[1]
+  return null
+}
+
+function isExcerptLine(line: string): boolean {
+  return /^\d+\|/.test(line) || /^# \+\d+$/.test(line)
+}
+
+function clipTask(text: string): string {
+  const flat = redactSecrets(text).replace(/\s+/g, ' ').trim()
+  if (!flat || flat === '[data]' || flat === '[secret]') return ''
+  if (flat.length <= OMISSION_TASK_CHARS) return flat
+  return `${flat.slice(0, OMISSION_TASK_CHARS)}…`
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/data:[^\s]+/gi, '[data]')
+    .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}\b/g, '[secret]')
+    .replace(/\bsk_[A-Za-z0-9_-]{8,}\b/g, '[secret]')
+    .replace(/\bghp_[A-Za-z0-9]{8,}\b/g, '[secret]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}\b/g, '[secret]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[secret]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[secret]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, '[secret]')
+    .replace(/\b(?:api[_-]?key|secret|token|password)\b\s*[:=]\s*\S+/gi, '[secret]')
+}
+
+function mentionPaths(text: string): string[] {
+  const found: string[] = []
+  for (const match of text.matchAll(/(^|\s)@([^\s@]+)/g)) {
+    if (match[2]) found.push(match[2])
+  }
+  return found
+}
+
+function prosePaths(text: string): string[] {
+  const found: string[] = []
+  for (const token of text.split(/[\s`'"]+/)) {
+    if (!token.includes('/') && !token.includes('\\')) continue
+    if (/^[a-z][a-z0-9+.-]*:/i.test(token)) continue
+    found.push(token)
+  }
+  return found
+}
+
+function headerPaths(text: string): string[] {
+  const found: string[] = []
+  for (const line of text.split('\n')) {
+    const match = /^@\s+(\S+)/.exec(line.trim())
+    if (match?.[1]) found.push(match[1])
+  }
+  return found
+}
+
+function assistantPaths(message: OaiMessage): string[] {
+  const text = textOf(message.content)
+  const visible = text.split('\n').filter((line) => !/^\d+\|/.test(line)).join('\n')
+  return [...headerPaths(text), ...mentionPaths(visible), ...prosePaths(visible), ...axPathsFromCalls(message)]
+}
+
+function axPathsFromCalls(message: OaiMessage): string[] {
+  const found: string[] = []
+  for (const call of message.tool_calls ?? []) {
+    if (call.function.name !== 'ax') continue
+    found.push(...axScriptPaths(call.function.arguments))
+  }
+  return found
+}
+
+function axScriptPaths(raw: string): string[] {
+  let script = ''
+  try {
+    const parsed = JSON.parse(raw) as { script?: unknown }
+    if (typeof parsed.script !== 'string') return []
+    script = parsed.script
+  } catch {
+    return []
+  }
+  try {
+    return statementPaths(parseAx(script))
+  } catch {
+    return looseAxPaths(script)
+  }
+}
+
+function statementPaths(statements: readonly Statement[]): string[] {
+  const paths: string[] = []
+  for (const statement of statements) {
+    switch (statement.op) {
+      case 'ls':
+      case 'tree':
+      case 'rg':
+        if (statement.path) paths.push(statement.path)
+        break
+      case 'cat':
+      case 'stat':
+      case 'cd':
+      case 'mkdir':
+      case 'rm':
+      case 'write':
+      case 'rp':
+        paths.push(statement.path)
+        break
+      case 'mv':
+      case 'cp':
+        paths.push(statement.from, statement.to)
+        break
+      default:
+        break
+    }
+  }
+  return paths
+}
+
+/** Command paths only. write / rp bodies and ps commands stay out. */
+function looseAxPaths(script: string): string[] {
+  const paths: string[] = []
+  const lines = script.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')
+  let inBody = false
+  for (const raw of lines) {
+    if (inBody) {
+      if (raw === '.') inBody = false
+      continue
+    }
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!') || trimmed === 'ps' || trimmed.startsWith('ps ')) continue
+    let tokens: string[]
+    try {
+      tokens = tokenize(trimmed)
+    } catch {
+      continue
+    }
+    const op = tokens[0]
+    if (!op) continue
+    if (op === 'write' || op === 'rp') {
+      if (tokens[1]) paths.push(tokens[1])
+      inBody = true
+      continue
+    }
+    if (op === 'mv' || op === 'cp') {
+      if (tokens[1]) paths.push(tokens[1])
+      if (tokens[2]) paths.push(tokens[2])
+      continue
+    }
+    if (op === 'rg') {
+      if (tokens[2]) paths.push(tokens[2])
+      continue
+    }
+    if (op === 'cat' || op === 'stat' || op === 'cd' || op === 'mkdir' || op === 'rm' || op === 'ls' || op === 'tree') {
+      const path = tokens[1]
+      if (path && !/^\d+$/.test(path)) paths.push(path)
+    }
+  }
+  return paths
+}
+
+function cleanDigestPath(raw: string): string | null {
+  let path = raw.trim().replaceAll('\\', '/')
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path)) return null
+  if (path.startsWith('./')) path = path.slice(2)
+  if (path.startsWith('/')) path = path.slice(1)
+  path = path.replace(/:\d+(?:-\d+)?$/, '')
+  path = path.replace(/[),.;:]+$/g, '')
+  if (!path || path.length > 180) return null
+  if (!/^[A-Za-z0-9_.\-/]+$/.test(path)) return null
+  const segments = path.split('/')
+  if (segments.some((part) => !part || part === '.' || part === '..')) return null
+  if (!/[A-Za-z]/.test(path)) return null
+  const first = segments[0] ?? ''
+  if (segments.length > 1 && /^[A-Za-z0-9-]+\.[A-Za-z]{2,}$/.test(first)) return null
+  if (isSecretToken(path)) return null
+  return path
+}
+
+function isSecretToken(text: string): boolean {
+  return /(?:^|\/)(?:sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16})(?:\/|$)/.test(text)
 }
 
 function counted(count: number, word: string): string {
