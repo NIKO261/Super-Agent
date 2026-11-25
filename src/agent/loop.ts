@@ -17,6 +17,9 @@ export type ToolView = {
 
 export const MAX_ROUNDS = 12
 
+/** Shown when a turn stops because the model still wanted tools after `MAX_ROUNDS`. */
+const ROUNDS_PAUSE_NOTE = `已连续调用 ${MAX_ROUNDS} 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。`
+
 export type TurnUpdate = {
   content: string
   tools: ToolView[]
@@ -179,8 +182,9 @@ export async function resumeTurn(options: {
   }
   if (!finished) {
     if (options.signal.aborted) return result({ stopped: 'aborted' })
-    // Out of rounds while the model still wanted tools. Say so, so the user can say "continue".
-    const note = `已连续调用 ${MAX_ROUNDS} 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。`
+    // Out of rounds while the model still wanted tools. The note is for the person.
+    // Continue drops this assistant message and resumes from the tool results before it.
+    const note = ROUNDS_PAUSE_NOTE
     content = content ? `${content}\n\n${note}` : note
     transcript.push({ role: 'assistant', content })
     options.onUpdate({ content, tools: tools.slice() })
@@ -218,6 +222,32 @@ function verificationForRequest(
 function finiteTokens(value: number | undefined): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0
   return value
+}
+
+/**
+ * Transcript to send when resuming a rounds pause.
+ * The pause note is an assistant message with no tool call, and some providers
+ * reject a completion that starts from that. The tool results stay.
+ */
+export function transcriptBeforeRoundsPause(transcript: readonly OaiMessage[]): OaiMessage[] {
+  const next = transcript.slice()
+  const last = next.at(-1)
+  if (!isRoundsPauseMessage(last)) return next
+  next.pop()
+  return next
+}
+
+/** Drop the pause sentence from bubble text so a later pause does not repeat it. */
+export function stripRoundsPause(content: string): string {
+  const marked = `\n\n${ROUNDS_PAUSE_NOTE}`
+  if (content.endsWith(marked)) return content.slice(0, -marked.length)
+  if (content === ROUNDS_PAUSE_NOTE) return ''
+  return content
+}
+
+function isRoundsPauseMessage(message: OaiMessage | undefined): boolean {
+  if (!message || message.role !== 'assistant' || (message.tool_calls && message.tool_calls.length > 0)) return false
+  return typeof message.content === 'string' && message.content.includes(ROUNDS_PAUSE_NOTE)
 }
 
 function scriptOf(call: OaiToolCall): string {

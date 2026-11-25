@@ -238,7 +238,7 @@ button { cursor: pointer; }
 .bubble.user { align-items: flex-end; }
 .bubble.user p { margin: 0; max-width: min(100%, 42em); padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px 10px 4px 10px; background: rgba(255,255,255,0.04); white-space: pre-wrap; line-height: 1.55; }
 .bubble.assistant { padding-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,0.04); }
-.retry-request { align-self: flex-start; }
+.retry-request, .continue-turn { align-self: flex-start; }
 .md { line-height: 1.6; }
 .md p, .md ul, .md ol, .md blockquote, .md pre, .md table { margin: 0 0 8px; }
 .md ul, .md ol { padding-left: 18px; }

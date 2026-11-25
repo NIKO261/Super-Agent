@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { budgetStartMessage, budgetStopMessage, checkBudget } from '../agent/budget'
 import { supportsVision } from '../agent/catalog'
 import { diskTranscript, isImageDataUrl } from '../agent/images'
-import { resumeTurn, runTurn, type TurnResult, type TurnUpdate } from '../agent/loop'
+import { resumeTurn, runTurn, stripRoundsPause, transcriptBeforeRoundsPause, type ToolView, type TurnResult, type TurnUpdate } from '../agent/loop'
 import { describeFailure } from '../agent/errors'
 import type { OaiMessage } from '../agent/openai'
 import { buildRequestPreview, contextNotes, fittedPayload, type MentionFile } from '../agent/preview'
@@ -121,6 +121,8 @@ type IdeState = {
   send: (text: string, mentions: string[], mode?: PromptMode, images?: readonly string[]) => Promise<boolean>
   /** Send the failed completion again. False when there is nothing to retry or the budget blocks it. */
   retryRequest: () => Promise<boolean>
+  /** Resume a turn that paused after MAX_ROUNDS. False when there is nothing to continue or the budget blocks it. */
+  continueTurn: () => Promise<boolean>
   recordUsage: (usage: TokenUsage, seconds: number, kind: 'agent' | 'edit') => void
   stop: () => void
   undoAgent: () => Promise<void>
@@ -411,11 +413,12 @@ function applyTurnUpdate(sessionId: string, assistantId: string, echoed: Set<str
 function publishTurn(sessionId: string, assistantId: string, finished: TurnResult, mode: PromptMode) {
   const failure = finished.error ? describeFailure(finished.error, useIde.getState().settings.baseUrl) : ''
   const note = failure || (finished.stopped === 'aborted' ? '已停止' : '')
+  const roundsPause = !failure && finished.stopped === 'rounds'
   patchSession(sessionId, (item) => ({
     ...item,
     transcript: withoutSystem(finished.transcript),
     updatedAt: Date.now(),
-    messages: item.messages.some((entry) => entry.id === assistantId && (note || entry.retryable || entry.failure))
+    messages: item.messages.some((entry) => entry.id === assistantId && (note || roundsPause || entry.retryable || entry.failure || entry.continuable))
       ? item.messages.map((entry) => (entry.id === assistantId ? withTurnEnding(entry, finished, mode, failure, note) : entry))
       : item.messages,
   }))
@@ -423,7 +426,10 @@ function publishTurn(sessionId: string, assistantId: string, finished: TurnResul
 
 function withTurnEnding(message: UiMessage, finished: TurnResult, mode: PromptMode, failure: string, note: string): UiMessage {
   const content = note ? (message.content ? `${message.content}\n\n_${note}_` : note) : message.content
-  const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, ...rest } = message
+  const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, continuable: _continuable, ...rest } = message
+  if (!failure && finished.stopped === 'rounds') {
+    return { ...rest, content, continuable: true, requestsSent: finished.requestsSent, promptMode: mode }
+  }
   if (!failure) return { ...rest, content }
   return { ...rest, content, failure, retryable: true, requestsSent: finished.requestsSent, promptMode: mode }
 }
@@ -437,11 +443,9 @@ function publishThrown(sessionId: string, assistantId: string, error: unknown, m
     messages: item.messages.map((entry) => {
       if (entry.id !== assistantId) return entry
       const content = entry.content || note
-      if (!failure) {
-        const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, ...rest } = entry
-        return { ...rest, content }
-      }
-      return { ...entry, content, failure, retryable: true, requestsSent: entry.requestsSent ?? 1, promptMode: mode }
+      const { failure: _failure, retryable: _retryable, requestsSent: _requestsSent, promptMode: _promptMode, continuable: _continuable, ...rest } = entry
+      if (!failure) return { ...rest, content }
+      return { ...rest, content, failure, retryable: true, requestsSent: entry.requestsSent ?? 1, promptMode: mode }
     }),
   }))
 }
@@ -467,11 +471,17 @@ function storedRequests(message: UiMessage, transcript: readonly OaiMessage[]): 
   return count + 1
 }
 
-function retryBudgetMessage(session: Session, requestsSent: number, mode: PromptMode, verification: VerificationState): string | null {
+function retryBudgetMessage(
+  session: Session,
+  requestsSent: number,
+  mode: PromptMode,
+  verification: VerificationState,
+  transcript: readonly OaiMessage[] = session.transcript,
+): string | null {
   const settings = useIde.getState().settings
   const usage = session.usage ?? emptyUsage
   const sessionTokens = usage.promptTokens + usage.completionTokens
-  const payload = fittedPayload(session.transcript, mode, settings.contextWindow, verification, {
+  const payload = fittedPayload(transcript, mode, settings.contextWindow, verification, {
     maxRequests: settings.maxRequests,
     maxSessionTokens: settings.maxSessionTokens,
     requestsSent,
@@ -851,6 +861,54 @@ function patchSession(id: string, recipe: (session: Session) => Session) {
   useIde.setState((state) => ({
     sessions: state.sessions.map((item) => (item.id === id ? recipe(item) : item)),
   }))
+}
+
+/** Run the rest of a turn that is already on screen. Does not append a user message or rerun `tools`. */
+function launchResume(options: {
+  sessionId: string
+  assistantId: string
+  mode: PromptMode
+  transcript: readonly OaiMessage[]
+  content: string
+  tools: readonly ToolView[]
+  requestsSent: number
+  sessionTokens: number
+  verification: VerificationState
+}) {
+  const priorIds = new Set(options.tools.map((tool) => tool.id))
+  const controller = new AbortController()
+  inflight = controller
+  const echoed = new Set(priorIds)
+  useIde.setState({ running: true, agentOpen: true, liveRate: 0 })
+  void (async () => {
+    let result: TurnResult | undefined
+    try {
+      const finished = await resumeTurn({
+        settings: useIde.getState().settings,
+        transcript: options.transcript,
+        mode: options.mode,
+        sessionTokens: options.sessionTokens,
+        requestsSent: options.requestsSent,
+        content: options.content,
+        tools: options.tools,
+        verification: options.verification,
+        currentVerification: () => useIde.getState().verification,
+        signal: controller.signal,
+        io: workspaceIo(controller.signal),
+        onUpdate: (update) => applyTurnUpdate(options.sessionId, options.assistantId, echoed, update),
+      })
+      result = finished
+      publishTurn(options.sessionId, options.assistantId, finished, options.mode)
+    } catch (error) {
+      publishThrown(options.sessionId, options.assistantId, error, options.mode, controller.signal)
+    } finally {
+      const fresh = result?.tools.filter((tool) => !priorIds.has(tool.id)) ?? []
+      noteResumeEffects(options.sessionId, result?.edits ?? [], turnUsedShell(fresh))
+      if (inflight === controller) inflight = null
+      useIde.setState({ running: false })
+      schedulePersist()
+    }
+  })()
 }
 
 export const useIde = create<IdeState>((set, get) => ({
@@ -1296,7 +1354,6 @@ export const useIde = create<IdeState>((set, get) => ({
     const assistantId = message.id
     const priorContent = stripFailure(message)
     const priorTools = (message.tools ?? []).map((tool) => ({ ...tool }))
-    const priorIds = new Set(priorTools.map((tool) => tool.id))
     const transcript = session.transcript.slice()
     const usage = session.usage ?? emptyUsage
     const sessionTokens = usage.promptTokens + usage.completionTokens
@@ -1310,39 +1367,54 @@ export const useIde = create<IdeState>((set, get) => ({
           return { ...rest, content: priorContent }
         }),
       }))
-      const controller = new AbortController()
-      inflight = controller
-      const echoed = new Set(priorIds)
-      set({ running: true, agentOpen: true, liveRate: 0 })
-      void (async () => {
-        let result: TurnResult | undefined
-        try {
-          const finished = await resumeTurn({
-            settings: get().settings,
-            transcript,
-            mode,
-            sessionTokens,
-            requestsSent,
-            content: priorContent,
-            tools: priorTools,
-            verification,
-            currentVerification: () => get().verification,
-            signal: controller.signal,
-            io: workspaceIo(controller.signal),
-            onUpdate: (update) => applyTurnUpdate(sessionId, assistantId, echoed, update),
-          })
-          result = finished
-          publishTurn(sessionId, assistantId, finished, mode)
-        } catch (error) {
-          publishThrown(sessionId, assistantId, error, mode, controller.signal)
-        } finally {
-          const fresh = result?.tools.filter((tool) => !priorIds.has(tool.id)) ?? []
-          noteResumeEffects(sessionId, result?.edits ?? [], turnUsedShell(fresh))
-          if (inflight === controller) inflight = null
-          set({ running: false })
-          schedulePersist()
-        }
-      })()
+      launchResume({
+        sessionId,
+        assistantId,
+        mode,
+        transcript,
+        content: priorContent,
+        tools: priorTools,
+        requestsSent,
+        sessionTokens,
+        verification,
+      })
+      return true
+    } finally {
+      sendStarting = false
+    }
+  },
+  continueTurn: async () => {
+    if (get().running || sendStarting || recoveryInflight) return false
+    const sessionId = get().activeSessionId
+    const session = get().sessions.find((item) => item.id === sessionId)
+    const message = session?.messages.at(-1)
+    if (!session || !message || message.role !== 'assistant' || !message.continuable || message.retryable) return false
+    const mode = message.promptMode ?? (wantsFrontend([...session.messages].reverse().find((item) => item.role === 'user')?.content ?? '') ? 'frontend' : 'default')
+    const requestsSent = storedRequests(message, session.transcript)
+    const verification = get().verification
+    const transcript = transcriptBeforeRoundsPause(session.transcript)
+    const blocked = retryBudgetMessage(session, requestsSent, mode, verification, transcript)
+    if (blocked) {
+      get().setStatus(blocked)
+      return false
+    }
+    const assistantId = message.id
+    const priorTools = (message.tools ?? []).map((tool) => ({ ...tool }))
+    const usage = session.usage ?? emptyUsage
+    const sessionTokens = usage.promptTokens + usage.completionTokens
+    sendStarting = true
+    try {
+      launchResume({
+        sessionId,
+        assistantId,
+        mode,
+        transcript,
+        content: stripRoundsPause(message.content),
+        tools: priorTools,
+        requestsSent,
+        sessionTokens,
+        verification,
+      })
       return true
     } finally {
       sendStarting = false
