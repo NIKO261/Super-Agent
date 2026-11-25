@@ -81,6 +81,31 @@ describe('isTestCommand', () => {
       'mvn test -DskipTests=false',
       'mvn verify -Dmaven.test.skip=false',
       'mvn test 2>&1',
+      'mvn clean test',
+      'mvn clean verify',
+      'mvnw.cmd clean test',
+      'mvn.cmd clean test',
+      'mvn.bat clean test',
+      'mvn.exe clean test',
+      'mvnw clean test',
+      'mvnw.bat clean test',
+      String.raw`& "C:\Program Files\apache-maven\bin\mvnw.cmd" clean test`,
+      String.raw`& mvnw clean test`,
+      'mvn clean test 2>&1',
+      'mvn clean test > out.txt',
+      'mvn -f pom.xml test',
+      'mvn --file pom.xml test',
+      'mvn --file=pom.xml test',
+      'mvn test -f pom.xml',
+      'mvn -pl api test',
+      'mvn --projects api test',
+      'mvn.cmd -f pom.xml test',
+      String.raw`& mvn -f pom.xml test`,
+      'mvn -f pom.xml test 2>&1',
+      'mvn -q clean test',
+      'mvn -C test',
+      'mvn -D foo=bar test',
+      'mvn clean test package',
       'gradle test',
       'gradle.bat test',
       'gradle.cmd test',
@@ -93,7 +118,31 @@ describe('isTestCommand', () => {
       String.raw`& "C:\src\app\gradlew.bat" test`,
       'gradle --offline test',
       'gradle test --tests Foo',
+      'gradle --tests=Foo test',
       'gradlew.bat test > out.txt',
+      'gradle clean test',
+      'gradlew.bat clean test',
+      'gradle.bat clean test',
+      'gradle.cmd clean test',
+      'gradle.exe clean test',
+      'gradlew clean test',
+      'gradlew.cmd clean test',
+      String.raw`.\gradlew.bat clean test`,
+      String.raw`& .\gradlew clean test`,
+      String.raw`& "C:\src\app\gradlew.bat" clean test`,
+      'gradle clean test 2>&1',
+      'gradlew.bat clean test > out.txt',
+      'gradle --offline clean test',
+      'gradle clean test --tests Foo',
+      'gradle -p app test',
+      'gradle :app:test',
+      'gradlew :module:test',
+      'gradle app:test',
+      'gradle.bat :app:test',
+      String.raw`& .\gradlew :app:test`,
+      'gradlew.cmd :module:test',
+      'gradle :app:test 2>&1',
+      'gradle :app:test > out.txt',
       'jest -t Foo',
       'vitest -t Foo',
       'pytest -m slow',
@@ -150,6 +199,23 @@ describe('isTestCommand', () => {
       'mvn test-compile',
       'mvn compile-test',
       'mvn clean',
+      'mvn clean package',
+      'mvn clean install',
+      'mvn clean compile',
+      'mvn clean test -DskipTests',
+      'mvn clean verify -DskipTests=true',
+      'mvn -f test',
+      'mvn -f pom.xml',
+      'mvn --file pom.xml',
+      'mvn -pl test',
+      'mvn --projects test',
+      'mvn -P test',
+      'mvn -P test package',
+      'mvn -D skipTests test',
+      'mvn -D skipTests clean test',
+      'mvn --define skipTests test',
+      'mvn --define=skipTests test',
+      'mvn surefire:test',
       'mvn verify -DskipTests',
       'mvn test -DskipTests',
       'mvn test -DskipTests=true',
@@ -165,6 +231,28 @@ describe('isTestCommand', () => {
       'gradle assemble',
       'gradle check',
       'gradle tasks',
+      'gradle clean',
+      'gradle clean build',
+      'gradle clean check',
+      'gradle clean test -t',
+      'gradle clean test --continuous',
+      'gradle clean test -m',
+      'gradle --tests Foo',
+      'gradle --tests test',
+      'gradle --tests :app:test',
+      'gradle -x test',
+      'gradle -x test build',
+      'gradle build -x test',
+      'gradle clean -x test',
+      'gradle -x :app:test :app:build',
+      'gradle -p test',
+      'gradle help --task test',
+      'gradle dependencies --configuration test',
+      'gradle testClasses',
+      'gradle :app:testClasses',
+      'gradle testDebugUnitTest',
+      'gradle connectedAndroidTest',
+      'gradle :app:connectedAndroidTest',
       'gradle test -m',
       'gradle --dry-run test',
       'gradle test --dry-run',
@@ -186,6 +274,11 @@ describe('isTestCommand', () => {
       'gradle test | tee out.txt',
       'gradle test && echo done',
       'CI=1 mvn test',
+      'CI=1 mvn -f pom.xml test',
+      'mvn clean test && echo done',
+      'powershell -Command "mvn clean test"',
+      'cmd /c gradle :app:test',
+      'gradle :app:test | tee out.txt',
       'FOO=bar gradlew test',
       'node src/server.js',
       'python script.py',
@@ -342,9 +435,19 @@ describe('verdicts', () => {
     expect(stale.lastTest?.fresh).toBe(false)
     expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
 
+    const cleaned = after('mvn clean test', 0, 'BUILD SUCCESS')
+    expect(cleaned.lastTest).toMatchObject({ command: 'mvn clean test', code: 0, fresh: true })
+    expect(formatVerificationLabel(cleaned)).toBe('测试通过 · exit 0')
+    const withFile = after('mvn -f pom.xml test', 1, 'BUILD FAILURE')
+    expect(withFile.lastTest).toMatchObject({ command: 'mvn -f pom.xml test', code: 1, fresh: true })
+    expect(formatVerificationLabel(withFile)).toBe('测试失败 · exit 1')
+
     const packaged = after('mvn package', 0, 'BUILD SUCCESS. Tests run: 3, Failures: 0')
     expect(packaged.lastTest).toBeNull()
     expect(formatVerificationLabel(packaged)).toBe('命令成功 · exit 0')
+    const packagedClean = after('mvn clean package', 0, 'BUILD SUCCESS')
+    expect(packagedClean.lastTest).toBeNull()
+    expect(formatVerificationLabel(packagedClean)).toBe('命令成功 · exit 0')
 
     for (const disposition of ['rejected', 'aborted'] as const) {
       const skipped = recordExec(passed, { command: 'mvn test', code: 1, output: 'stopped', disposition })
@@ -393,9 +496,19 @@ describe('verdicts', () => {
     expect(stale.lastTest?.fresh).toBe(false)
     expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
 
+    const cleaned = after('gradle clean test', 1, 'BUILD FAILED')
+    expect(cleaned.lastTest).toMatchObject({ command: 'gradle clean test', code: 1, fresh: true })
+    expect(formatVerificationLabel(cleaned)).toBe('测试失败 · exit 1')
+    const moduleTask = after('gradle :app:test', 0, 'BUILD SUCCESSFUL')
+    expect(moduleTask.lastTest).toMatchObject({ command: 'gradle :app:test', code: 0, fresh: true })
+    expect(formatVerificationLabel(moduleTask)).toBe('测试通过 · exit 0')
+
     const checked = after('gradle check', 0, 'BUILD SUCCESSFUL')
     expect(checked.lastTest).toBeNull()
     expect(formatVerificationLabel(checked)).toBe('命令成功 · exit 0')
+    const built = after('gradle clean build', 0, 'BUILD SUCCESSFUL')
+    expect(built.lastTest).toBeNull()
+    expect(formatVerificationLabel(built)).toBe('命令成功 · exit 0')
 
     for (const disposition of ['rejected', 'aborted'] as const) {
       const skipped = recordExec(passed, { command: 'gradle test', code: 1, output: 'stopped', disposition })
