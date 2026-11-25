@@ -322,6 +322,11 @@ export function isTestCommand(command: string): boolean {
       if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
       return !rest.some((word) => word === '-c')
     }
+    case 'dotnet': {
+      // `dotnet test` runs tests. Other subcommands do not. `-t` is `--list-tests`.
+      if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
+      return !rest.some((word) => word === '-t')
+    }
     case 'python':
     case 'py':
       return isPythonModuleTest(rest)
