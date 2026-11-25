@@ -53,6 +53,16 @@ describe('isTestCommand', () => {
       'cargo test --all',
       'cargo +nightly test',
       'go test ./...',
+      'dotnet test',
+      'dotnet.exe test',
+      'dotnet.cmd test',
+      'dotnet test --filter FullyQualifiedName~Foo',
+      'dotnet test --no-build',
+      'dotnet test --verbosity minimal',
+      String.raw`& "C:\Program Files\dotnet\dotnet.exe" test`,
+      String.raw`& dotnet test`,
+      'dotnet test 2>&1',
+      'dotnet test > out.txt',
       'pytest',
       'pytest -q tests/',
       'python -m pytest',
@@ -87,6 +97,18 @@ describe('isTestCommand', () => {
       'cargo build',
       'go build ./...',
       'go test -c',
+      'dotnet build',
+      'dotnet run',
+      'dotnet publish',
+      'dotnet new',
+      'dotnet restore',
+      'dotnet test --help',
+      'dotnet test --list-tests',
+      'dotnet test -t',
+      'powershell -Command "dotnet test"',
+      'cmd /c dotnet test',
+      'dotnet test && echo done',
+      'dotnet test | tee out.txt',
       'node src/server.js',
       'python script.py',
       'py script.py',
@@ -168,6 +190,57 @@ describe('verdicts', () => {
     const state = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'Tests: 12 passed, 1 failed' })
     expect(state.lastTest?.fresh).toBe(true)
     expect(formatVerificationLabel(state)).toBe('测试失败 · exit 1')
+  })
+
+  it('records a dotnet test from the exit code and stales it after an edit', () => {
+    const passed = after('dotnet test', 0, 'Passed!  - Failed:     0')
+    expect(passed.lastTest).toMatchObject({ command: 'dotnet test', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(verificationVerdict('dotnet test', 0)).toMatchObject({
+      isTest: true,
+      executionOk: true,
+      testsPassed: true,
+      testsFailed: false,
+    })
+
+    const failed = after('dotnet test --filter FullyQualifiedName~Foo', 1, 'Passed!  - Failed:     1')
+    expect(failed.lastTest).toMatchObject({ command: 'dotnet test --filter FullyQualifiedName~Foo', code: 1, fresh: true })
+    expect(formatVerificationLabel(failed)).toBe('测试失败 · exit 1')
+    expect(verificationVerdict('dotnet test', 1)).toMatchObject({ testsPassed: false, testsFailed: true })
+    expect(formatVerificationTitle(failed)).not.toContain('测试通过')
+
+    const stale = noteWorkspaceEdit(passed, 'src/Foo.cs')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+
+    const build = after('dotnet build', 0, 'Build succeeded. Passed!')
+    expect(build.lastTest).toBeNull()
+    expect(formatVerificationLabel(build)).toBe('命令成功 · exit 0')
+
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const skipped = recordExec(passed, { command: 'dotnet test', code: 1, output: 'stopped', disposition })
+      expect(skipped.lastTest).toEqual(passed.lastTest)
+      expect(verificationVerdict('dotnet test', 1, disposition).isTest).toBe(false)
+      expect(verificationVerdict('dotnet test', 0, disposition).testsPassed).toBe(false)
+    }
+
+    const onlyRejected = recordExec(emptyVerification(), {
+      command: 'dotnet test',
+      code: 1,
+      output: 'rejected',
+      disposition: 'rejected',
+    })
+    expect(onlyRejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyRejected)).toBe('未执行 · 已拒绝')
+
+    const onlyAborted = recordExec(emptyVerification(), {
+      command: 'dotnet test',
+      code: 1,
+      output: 'aborted',
+      disposition: 'aborted',
+    })
+    expect(onlyAborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyAborted)).toBe('未执行 · 已中止')
   })
 
   it('records rejected and aborted attempts without claiming tests ran', () => {
