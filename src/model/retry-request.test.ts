@@ -127,7 +127,7 @@ describe('retry a failed request', () => {
     expect(await workspace.read('b.txt')).toBe('yo\n')
     expect(useIde.getState().buffers['a.txt']).toEqual({ content: 'typed', saved: 'hi\n' })
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
-    expect(sentRoles(fetchMock.mock.calls[2] ?? [])).toEqual(['system', 'user', 'user', 'assistant', 'tool'])
+    expect(sentRoles(fetchMock.mock.calls[2] ?? [])).toEqual(['system', 'system', 'user', 'user', 'assistant', 'tool'])
     const kept = useIde.getState().undo
     expect(kept).toHaveLength(1)
     expect(kept[0]?.messages).toEqual([prior])

@@ -76,7 +76,7 @@ describe('resume a failed completion', () => {
     expect(resumed.tools).toHaveLength(1)
     expect(fetchMock).toHaveBeenCalledTimes(3)
     const retryBody = sentMessages(fetchMock.mock.calls[2] ?? [])
-    expect(retryBody.map((message) => message.role)).toEqual(['system', 'user', 'assistant', 'tool'])
+    expect(retryBody.map((message) => message.role)).toEqual(['system', 'system', 'user', 'assistant', 'tool'])
     expect(retryBody.filter((message) => message.role === 'user')).toHaveLength(1)
   })
 

@@ -32,6 +32,13 @@ export function composePreview(input: {
   requestsSent?: number
   /** Prompt + completion tokens already counted for the session. */
   sessionTokens?: number
+  /**
+   * 0-based tool round. The compose box omits this and previews round 1 of a new stretch.
+   * A mid-stretch resume passes that stretch's current round.
+   */
+  toolRound?: number
+  /** Stretch length. Omit to use the fixed tool-round cap. */
+  maxToolRounds?: number
 }): ComposePreview {
   const plan = resolveSubmit(input.draft)
   if (plan.type === 'help' || plan.type === 'new') return { kind: 'local' }
@@ -62,6 +69,8 @@ export function composePreview(input: {
       maxSessionTokens: input.maxSessionTokens,
       requestsSent: input.requestsSent,
       sessionTokens: input.sessionTokens,
+      toolRound: input.toolRound,
+      maxToolRounds: input.maxToolRounds,
     }),
   }
 }
