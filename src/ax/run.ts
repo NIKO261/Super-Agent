@@ -3,7 +3,7 @@ import { joinPath } from '../lib/paths'
 import type { DirEntry } from '../workspace/types'
 import { AX_HELP } from './help'
 import { AxError, parseAx, type Statement } from './parse'
-import { AX_LIMITS, clipBlock, clipLine, splitLines, toCrlf, usesCrlf } from './text'
+import { AX_LIMITS, clipBlock, clipFailedPs, clipLine, splitLines, toCrlf, usesCrlf } from './text'
 
 /**
  * One change the agent made. `before`/`after` are the file contents so the UI can show a diff.
@@ -144,7 +144,11 @@ async function runStatement(statement: Statement, io: AxIo, cwd: string, signal:
     case 'ps': {
       const result = await io.exec(statement.command, signal)
       if (signal.aborted) throw new AxError('aborted')
-      const output = clipBlock(result.output, AX_LIMITS.psLines, AX_LIMITS.psChars)
+      // Exit 0 stays head+tail. A non-zero exit also keeps failure lines from the omitted middle.
+      const output =
+        result.code === 0
+          ? clipBlock(result.output, AX_LIMITS.psLines, AX_LIMITS.psChars)
+          : clipFailedPs(result.output, AX_LIMITS.psLines, AX_LIMITS.psChars)
       if (result.code !== 0) throw new AxError([output, `exit ${result.code}`].filter(Boolean).join('\n'))
       return { text: output, cwd }
     }

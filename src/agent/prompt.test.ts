@@ -29,6 +29,7 @@ describe('system prompt', () => {
     expect(prompt).not.toContain('has no body')
     expect(prompt).toContain('# +N mid-output omits N lines')
     expect(prompt).toContain('# +N mid-log omits N chars')
+    expect(prompt).toContain('Failed: keep gap error.')
     expect(prompt).toContain('the error lists the count and line numbers')
     expect(prompt).toContain('tighten the old span or cat that slice')
     expect(prompt).not.toContain('omitted')
