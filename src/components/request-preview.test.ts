@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MAX_ROUNDS, toolRoundNotice } from '../agent/rounds'
+import { fittedPayload, pendingTranscript } from '../agent/preview'
 import { unsavedNotice } from '../agent/unsaved'
 import { estimateMessages } from '../agent/usage'
 import { composePreview } from './request-preview'
@@ -163,6 +164,12 @@ describe('compose preview', () => {
     expect(tight.preview.kept.at(-1)?.label).toContain('现在')
     expect(tight.preview.droppedMessages).toBeGreaterThan(0)
     expect(tight.preview.estimatedTokens).toBe(tight.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(tight.preview.estimatedTokens).toBe(estimateMessages(fittedPayload(
+      pendingTranscript([{ role: 'user', content: '旧'.repeat(9000) }], '现在', [], base.model),
+      'default',
+      4096,
+      verification,
+    )))
     expect(JSON.stringify(tight.preview)).not.toContain('base64')
     expect(JSON.stringify(tight.preview)).not.toContain('旧'.repeat(40))
   })
