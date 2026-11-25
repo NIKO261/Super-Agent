@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
-import { MAX_ROUNDS, runTurn, stripRoundsPause, transcriptBeforeRoundsPause } from './loop'
+import { budgetStopMessage } from './budget'
+import { MAX_ROUNDS, runTurn, stripPauseNote, stripRoundsPause, transcriptBeforePause, transcriptBeforeRoundsPause } from './loop'
 import { retryPolicy, type Settings } from './openai'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
@@ -189,6 +190,45 @@ describe('agent loop robustness', () => {
     expect(stripRoundsPause(`先看\n\n${note}`)).toBe('先看')
     expect(stripRoundsPause(note)).toBe('')
     expect(transcriptBeforeRoundsPause(transcript.slice(0, 3))).toHaveLength(3)
+  })
+
+  it('drops a trailing budget stop the same way, and keeps the tool result', () => {
+    const request = budgetStopMessage({ ok: false, requests: true, tokens: false }, { maxRequests: 1 })
+    const tokens = budgetStopMessage({ ok: false, requests: false, tokens: true }, { maxSessionTokens: 8000 })
+    const rounds = '已连续调用 12 轮工具后暂停。已完成的修改都保留着；回复“继续”可以接着做。'
+    const toolCall = { id: 'c1', type: 'function' as const, function: { name: 'ax', arguments: '{}' } }
+    for (const note of [request, tokens]) {
+      const transcript = [
+        { role: 'user' as const, content: 'go' },
+        { role: 'assistant' as const, content: '先看', tool_calls: [toolCall] },
+        { role: 'tool' as const, tool_call_id: 'c1', content: 'ok' },
+        { role: 'assistant' as const, content: `先看\n\n${note}` },
+      ]
+      expect(transcriptBeforePause(transcript).map((message) => message.role)).toEqual(['user', 'assistant', 'tool'])
+      expect(transcriptBeforeRoundsPause(transcript).map((message) => message.role)).toEqual(['user', 'assistant', 'tool'])
+      expect(stripPauseNote(`先看\n\n${note}`)).toBe('先看')
+      expect(stripRoundsPause(`先看\n\n${note}`)).toBe('先看')
+      expect(stripPauseNote(note)).toBe('')
+      expect(JSON.stringify(transcriptBeforePause(transcript))).not.toContain('不会自己再请求')
+    }
+    const kept = [
+      { role: 'user' as const, content: 'go' },
+      { role: 'assistant' as const, content: `先看\n\n${request}`, tool_calls: [toolCall] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'ok' },
+    ]
+    expect(transcriptBeforePause(kept)).toHaveLength(3)
+    expect(stripPauseNote('先看')).toBe('先看')
+    expect(stripPauseNote(`先看 ${request} 然后写完`)).toBe(`先看 ${request} 然后写完`)
+    const stacked = [
+      { role: 'user' as const, content: 'go' },
+      { role: 'assistant' as const, content: '先看', tool_calls: [toolCall] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'ok' },
+      { role: 'assistant' as const, content: rounds },
+      { role: 'assistant' as const, content: `先看\n\n${rounds}\n\n${request}` },
+    ]
+    expect(transcriptBeforePause(stacked).map((message) => message.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(stripPauseNote(`先看\n\n${rounds}\n\n${request}`)).toBe('先看')
+    expect(stripRoundsPause(`先看\n\n${rounds}`)).toBe('先看')
   })
 
   it('reports unknown tools back to the model', async () => {

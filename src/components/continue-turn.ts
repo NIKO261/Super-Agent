@@ -1,4 +1,4 @@
-/** True when this bubble can resume a turn that paused after MAX_ROUNDS. Hidden while a turn is running, and only on the latest turn. A retryable failure keeps 重试请求 instead. */
+/** True when this bubble can resume a turn that paused on the round cap or a budget cap. Hidden while a turn is running, and only on the latest turn. A retryable failure keeps 重试请求 instead. */
 export function continueTurnVisible(
   running: boolean,
   messages: readonly { role: string; continuable?: boolean; retryable?: boolean }[],

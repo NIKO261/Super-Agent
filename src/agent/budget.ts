@@ -45,6 +45,13 @@ export function checkBudget(input: BudgetCheckInput): BudgetDecision {
   return { ok: false, requests, tokens }
 }
 
+/**
+ * Tail of every mid-turn budget stop. The reason sits in front of it.
+ * Continue strips a bubble and transcript message that end with this, so the
+ * next completion does not start from an assistant note with no tool call.
+ */
+export const BUDGET_STOP_SUFFIX = '，暂停。已完成的修改都保留着。可以在设置里调高上限，然后在这条回复上点「继续」接着做这一轮，或新开一个对话。这是估计，不会自己再请求。'
+
 export function budgetStopMessage(block: BudgetBlock, limits: BudgetLimits): string {
   const requestLimit = activeLimit(limits.maxRequests)
   const tokenLimit = activeLimit(limits.maxSessionTokens)
@@ -52,7 +59,7 @@ export function budgetStopMessage(block: BudgetBlock, limits: BudgetLimits): str
   if (block.requests && requestLimit != null) bits.push(`单轮请求已到上限 ${requestLimit} 次`)
   if (block.tokens && tokenLimit != null) bits.push(`本会话估计 token 已到上限 ${formatTokens(tokenLimit)}`)
   const why = bits.length ? bits.join('，') : '已到预算上限'
-  return `${why}，暂停。已完成的修改都保留着。可以在设置里调高上限，或新开一个对话。这是估计，不会自己再请求。`
+  return `${why}${BUDGET_STOP_SUFFIX}`
 }
 
 export function budgetStartMessage(block: BudgetBlock, limits: BudgetLimits, sessionTokens: number, nextPromptTokens: number): string {

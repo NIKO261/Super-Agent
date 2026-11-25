@@ -21,7 +21,7 @@ export type UiMessage = {
   images?: number
   /** The last completion failed. Shown only while this bubble is still the latest turn. */
   retryable?: boolean
-  /** Paused after MAX_ROUNDS tool rounds. A button resumes this turn. Not a failure. */
+  /** Paused after the tool-round cap or a request/token cap. A button resumes this turn. Not a failure. */
   continuable?: boolean
   /** Model error text on the bubble. It is not part of the transcript. */
   failure?: string

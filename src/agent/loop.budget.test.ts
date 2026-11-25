@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
-import { resumeTurn, runTurn } from './loop'
+import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause } from './loop'
 import type { Settings } from './openai'
 import { buildRequestPreview } from './preview'
 import { estimateMessages, formatTokens } from './usage'
@@ -29,7 +29,9 @@ describe('budget gate in the agent loop', () => {
     expect(result.stopped).toBe('budget')
     expect(result.error).toBeUndefined()
     expect(result.content).toContain('暂停')
-    expect(result.content).not.toContain('继续')
+    expect(result.content).toContain('继续')
+    expect(result.content).toContain('不会自己再请求')
+    expect(result.content).not.toContain('自动')
     expect(result.transcript.at(-1)?.role).toBe('assistant')
   })
 
@@ -88,7 +90,14 @@ describe('budget gate in the agent loop', () => {
     expect(await workspace.read('a.txt')).toBe('hi\n')
     expect(result.content).toContain('暂停')
     expect(result.content).toContain('上限')
-    expect(result.content).not.toContain('继续')
+    expect(result.content).toContain('继续')
+    expect(result.content).toContain('不会自己再请求')
+    expect(result.content).not.toContain('自动')
+    const continued = transcriptBeforePause(result.transcript)
+    expect(continued.at(-1)?.role).toBe('tool')
+    expect(JSON.stringify(continued)).not.toContain('不会自己再请求')
+    expect(stripPauseNote(result.content)).not.toContain('单轮请求已到上限')
+    expect(stripPauseNote(result.content)).not.toContain('不会自己再请求')
   })
 
   it('tells each completion what remains and does not store the notice', async () => {
