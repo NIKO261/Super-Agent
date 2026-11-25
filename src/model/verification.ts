@@ -283,6 +283,22 @@ function isPythonModuleTest(args: readonly string[]): boolean {
 }
 
 /**
+ * `-DskipTests` and `-Dmaven.test.skip` skip the tests. A bare property means true.
+ * `=false` still runs them, so that command stays a test run.
+ */
+function mavenSkipsTests(word: string): boolean {
+  const match = /^-D(skipTests|maven\.test\.skip)(?:=(.*))?$/.exec(word)
+  if (!match) return false
+  const value = match[2]
+  return value === undefined || value.toLowerCase() === 'true'
+}
+
+/** Gradle `-t` is `--continuous`, not a test filter. `-m` is `--dry-run`. Neither finishes one run. */
+function gradleDoesNotFinish(word: string): boolean {
+  return word === '-t' || word === '--continuous' || word === '-m' || word === '--dry-run'
+}
+
+/**
  * Conservative classifier for one PowerShell command.
  * Only a single recognizable test runner counts. Wrappers (`powershell -Command`, `cmd /c`),
  * bash environment prefixes, pipelines, and statement separators do not.
@@ -326,6 +342,20 @@ export function isTestCommand(command: string): boolean {
       // `dotnet test` runs tests. Other subcommands do not. `-t` is `--list-tests`.
       if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
       return !rest.some((word) => word === '-t')
+    }
+    case 'mvn':
+    case 'mvnw': {
+      // `test` and `verify` run the test lifecycle. package, install, and compile do not.
+      const goal = afterFlags(rest)[0]?.toLowerCase()
+      if (goal !== 'test' && goal !== 'verify') return false
+      return !rest.some(mavenSkipsTests)
+    }
+    case 'gradle':
+    case 'gradlew': {
+      // `test` is one test run. build, check, and assemble are broader than that.
+      // `-t` here is watch mode, unlike dotnet's `--list-tests`.
+      if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
+      return !rest.some(gradleDoesNotFinish)
     }
     case 'python':
     case 'py':
