@@ -11,6 +11,7 @@ import { emptyUsage } from '../agent/usage'
 import { rankFuzzy } from '../lib/fuzzy'
 import { useIde } from '../model/store'
 import { currentWorkspace } from '../workspace/active'
+import { dirtyPaths } from '../workspace/project'
 import { PanelMeter } from './Meter'
 import { RequestPreviewCard } from './RequestPreview'
 import { composePreview } from './request-preview'
@@ -46,6 +47,7 @@ export function AgentPanel({ width }: { width: number }) {
   const selection = useIde((state) => state.selection)
   const activePath = useIde((state) => state.activePath)
   const verification = useIde((state) => state.verification)
+  const buffers = useIde((state) => state.buffers)
   const sessionTokens = useIde((state) => {
     const usage = state.sessions.find((item) => item.id === state.activeSessionId)?.usage ?? emptyUsage
     return usage.promptTokens + usage.completionTokens
@@ -138,8 +140,9 @@ export function AgentPanel({ width }: { width: number }) {
       maxSessionTokens,
       requestsSent: 0,
       sessionTokens,
+      unsavedPaths: dirtyPaths(buffers),
     })
-  }, [activePath, contextWindow, diskFiles, frontend, images, maxRequests, maxSessionTokens, mentionContents, mentions, model, selection, session?.transcript, sessionTokens, text, verification])
+  }, [activePath, buffers, contextWindow, diskFiles, frontend, images, maxRequests, maxSessionTokens, mentionContents, mentions, model, selection, session?.transcript, sessionTokens, text, verification])
   const limits = { maxRequests, maxSessionTokens }
   const nextPromptTokens = composed.kind === 'ready' ? composed.preview.estimatedTokens : 0
   const budgetDecision = checkBudget({ ...limits, requestsSent: 0, sessionTokens, nextPromptTokens })

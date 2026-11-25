@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MAX_ROUNDS, toolRoundNotice } from '../agent/rounds'
+import { unsavedNotice } from '../agent/unsaved'
 import { estimateMessages } from '../agent/usage'
 import { composePreview } from './request-preview'
 
@@ -237,5 +238,52 @@ describe('compose preview', () => {
     expect(last.preview.estimatedTokens).toBeGreaterThan(first.preview.estimatedTokens)
     expect(first.preview.estimatedTokens).toBe(first.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
     expect(last.preview.estimatedTokens).toBe(last.preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+  })
+
+  it('labels unsaved paths 未保存 and counts them, including a mid-stretch resume', () => {
+    const secret = 'sk-live-SECRET draft text'
+    const base = {
+      transcript: [] as { role: 'user'; content: string }[],
+      draft: '修一下',
+      images: [] as string[],
+      model: 'qwen2.5-coder:7b',
+      contextWindow: 32_768,
+      frontend: false,
+      selection: null,
+      activePath: null,
+      mentions: [],
+    }
+    const clean = composePreview(base)
+    const dirty = composePreview({ ...base, unsavedPaths: ['src/b.js', 'src/a.js'] })
+    const resumed = composePreview({
+      ...base,
+      unsavedPaths: ['src/a.js'],
+      toolRound: 4,
+      maxRequests: 4,
+      requestsSent: 2,
+      sessionTokens: 30,
+      verification: {
+        editEpoch: 1,
+        lastCommand: null,
+        lastTest: { command: 'npm test', code: 0, outputExcerpt: secret, at: 1, disposition: 'ran', fresh: true },
+      },
+    })
+    expect(clean.kind).toBe('ready')
+    expect(dirty.kind).toBe('ready')
+    expect(resumed.kind).toBe('ready')
+    if (clean.kind !== 'ready' || dirty.kind !== 'ready' || resumed.kind !== 'ready') return
+    expect(clean.preview.kept.some((line) => line.label === '未保存')).toBe(false)
+    expect(dirty.preview.kept.map((line) => line.label)).toEqual(['系统提示', '未保存', '轮次', '修一下'])
+    const line = dirty.preview.kept.find((item) => item.label === '未保存')
+    expect(line?.tokens).toBe(estimateMessages([{ role: 'system', content: unsavedNotice(['src/a.js', 'src/b.js']) ?? '' }]))
+    expect(dirty.preview.estimatedTokens).toBe(clean.preview.estimatedTokens + (line?.tokens ?? 0))
+    expect(dirty.preview.estimatedTokens).toBe(dirty.preview.kept.reduce((sum, item) => sum + item.tokens, 0))
+    expect(JSON.stringify(dirty.preview)).not.toContain(secret)
+    const labels = resumed.preview.kept.map((item) => item.label)
+    expect(labels).toEqual(['系统提示', '验证证据', '未保存', '轮次', '预算', '修一下'])
+    expect(resumed.preview.estimatedTokens).toBe(resumed.preview.kept.reduce((sum, item) => sum + item.tokens, 0))
+    expect(resumed.preview.estimatedTokens).toBeGreaterThan(dirty.preview.estimatedTokens)
+    expect(JSON.stringify(resumed.preview)).not.toContain(secret)
+    expect(JSON.stringify(resumed.preview)).not.toContain('base64')
   })
 })

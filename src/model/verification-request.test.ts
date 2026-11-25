@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { systemPrompt } from '../agent/prompt'
 import { toolRoundNotice } from '../agent/rounds'
+import { unsavedNotice } from '../agent/unsaved'
 import { buildRequestPreview, fittedPayload } from '../agent/preview'
 import { emptyUsage, estimateMessages } from '../agent/usage'
 import { sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
@@ -83,7 +84,7 @@ describe('verification evidence travels with send and retry', () => {
     expect(await useIde.getState().send('你好', [])).toBe(true)
     await settle()
     const systems = systemText(fetchMock.mock.calls[0] ?? [])
-    expect(systems).toEqual([systemPrompt(), toolRoundNotice()])
+    expect(systems).toEqual([systemPrompt(), unsavedNotice(['note.js']), toolRoundNotice()])
     expect(systems.some((line) => line.includes('Current verification evidence'))).toBe(false)
     expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
@@ -100,6 +101,7 @@ describe('verification evidence travels with send and retry', () => {
       requestsSent: 0,
       sessionTokens,
       verification,
+      unsavedPaths: ['note.js'],
     })
     let sessionTokens = cap - previewAt(0, passed).estimatedTokens
     let evidence = previewAt(sessionTokens, passed)
@@ -166,6 +168,8 @@ describe('verification evidence travels with send and retry', () => {
       defaultSettings.contextWindow,
       verification,
       { maxSessionTokens: cap, requestsSent, sessionTokens },
+      undefined,
+      ['note.js'],
     ))
     let sessionTokens = cap - tokensAt(0, passed)
     for (let attempt = 0; attempt < 4; attempt += 1) {

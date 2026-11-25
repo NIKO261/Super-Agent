@@ -39,6 +39,11 @@ export function composePreview(input: {
   toolRound?: number
   /** Stretch length. Omit to use the fixed tool-round cap. */
   maxToolRounds?: number
+  /**
+   * Workspace-relative paths with unsaved editor text.
+   * The compose box and a mid-stretch resume pass the paths that are dirty now.
+   */
+  unsavedPaths?: readonly string[] | null
 }): ComposePreview {
   const plan = resolveSubmit(input.draft)
   if (plan.type === 'help' || plan.type === 'new') return { kind: 'local' }
@@ -71,6 +76,7 @@ export function composePreview(input: {
       sessionTokens: input.sessionTokens,
       toolRound: input.toolRound,
       maxToolRounds: input.maxToolRounds,
+      unsavedPaths: input.unsavedPaths,
     }),
   }
 }
