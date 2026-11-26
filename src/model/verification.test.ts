@@ -80,7 +80,18 @@ describe('isTestCommand', () => {
       'cargo --manifest-path Cargo.toml nextest run',
       'cargo --profile ci nextest run',
       'cargo -j 1 nextest run',
+      'go test',
       'go test ./...',
+      'go.exe test',
+      'go.exe test ./...',
+      '& go test',
+      '& go test ./...',
+      String.raw`& "C:\Program Files\Go\bin\go.exe" test`,
+      'go test -json',
+      'go test -vet=off',
+      'go test -count=1',
+      'go test -count=1 ./...',
+      'go test -run TestFoo',
       'dotnet test',
       'dotnet.exe test',
       'dotnet.cmd test',
@@ -175,6 +186,7 @@ describe('isTestCommand', () => {
       'vitest -t Foo',
       'pytest -m slow',
       'pytest',
+      'pytest -n auto',
       'pytest -q tests/',
       'python -m pytest',
       'python.exe -m pytest',
@@ -306,6 +318,25 @@ describe('isTestCommand', () => {
       'cargo nextest run | tee out.txt',
       'go build ./...',
       'go test -c',
+      'go test -n',
+      'go test ./... -n',
+      'go.exe test -n',
+      '& go test -n',
+      'go test -count=1 -n',
+      'go test -list',
+      'go test -list .',
+      'go test ./... -list TestFoo',
+      'go test -list=.',
+      'go test -list=TestFoo',
+      'go test --list',
+      'go test --list=.',
+      'go test --list=TestFoo',
+      'go test -json -list .',
+      'powershell -Command "go test"',
+      'cmd /c go test',
+      'CI=1 go test',
+      'go test && echo done',
+      'go test | tee out.txt',
       'dotnet build',
       'dotnet run',
       'dotnet publish',
@@ -522,6 +553,32 @@ describe('verdicts', () => {
       expect(verdict.testsPassed).toBe(false)
       expect(verdict.testsFailed).toBe(false)
       expect(verificationVerdict('npm test', 0, disposition).testsPassed).toBe(false)
+    }
+  })
+
+  it('records a finished go test from the exit code and ignores a dry run or listing', () => {
+    const passed = after('go test ./...', 0, 'ok')
+    expect(passed.lastTest).toMatchObject({ command: 'go test ./...', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+    expect(verificationVerdict('go test', 0)).toMatchObject({ testsPassed: true, testsFailed: false })
+    expect(formatVerificationLabel(after('go test', 1))).toBe('测试失败 · exit 1')
+    expect(verificationVerdict('go test -count=1', 1)).toMatchObject({ testsPassed: false, testsFailed: true })
+
+    const stale = noteWorkspaceEdit(passed, ['pkg/b.go', 'pkg/a.go'])
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(stale.lastTest?.stalePaths).toEqual(['pkg/a.go', 'pkg/b.go'])
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    const staleTitle = formatVerificationTitle(stale)!
+    expect(staleTitle).toContain('pkg/a.go')
+    expect(staleTitle).toContain('pkg/b.go')
+    expect(staleTitle).toContain('测试证据已过期')
+
+    for (const command of ['go test -n', 'go test -list .', 'go test -c', 'go test --list=.']) {
+      const skipped = after(command, 0, 'PASS')
+      expect(skipped.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
+      expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
     }
   })
 

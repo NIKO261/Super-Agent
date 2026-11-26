@@ -654,8 +654,14 @@ export function isTestCommand(command: string): boolean {
       // `test` and `nextest run`. Option values stay in this branch.
       return isCargoTest(rest)
     case 'go': {
+      // `go test` runs tests. `-c` compiles the binary, `-n` prints the commands,
+      // and `-list` / `--list` only lists matches. None of those run tests.
       if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
-      return !rest.some((word) => word === '-c')
+      return !rest.some((word) => {
+        if (word === '-c' || word === '-n') return true
+        const flag = word.toLowerCase()
+        return flag === '-list' || flag === '--list' || flag.startsWith('-list=') || flag.startsWith('--list=')
+      })
     }
     case 'dotnet': {
       // `dotnet test` runs tests. Other subcommands do not. `-t` is `--list-tests`.
