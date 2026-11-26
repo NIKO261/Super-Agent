@@ -856,4 +856,127 @@ describe('clipOutput', () => {
     expect(long.length).toBeLessThanOrEqual(180)
     expect(long.startsWith('…')).toBe(true)
   })
+
+  it('keeps a mid-log failure for a finished non-zero run and still tails otherwise', () => {
+    const failure = ['src/a.test.ts:10', 'suite > adds', 'AssertionError: expected 1'].join('\n')
+    const output = longFailureLog(failure)
+    expect(output.length).toBeGreaterThan(180)
+
+    const excerpt = clipOutput(output, 180, { keepFailures: true })
+    expect(excerpt).toContain('src/a.test.ts:10\nsuite > adds\nAssertionError: expected 1')
+    expect(excerpt).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(excerpt.split('AssertionError: expected 1')).toHaveLength(2)
+    expect(excerptBody(excerpt)).toBeLessThanOrEqual(180)
+    expect(excerpt.length).toBeLessThan(output.length)
+    expect(excerpt.length).toBeLessThan(320)
+    expect(excerpt).not.toBe(clipOutput(output))
+    expectOmission(excerpt, output)
+    expect(clipOutput('Error: boom', 180, { keepFailures: true })).toBe('Error: boom')
+
+    const failedTest = after('npm test', 1, output)
+    expect(failedTest.lastTest?.outputExcerpt).toBe(excerpt)
+    expect(formatVerificationTitle(failedTest)).toContain('AssertionError: expected 1')
+    expect(formatVerificationTitle(failedTest)).toContain('src/a.test.ts:10')
+    expect(formatVerificationLabel(failedTest)).toBe('测试失败 · exit 1')
+
+    const build = longFailureLog('src/main.rs:12\nerror[E0425]: cannot find value `missing` in this scope')
+    const failedCommand = after('cargo build', 1, build)
+    expect(failedCommand.lastTest).toBeNull()
+    const commandExcerpt = failedCommand.lastCommand?.outputExcerpt ?? ''
+    expect(commandExcerpt).toContain('src/main.rs:12\nerror[E0425]: cannot find value `missing` in this scope')
+    expect(commandExcerpt).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(commandExcerpt.split('error[E0425]: cannot find value `missing` in this scope')).toHaveLength(2)
+    expect(excerptBody(commandExcerpt)).toBeLessThanOrEqual(180)
+    expect(formatVerificationLabel(failedCommand)).toBe('命令失败 · exit 1')
+    expectOmission(commandExcerpt, build)
+
+    const duplicated = `${longFailureLog('ERROR middle once')}\nERROR tail once`
+    const onceExcerpt = after('npm test', 1, duplicated).lastTest?.outputExcerpt ?? ''
+    expect(onceExcerpt.split('ERROR middle once')).toHaveLength(2)
+    expect(onceExcerpt.split('ERROR tail once')).toHaveLength(2)
+    expect(excerptBody(onceExcerpt)).toBeLessThanOrEqual(180)
+
+    const plain = `START-MARK ${'y'.repeat(300)} END-MARK`
+    const noMatch = clipOutput(plain, 180, { keepFailures: true })
+    expect(noMatch).toBe(clipOutput(plain))
+    expect(noMatch.startsWith('…')).toBe(true)
+    expect(noMatch.length).toBeLessThanOrEqual(180)
+    expect(noMatch).toContain('END-MARK')
+    expect(noMatch).not.toContain('START-MARK')
+    expect(after('npm test', 1, plain).lastTest?.outputExcerpt).toBe(noMatch)
+
+    const noisy = `${'h'.repeat(80)}\nerror: not a failure of the command\n${'z'.repeat(220)}OK-END`
+    const passed = after('npm test', 0, noisy)
+    expect(passed.lastTest?.outputExcerpt.startsWith('…')).toBe(true)
+    expect(passed.lastTest?.outputExcerpt.length).toBeLessThanOrEqual(180)
+    expect(passed.lastTest?.outputExcerpt).toContain('OK-END')
+    expect(passed.lastTest?.outputExcerpt).not.toContain('error: not a failure of the command')
+    expect(passed.lastTest?.outputExcerpt).toBe(clipOutput(noisy))
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(formatVerificationTitle(passed)).not.toContain('error: not a failure of the command')
+
+    const rejected = recordExec(emptyVerification(), {
+      command: 'npm test',
+      code: 1,
+      output: noisy,
+      disposition: 'rejected',
+    })
+    expect(rejected.lastTest).toBeNull()
+    expect(rejected.lastCommand?.outputExcerpt).toBe(clipOutput(noisy))
+    expect(rejected.lastCommand?.outputExcerpt).not.toContain('error: not a failure of the command')
+    expect(formatVerificationLabel(rejected)).toBe('未执行 · 已拒绝')
+
+    const aborted = recordExec(emptyVerification(), {
+      command: 'cargo test',
+      code: 1,
+      output: noisy,
+      disposition: 'aborted',
+    })
+    expect(aborted.lastTest).toBeNull()
+    expect(aborted.lastCommand?.outputExcerpt).toBe(clipOutput(noisy))
+    expect(aborted.lastCommand?.outputExcerpt).not.toContain('error: not a failure of the command')
+    expect(formatVerificationLabel(aborted)).toBe('未执行 · 已中止')
+
+    const ansi = `${'n'.repeat(220)}\r\n\u001b[31mError: boom\u001b[0m\r\n${'m'.repeat(220)}`
+    const ansiExcerpt = clipOutput(ansi, 180, { keepFailures: true })
+    expect(ansiExcerpt).toContain('Error: boom')
+    expect(ansiExcerpt).not.toContain('\u001b')
+    expect(ansiExcerpt).not.toContain('\r')
+    expect(excerptBody(ansiExcerpt)).toBeLessThanOrEqual(180)
+    expect(clipOutput(ansi)).not.toContain('Error: boom')
+    expect(after('npm test', 1, ansi).lastTest?.outputExcerpt).toBe(ansiExcerpt)
+  })
 })
+
+function longFailureLog(middle: string): string {
+  const row = (index: number) => `row-${index}-${'x'.repeat(28)}`
+  const head = Array.from({ length: 8 }, (_, index) => row(index)).join('\n')
+  const before = ['gap-before-a', 'gap-before-b', 'ONLY-IN-THE-MIDDLE', 'gap-before-c', 'gap-before-d'].join('\n')
+  const tail = Array.from({ length: 8 }, (_, index) => row(100 + index)).join('\n')
+  return `${head}\n${before}\n${middle}\n${tail}`
+}
+
+function excerptBody(text: string): number {
+  const groups: string[][] = []
+  let current: string[] = []
+  for (const line of text.split('\n')) {
+    if (/^# \+\d+$/.test(line)) {
+      groups.push(current)
+      current = []
+    } else current.push(line)
+  }
+  groups.push(current)
+  let chars = 0
+  for (const group of groups) {
+    if (group.length === 0) continue
+    chars += group.join('\n').length
+  }
+  return chars
+}
+
+function expectOmission(excerpt: string, output: string) {
+  const marks = [...excerpt.matchAll(/^# \+(\d+)$/gm)].map((match) => Number(match[1]))
+  expect(marks.length).toBeGreaterThan(0)
+  const normalized = output.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim()
+  expect(excerptBody(excerpt) + marks.reduce((sum, mark) => sum + mark, 0)).toBe(normalized.length)
+}

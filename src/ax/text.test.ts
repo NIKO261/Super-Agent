@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AX_LIMITS, clipBlock, clipFailedPs } from './text'
+import { AX_LIMITS, clipBlock, clipFailedPs, clipFailedWithin } from './text'
 
 describe('clipBlock', () => {
   it('returns text that fits both caps, with the same newline folding and trim', () => {
@@ -237,6 +237,28 @@ describe('clipFailedPs', () => {
     expect(result.split('ERROR: boom')).toHaveLength(2)
     expectWithinFailedCaps(text, 4, 20)
     expect(keptBody(result).chars).toBeLessThanOrEqual(20)
+  })
+
+  it('keeps a character-budget failure clip and leaves a quiet middle to the caller', () => {
+    const quiet = `${'H'.repeat(40)}MIDDLE${'T'.repeat(40)}`
+    expect(clipFailedWithin(quiet, 20)).toBeNull()
+    expect(clipFailedWithin('ERROR: boom', 0)).toBeNull()
+
+    const lines = Array.from({ length: 20 }, (_, index) => `n${index}-${'x'.repeat(12)}`)
+    lines[8] = 'src/a.test.ts:10'
+    lines[9] = 'suite > adds'
+    lines[10] = 'AssertionError: expected 1'
+    const text = lines.join('\n')
+    const result = clipFailedWithin(text, 80)
+    expect(result).toContain('src/a.test.ts:10\nsuite > adds\nAssertionError: expected 1')
+    expect(keptBody(result ?? '').chars).toBeLessThanOrEqual(80)
+    expect(result).not.toBe(clipBlock(text, 81, 80))
+
+    const wide = `${'H'.repeat(30)} ERROR: boom ${'T'.repeat(30)}`
+    const windowed = clipFailedWithin(wide, 24)
+    expect(windowed).toContain('ERROR: boom')
+    expect(windowed?.split('ERROR: boom')).toHaveLength(2)
+    expect(keptBody(windowed ?? '').chars).toBeLessThanOrEqual(24)
   })
 
   it('holds both caps for failed logs that mix hits and noise', () => {
