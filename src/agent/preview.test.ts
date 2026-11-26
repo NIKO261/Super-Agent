@@ -514,6 +514,93 @@ describe('request preview', () => {
     expect(commandClip.length).toBeLessThanOrEqual('Incomplete output clip, not the full log (exit code is the only verdict): '.length + 180)
   })
 
+  it('keeps a mid-log error in a long failure clip and still tails when none is there', () => {
+    const secretLine = 'AssertionError: expected 1 api_key=supersecretvalue data:image/png;base64,AAAA sk-abcdefghijklmnop'
+    const log = noticeFailureLog(['src/a.test.ts:10', 'suite > adds', secretLine].join('\n'))
+    expect(log.length).toBeGreaterThan(180)
+    const failed = noticeOf(evidence('npm test', 1, { fresh: true, outputExcerpt: log }))
+    expect(failed).toContain('failed with exit 1')
+    expect(failed).toContain('This is current evidence that this test command failed.')
+    expect(failed).toContain('src/a.test.ts:10')
+    expect(failed).toContain('suite > adds')
+    expect(failed).toContain('AssertionError: expected 1 [secret] [data] [secret]')
+    expect(failed).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(failed).not.toContain('supersecretvalue')
+    expect(failed).not.toContain('sk-abcdefghijklmnop')
+    expect(failed).not.toContain('base64')
+    expect(failed).not.toContain('data:')
+    expect(failed).not.toContain('AAAA')
+    expect(failed).not.toContain('passed with exit 0')
+    expect(failed.split('AssertionError: expected 1')).toHaveLength(2)
+    const source = [{ role: 'user' as const, content: '现在' }]
+    const snapshot = source.map((message) => ({ ...message }))
+    const payload = fittedPayload(source, 'default', 32_768, evidence('npm test', 1, { fresh: true, outputExcerpt: log }))
+    expect(source).toEqual(snapshot)
+    expect(JSON.stringify(source)).not.toContain('Incomplete output clip')
+    expect(JSON.stringify(source)).not.toContain('supersecretvalue')
+    expect(JSON.stringify(payload)).toContain('AssertionError: expected 1 [secret] [data] [secret]')
+    expect(JSON.stringify(payload)).not.toContain('supersecretvalue')
+    expect(JSON.stringify(payload)).not.toContain('sk-abcdefghijklmnop')
+    expect(JSON.stringify(payload)).not.toContain('base64')
+    expect(JSON.stringify(payload)).not.toContain('data:')
+
+    const buildLog = noticeFailureLog('src/main.rs:12\nerror[E0425]: cannot find value `missing` in this scope')
+    const command = noticeOf(evidence('cargo build', 1, { outputExcerpt: buildLog }))
+    expect(command).toContain('the command "cargo build" exited 1')
+    expect(command).toContain('not a test command')
+    expect(command).toContain('src/main.rs:12')
+    expect(command).toContain('error[E0425]: cannot find value `missing` in this scope')
+    expect(command).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(command).not.toContain('the test command "cargo build"')
+    expect(command.split('error[E0425]: cannot find value `missing` in this scope')).toHaveLength(2)
+
+    const duplicated = `${noticeFailureLog('ERROR middle once')}\nERROR tail once`
+    const once = noticeOf(evidence('npm test', 1, { fresh: true, outputExcerpt: duplicated }))
+    expect(once.split('ERROR middle once')).toHaveLength(2)
+    expect(once.split('ERROR tail once')).toHaveLength(2)
+
+    const marked = `AssertionError: expected 1 api_key=supersecretvalue\n# +${'1'.repeat(60)}\n${'T'.repeat(140)}`
+    const preserved = noticeOf(evidence('npm test', 1, { fresh: true, outputExcerpt: marked }))
+    expect(preserved).toContain('AssertionError: expected 1 [secret]')
+    expect(preserved).toContain(`# +${'1'.repeat(60)}`)
+    expect(preserved).toContain('T'.repeat(20))
+    expect(preserved).not.toContain('supersecretvalue')
+    expect(preserved.split('AssertionError: expected 1')).toHaveLength(2)
+
+    const plain = `HEAD-MARKER ${'y'.repeat(400)} TAIL-MARKER`
+    const noMatch = noticeOf(evidence('echo hi', 1, { outputExcerpt: plain }))
+    expect(noMatch).toContain('TAIL-MARKER')
+    expect(noMatch).not.toContain('HEAD-MARKER')
+    expect(noMatch).toContain('not a test command')
+    const clip = noMatch.slice(noMatch.indexOf('Incomplete output clip'))
+    expect(clip.length).toBeLessThanOrEqual('Incomplete output clip, not the full log (exit code is the only verdict): '.length + 180)
+
+    const passed = noticeOf(evidence('npm test', 0, { fresh: true, outputExcerpt: log }))
+    expect(passed).toContain('passed with exit 0')
+    expect(passed).not.toContain('Incomplete output clip')
+    expect(passed).not.toContain('AssertionError')
+    expect(passed).not.toContain('supersecretvalue')
+    expect(passed).not.toContain('base64')
+
+    const stale = noticeOf(evidence('npm test', 1, { fresh: false, outputExcerpt: log }))
+    expect(stale).toContain('does not prove the current files')
+    expect(stale).not.toContain('Incomplete output clip')
+    expect(stale).not.toContain('AssertionError')
+    expect(stale).not.toContain('supersecretvalue')
+
+    const rejected = noticeOf(evidence('npm test', 1, { disposition: 'rejected', outputExcerpt: log }))
+    expect(rejected).toContain('was rejected and did not complete')
+    expect(rejected).not.toContain('Incomplete output clip')
+    expect(rejected).not.toContain('AssertionError')
+    expect(rejected).not.toContain('supersecretvalue')
+
+    const aborted = noticeOf(evidence('cargo test', 1, { disposition: 'aborted', outputExcerpt: log }))
+    expect(aborted).toContain('was aborted and did not complete')
+    expect(aborted).not.toContain('Incomplete output clip')
+    expect(aborted).not.toContain('AssertionError')
+    expect(aborted).not.toContain('supersecretvalue')
+  })
+
   it('mentions a later failed command beside an earlier test, and still reserves its room', () => {
     const buildLeak = `error[E0425]\n${LEAK}\napi_key=supersecretvalue`
     const beside = noticeOf(evidence('cargo build', 1, {
@@ -1773,6 +1860,14 @@ function userCosting(tokens: number): OaiMessage {
 }
 
 const LEAK = 'LEAK data:image/png;base64,AAAA secret-output'
+
+function noticeFailureLog(middle: string): string {
+  const row = (index: number) => `row-${index}-${'x'.repeat(28)}`
+  const head = Array.from({ length: 8 }, (_, index) => row(index)).join('\n')
+  const before = ['gap-before-a', 'gap-before-b', 'ONLY-IN-THE-MIDDLE', 'gap-before-c', 'gap-before-d'].join('\n')
+  const tail = Array.from({ length: 8 }, (_, index) => row(100 + index)).join('\n')
+  return `${head}\n${before}\n${middle}\n${tail}`
+}
 
 function evidence(
   command: string,

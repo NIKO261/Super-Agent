@@ -3,12 +3,15 @@
  *
  * One slot remembers the last finished command. Another remembers the last command that
  * actually ran and was recognizably a test runner. The exit code is the evidence. Output is
- * clipped for the tooltip and is never parsed into a pass or a fail. Nothing here is persisted.
+ * clipped for the tooltip and is never parsed into a pass or a fail. A finished non-zero
+ * exit may keep a mid-log failure line in that clip. Nothing here is persisted.
  *
  * Commands run through Windows PowerShell (`powershell.exe -Command`), not bash. A compound
  * statement, a pipeline, or a wrapper can exit 0 while the tests failed, so those strings are
  * not test commands.
  */
+
+import { clipFailedWithin } from '../ax/text'
 
 export type CommandDisposition = 'ran' | 'rejected' | 'aborted'
 
@@ -80,10 +83,20 @@ export function clearVerification(): VerificationState {
 
 const EXCERPT_LIMIT = 180
 
-/** Clip output to a short tail and strip terminal control noise. */
-export function clipOutput(output: string, limit = EXCERPT_LIMIT): string {
+/**
+ * Strip terminal control noise, then clip.
+ * The default is a short tail. `keepFailures` is a finished non-zero exit:
+ * over the cap, keep mid-log failure lines the same way as `clipFailedPs`.
+ * No such line in that omitted middle falls back to the tail.
+ * `# +N` is extra and does not count toward `limit`.
+ */
+export function clipOutput(output: string, limit = EXCERPT_LIMIT, options?: { keepFailures?: boolean }): string {
   const plain = stripControl(output).replace(/\r\n?/g, '\n').trim()
   if (plain.length <= limit) return plain
+  if (options?.keepFailures) {
+    const kept = clipFailedWithin(plain, limit)
+    if (kept !== null) return kept
+  }
   return `…${plain.slice(-(limit - 1))}`
 }
 
@@ -642,7 +655,9 @@ export function recordExec(
   const record: CommandEvidence = {
     command: evidence.command,
     code: evidence.code,
-    outputExcerpt: clipOutput(evidence.output ?? ''),
+    outputExcerpt: clipOutput(evidence.output ?? '', EXCERPT_LIMIT, {
+      keepFailures: disposition === 'ran' && evidence.code !== 0,
+    }),
     at,
     disposition,
   }

@@ -1,5 +1,5 @@
 import { parseAx, tokenize, type Statement } from '../ax/parse'
-import { clipLine, splitLines } from '../ax/text'
+import { clipFailedWithin, clipLine, splitLines } from '../ax/text'
 import { isTestCommand, type CommandEvidence, type TestEvidence, type VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
 import { TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice, type ToolRoundBudget } from './rounds'
@@ -832,7 +832,8 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
  * A later non-test command that actually ran and failed is mentioned after
  * the test notice. No evidence means no notice. A fresh failed test, and a
  * finished non-test command that exited non-zero, may add a short redacted
- * output clip. The clip is rebuilt for this request and is not a verdict.
+ * output clip. That clip may keep a mid-log error line, same as a failed `ps`
+ * log. The clip is rebuilt for this request and is not a verdict.
  */
 function verificationMessage(state: VerificationState | null | undefined): OaiMessage | null {
   const content = verificationNotice(state)
@@ -842,6 +843,12 @@ function verificationMessage(state: VerificationState | null | undefined): OaiMe
 
 /** Same tail length as the status-bar excerpt. Never the full log. */
 const FAILURE_CLIP_CHARS = 180
+
+/**
+ * Room for `# +N` markers on a body that already fits. Flattening those
+ * markers can pass the cap; cutting the tail there would drop the error.
+ */
+const FAILURE_CLIP_MARKER_SLACK = FAILURE_CLIP_CHARS
 
 const FAILURE_CLIP_LABEL = 'Incomplete output clip, not the full log (exit code is the only verdict):'
 
@@ -897,12 +904,48 @@ function withRanFailureClip(verdict: string, record: CommandEvidence): string {
   return `${verdict} ${FAILURE_CLIP_LABEL} ${clip}`
 }
 
-/** Redact, then keep a short tail. Empty after redaction means no clip section. */
+/**
+ * Redact, then keep a short clip. Empty after redaction means no clip section.
+ * A body that already fits stays whole, markers included, so a slightly long
+ * `# +N` cannot drop the error. A longer log keeps failure lines the same way
+ * as `clipFailedPs`, or the tail when that omitted middle has none.
+ */
 function failedOutputClip(excerpt: string): string | null {
-  const flat = redactSecrets(excerpt).replace(/\s+/g, ' ').trim()
+  const redacted = redactSecrets(excerpt).replace(/\r\n?/g, '\n').trim()
+  if (!redacted) return null
+  const flat = redacted.replace(/\s+/g, ' ').trim()
   if (!flat) return null
   if (flat.length <= FAILURE_CLIP_CHARS) return flat
+  if (clipBodyLength(redacted) <= FAILURE_CLIP_CHARS && flat.length <= FAILURE_CLIP_CHARS + FAILURE_CLIP_MARKER_SLACK) {
+    return flat
+  }
+  const kept = clipFailedWithin(redacted, FAILURE_CLIP_CHARS)
+  if (kept !== null) {
+    const keptFlat = kept.replace(/\s+/g, ' ').trim()
+    if (keptFlat) return keptFlat
+  }
   return `…${flat.slice(-(FAILURE_CLIP_CHARS - 1))}`
+}
+
+/** Kept text only. A whole line `# +N` is a marker, not body, same as `ps`. */
+function clipBodyLength(text: string): number {
+  const groups: string[][] = []
+  let current: string[] = []
+  for (const line of text.split('\n')) {
+    if (/^# \+\d+$/.test(line)) {
+      groups.push(current)
+      current = []
+    } else {
+      current.push(line)
+    }
+  }
+  groups.push(current)
+  let chars = 0
+  for (const group of groups) {
+    if (group.length === 0) continue
+    chars += group.join('\n').length
+  }
+  return chars
 }
 
 function shownExit(code: number): string {

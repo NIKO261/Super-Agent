@@ -107,6 +107,20 @@ export function clipFailedPs(text: string, maxLines: number, maxChars: number): 
   return renderKept(normalized, kept)
 }
 
+/**
+ * `clipFailedPs` at a character budget. Null when the omitted middle has no
+ * failure line, so the caller can keep its own tail. Body text stays within
+ * `maxChars`. Each `# +N` is extra and is that span's `string.length`.
+ * The line cap does not bind before the character cap.
+ */
+export function clipFailedWithin(text: string, maxChars: number): string | null {
+  if (maxChars <= 0) return null
+  const maxLines = maxChars + 1
+  const failed = clipFailedPs(text, maxLines, maxChars)
+  if (failed === clipBlock(text, maxLines, maxChars)) return null
+  return failed
+}
+
 function normalizeBlock(text: string): string {
   return text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trimEnd()
 }
