@@ -420,6 +420,117 @@ function isGradleTest(args: readonly string[]): boolean {
 }
 
 /**
+ * The next word chooses a project or an environment. It is not the program that runs.
+ * Kept out of FLAGS_WITH_VALUE: `--project` there would make `dotnet --project app test`
+ * a test run, and this slice does not change other runners.
+ * `-C`, `-p`, and `-w` are already in that set, so they still consume one word.
+ * Poetry's `-C` is `--directory` and its `--project` is `-P`. uv's `-p` is `--python`
+ * and its `-w` is `--with`. For uv, `-C` is `--config-setting`, not a directory.
+ */
+const ENV_RUN_FLAGS_WITH_VALUE = new Set([
+  '--directory',
+  '--env-file',
+  '--project',
+  '--python',
+  '--with',
+  '--with-editable',
+  '--with-requirements',
+  '-P',
+])
+
+function envFlagTakesValue(word: string): boolean {
+  if (word.includes('=')) return false
+  // `-P` is poetry's `--project`. Lowercasing it would look like the shared `-p`.
+  if (FLAGS_WITH_VALUE.has(word) || ENV_RUN_FLAGS_WITH_VALUE.has(word)) return true
+  return ENV_RUN_FLAGS_WITH_VALUE.has(word.toLowerCase())
+}
+
+/**
+ * `uv run -m pytest` and `uv run --module=unittest`.
+ * Undefined means this word is not that flag. Null means the flag is present and has no module.
+ */
+function uvModuleArgument(word: string, next: string | undefined): string | null | undefined {
+  const eq = word.indexOf('=')
+  const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
+  if (flag !== '-m' && flag !== '--module') return undefined
+  if (eq !== -1) return word.slice(eq + 1)
+  return next ?? null
+}
+
+function isPytestModuleName(name: string | null): boolean {
+  if (!name) return false
+  const module = name.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+  return module === 'pytest' || module === 'unittest'
+}
+
+function advanceEnvFlag(args: readonly string[], index: number): number {
+  return index + (envFlagTakesValue(args[index]!) && index + 1 < args.length ? 2 : 1)
+}
+
+/**
+ * Index of the program after leading environment flags. `--` ends the flags.
+ * A `-m` / `--module` here is not `run` and not a uvx tool, so it returns null.
+ */
+function indexAfterEnvFlags(args: readonly string[]): number | null {
+  let index = 0
+  while (index < args.length) {
+    const word = args[index]!
+    if (word === '--') return index + 1
+    if (uvModuleArgument(word, args[index + 1]) !== undefined) return null
+    if (!word.startsWith('-')) return index
+    index = advanceEnvFlag(args, index)
+  }
+  return index
+}
+
+/** pytest, or `python` / `py -m pytest|unittest`. Other programs, including `test` and `ruff`, are not. */
+function isPytestOrPythonModule(command: string | undefined, rest: readonly string[]): boolean {
+  if (!command) return false
+  const name = executable(command)
+  if (name === 'pytest') return true
+  if (name === 'python' || name === 'py') return isPythonModuleTest(rest)
+  return false
+}
+
+/**
+ * Words after `run`. For uv, `-m` / `--module` is the program.
+ * Poetry and pipenv do not have that form, so a module flag there is not a test.
+ */
+function isEnvProgram(args: readonly string[], uvModule: boolean): boolean {
+  let index = 0
+  while (index < args.length) {
+    const word = args[index]!
+    if (word === '--') {
+      index += 1
+      break
+    }
+    const moduleName = uvModuleArgument(word, args[index + 1])
+    if (moduleName !== undefined) return uvModule && isPytestModuleName(moduleName)
+    if (!word.startsWith('-')) break
+    index = advanceEnvFlag(args, index)
+  }
+  return isPytestOrPythonModule(args[index], args.slice(index + 1))
+}
+
+/**
+ * `uv run`, `poetry run`, and `pipenv run`.
+ * Flags may sit before `run` or between `run` and the program.
+ */
+function isEnvRunTest(args: readonly string[], uvModule: boolean): boolean {
+  const runAt = indexAfterEnvFlags(args)
+  if (runAt === null || args[runAt]?.toLowerCase() !== 'run') return false
+  return isEnvProgram(args.slice(runAt + 1), uvModule)
+}
+
+/** `uvx pytest`. Flags that only select the environment may lead. `uvx ruff` does not count. */
+function isUvxPytest(args: readonly string[]): boolean {
+  const index = indexAfterEnvFlags(args)
+  if (index === null) return false
+  const command = args[index]
+  return command !== undefined && executable(command) === 'pytest'
+}
+
+/**
  * Conservative classifier for one PowerShell command.
  * Only a single recognizable test runner counts. Wrappers (`powershell -Command`, `cmd /c`),
  * bash environment prefixes, pipelines, and statement separators do not.
@@ -477,6 +588,15 @@ export function isTestCommand(command: string): boolean {
     case 'python':
     case 'py':
       return isPythonModuleTest(rest)
+    case 'uv':
+      // `uv run pytest`, `uv run python -m pytest`, and `uv run -m pytest`. Not `uv sync` or `uv run ruff`.
+      return isEnvRunTest(rest, true)
+    case 'uvx':
+      return isUvxPytest(rest)
+    case 'poetry':
+    case 'pipenv':
+      // Same runners as `uv run`, without uv's own `-m` / `--module`.
+      return isEnvRunTest(rest, false)
     default:
       return false
   }
