@@ -556,6 +556,69 @@ function isUvxPytest(args: readonly string[]): boolean {
 }
 
 /**
+ * The next word is a Cargo option value, not the subcommand.
+ * Compared after lowercasing, so `-C` and `-Z` are stored as `-c` and `-z`.
+ * Local on purpose: `--color` is not added to FLAGS_WITH_VALUE, so npm still
+ * does not treat the next word as a value. `--workspace` is valueless for Cargo;
+ * that shared set would swallow the following `test`.
+ * `--timings` takes a value only as `--timings=<fmt>`. `--manifest-path=Cargo.toml`
+ * is already one word.
+ */
+const CARGO_FLAGS_WITH_VALUE = new Set([
+  '-c',
+  '-f',
+  '-j',
+  '-p',
+  '-z',
+  '--color',
+  '--config',
+  '--exclude',
+  '--explain',
+  '--features',
+  '--jobs',
+  '--lockfile-path',
+  '--manifest-path',
+  '--message-format',
+  '--package',
+  '--profile',
+  '--target',
+  '--target-dir',
+])
+
+function cargoFlagTakesValue(word: string): boolean {
+  if (word.includes('=')) return false
+  return CARGO_FLAGS_WITH_VALUE.has(word.toLowerCase())
+}
+
+/** Index of the first word that is not a leading Cargo option. `--` ends the options. */
+function indexAfterCargoFlags(args: readonly string[], start: number): number {
+  let index = start
+  while (index < args.length) {
+    const word = args[index]!
+    if (word === '--') return index + 1
+    if (!word.startsWith('-')) return index
+    index += cargoFlagTakesValue(word) && index + 1 < args.length ? 2 : 1
+  }
+  return index
+}
+
+/**
+ * `cargo test` and `cargo nextest run`.
+ * A `+toolchain` may be the first argument, then Cargo's own options.
+ * `build`, `check`, `nextest` without `run`, and `llvm-cov` or `hack`
+ * in front of `nextest` are not this run.
+ */
+function isCargoTest(args: readonly string[]): boolean {
+  const start = args[0]?.startsWith('+') ? 1 : 0
+  const subAt = indexAfterCargoFlags(args, start)
+  const sub = args[subAt]?.toLowerCase()
+  if (sub === 'test') return true
+  if (sub !== 'nextest') return false
+  const runAt = indexAfterCargoFlags(args, subAt + 1)
+  return args[runAt]?.toLowerCase() === 'run'
+}
+
+/**
  * Conservative classifier for one PowerShell command.
  * Only a single recognizable test runner counts. Wrappers (`powershell -Command`, `cmd /c`),
  * bash environment prefixes, pipelines, and statement separators do not.
@@ -587,10 +650,9 @@ export function isTestCommand(command: string): boolean {
       return true
     case 'node':
       return rest.includes('--test')
-    case 'cargo': {
-      const afterToolchain = rest[0]?.startsWith('+') ? rest.slice(1) : rest
-      return afterFlags(afterToolchain)[0]?.toLowerCase() === 'test'
-    }
+    case 'cargo':
+      // `test` and `nextest run`. Option values stay in this branch.
+      return isCargoTest(rest)
     case 'go': {
       if (afterFlags(rest)[0]?.toLowerCase() !== 'test') return false
       return !rest.some((word) => word === '-c')
