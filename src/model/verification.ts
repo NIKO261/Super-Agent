@@ -323,13 +323,37 @@ function isPackageManagerTest(manager: string, args: readonly string[]): boolean
   return false
 }
 
+/**
+ * pytest-xdist `-f` / `--looponfail` stays in a loop and reruns after changes.
+ * Exit 0 is not one finished test run.
+ * Kept out of NO_RUN_FLAGS on purpose: `-f` is a file for Maven and a feature
+ * flag for Cargo, and `--lf` / `--ff` are one-shot pytest filters.
+ * Only a pytest command uses this, so `python -m unittest -f` (failfast) still finishes.
+ * `--looponfail` counts, including `=true`, unless the value is `false`.
+ * `-f` is only the exact short flag. A longer name is not this flag.
+ */
+function pytestLoopsOnFail(args: readonly string[]): boolean {
+  for (const word of args) {
+    if (word === '-f') return true
+    const eq = word.indexOf('=')
+    const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
+    if (flag !== '--looponfail') continue
+    const value = eq === -1 ? undefined : word.slice(eq + 1).toLowerCase()
+    if (value !== 'false') return true
+  }
+  return false
+}
+
 /** `py -3.12 -m pytest` is the Windows launcher. `py script.py` is not a test run. */
 function isPythonModuleTest(args: readonly string[]): boolean {
   let index = 0
   while (index < args.length && /^-\d/.test(args[index]!)) index += 1
   if (args[index] !== '-m') return false
   const module = args[index + 1]?.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
-  return module === 'pytest' || module === 'unittest'
+  if (module !== 'pytest' && module !== 'unittest') return false
+  // unittest `-f` is failfast and still finishes. Only pytest-xdist loops.
+  if (module === 'pytest' && pytestLoopsOnFail(args.slice(index + 2))) return false
+  return true
 }
 
 /**
@@ -537,7 +561,7 @@ function indexAfterEnvFlags(args: readonly string[]): number | null {
 function isPytestOrPythonModule(command: string | undefined, rest: readonly string[]): boolean {
   if (!command) return false
   const name = executable(command)
-  if (name === 'pytest') return true
+  if (name === 'pytest') return !pytestLoopsOnFail(rest)
   if (name === 'python' || name === 'py') return isPythonModuleTest(rest)
   return false
 }
@@ -555,7 +579,13 @@ function isEnvProgram(args: readonly string[], uvModule: boolean): boolean {
       break
     }
     const moduleName = uvModuleArgument(word, args[index + 1])
-    if (moduleName !== undefined) return uvModule && isPytestModuleName(moduleName)
+    if (moduleName !== undefined) {
+      // Null means `-m` / `--module` had no module. unittest's `-f` is failfast.
+      if (moduleName === null || !uvModule || !isPytestModuleName(moduleName)) return false
+      const module = moduleName.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+      if (module !== 'pytest') return true
+      return !pytestLoopsOnFail(args.slice(index + (word.includes('=') ? 1 : 2)))
+    }
     if (!word.startsWith('-')) break
     index = advanceEnvFlag(args, index)
   }
@@ -577,7 +607,8 @@ function isUvxPytest(args: readonly string[]): boolean {
   const index = indexAfterEnvFlags(args)
   if (index === null) return false
   const command = args[index]
-  return command !== undefined && executable(command) === 'pytest'
+  if (command === undefined || executable(command) !== 'pytest') return false
+  return !pytestLoopsOnFail(args.slice(index + 1))
 }
 
 /**
@@ -672,7 +703,8 @@ export function isTestCommand(command: string): boolean {
     case 'jest':
       return isDirectRunner(name, rest)
     case 'pytest':
-      return true
+      // One finished run. `-f` / `--looponfail` stays in a loop.
+      return !pytestLoopsOnFail(rest)
     case 'node':
       // `--test` runs once. `--watch`, `--watch-path`, and `-w` do not finish.
       return rest.includes('--test') && !isWatchMode(rest, { short: true })

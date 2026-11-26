@@ -195,14 +195,22 @@ describe('isTestCommand', () => {
       'vitest -t Foo',
       'pytest -m slow',
       'pytest',
+      'pytest tests',
+      'pytest -k foo',
+      'pytest --lf',
+      'pytest --ff',
+      'pytest --failed-first',
+      'pytest --looponfail=false',
       'pytest -n auto',
       'pytest -q tests/',
       'python -m pytest',
       'python.exe -m pytest',
       'python3 -m pytest -q',
       'python -m unittest discover',
+      'python -m unittest -f',
       'py -m pytest',
       'py -3 -m pytest -q',
+      'py -3.12 -m pytest',
       'py -3.11 -m unittest discover',
       'uv run pytest',
       'uv run pytest -q tests/',
@@ -223,6 +231,8 @@ describe('isTestCommand', () => {
       'uv run py.exe -3 -m unittest',
       'uv run -m pytest',
       'uv run -m unittest',
+      'uv run -m unittest -f',
+      'uv run python -m unittest -f',
       'uv run --module pytest',
       'uv run --module unittest',
       'uv run --module=pytest',
@@ -551,6 +561,22 @@ describe('isTestCommand', () => {
       'jest --watchAll=true',
       'pytest --collect-only',
       'pytest --co',
+      'pytest -f',
+      'pytest --looponfail',
+      'pytest tests --looponfail',
+      'pytest.exe -f',
+      'pytest --looponfail=true',
+      'python -m pytest --looponfail',
+      'py -3 -m pytest -f',
+      'python.exe -m pytest -f',
+      'uv run pytest -f',
+      'uv run python -m pytest --looponfail',
+      'uv run -m pytest --looponfail',
+      'uv run --module pytest -f',
+      'uv run --module=pytest --looponfail',
+      'uvx pytest --looponfail',
+      'poetry run pytest --looponfail',
+      'pipenv run pytest -f',
       'npm test --help',
     ]) {
       expect(isTestCommand(command), command).toBe(false)
@@ -973,6 +999,57 @@ describe('verdicts', () => {
     expect(ruff.lastTest).toBeNull()
     expect(formatVerificationLabel(ruff)).toBe('命令成功 · exit 0')
     expect(formatVerificationLabel(ruff)).not.toContain('测试通过')
+  })
+
+  it('records a finished pytest from the exit code and ignores loop-on-fail', () => {
+    const passed = after('pytest --lf', 0, '3 passed')
+    expect(passed.lastTest).toMatchObject({ command: 'pytest --lf', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+    expect(verificationVerdict('pytest --lf', 0)).toMatchObject({
+      isTest: true,
+      executionOk: true,
+      testsPassed: true,
+      testsFailed: false,
+    })
+
+    const stale = noteWorkspaceEdit(passed, 'tests/test_app.py')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(stale.lastTest?.stalePaths).toEqual(['tests/test_app.py'])
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(formatVerificationLabel(stale)).not.toContain('测试通过')
+    expect(formatVerificationTitle(stale)).toContain('测试证据已过期')
+
+    expect(formatVerificationLabel(after('pytest --ff', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pytest --failed-first', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pytest --looponfail=false', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('python -m unittest -f', 0, 'OK'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('mvn -f pom.xml test', 0, 'BUILD SUCCESS'))).toBe('测试通过 · exit 0')
+
+    for (const command of [
+      'pytest -f',
+      'pytest --looponfail',
+      'pytest tests --looponfail',
+      'pytest.exe -f',
+      'pytest --looponfail=true',
+      'python -m pytest --looponfail',
+      'py -3 -m pytest -f',
+      'python.exe -m pytest -f',
+      'uv run pytest -f',
+      'uv run python -m pytest --looponfail',
+      'uv run -m pytest --looponfail',
+      'uv run --module pytest -f',
+      'uv run --module=pytest --looponfail',
+      'uvx pytest --looponfail',
+      'poetry run pytest --looponfail',
+      'pipenv run pytest -f',
+    ]) {
+      const skipped = after(command, 0, '3 passed')
+      expect(skipped.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
+      expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
+      expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
+    }
   })
 
   it('records rejected and aborted attempts without claiming tests ran', () => {
