@@ -335,6 +335,7 @@ describe('request preview', () => {
     expect(freshFail).toContain('LEAK [data] secret-output')
     expect(freshFail).not.toContain('passed')
     expect(freshFail).not.toContain('does not prove')
+    expect(freshFail).not.toContain('not a test command')
     expect(freshFail).not.toContain('base64')
     expect(freshFail).not.toContain('data:')
     expect(freshFail).not.toContain(LEAK)
@@ -431,14 +432,41 @@ describe('request preview', () => {
     const staleFail = noticeOf(evidence('npm test', 1, { fresh: false, outputExcerpt: `still failing\n${leak}` }))
     expect(staleFail).toContain('does not prove the current files')
     expect(staleFail).not.toContain('Incomplete output clip')
+    expect(staleFail).not.toContain('not a test command')
     expect(staleFail).not.toContain('secret-output')
     expect(staleFail).not.toContain('base64')
     expect(staleFail).not.toContain(leak)
 
     const otherFail = noticeOf(evidence('echo hi', 1, { outputExcerpt: leak }))
-    expect(otherFail).toContain('not a test command')
-    expect(otherFail).not.toContain('Incomplete output clip')
+    expect(otherFail).toContain('the command "echo hi" exited 1. This is not a test command and is not test evidence.')
+    expect(otherFail).toContain('Incomplete output clip, not the full log (exit code is the only verdict): LEAK [data] secret-output')
+    expect(otherFail).not.toContain('the test command "echo hi"')
+    expect(otherFail).not.toContain('passed with exit 0')
     expect(otherFail).not.toContain(leak)
+    expect(otherFail).not.toContain('data:')
+    expect(otherFail).not.toContain('base64')
+    expect(otherFail).not.toContain('AAAA')
+    const otherPayload = fittedPayload([{ role: 'user', content: '现在' }], 'default', 32_768, evidence('echo hi', 1, { outputExcerpt: leak }))
+    expect(JSON.stringify(otherPayload)).toContain('LEAK [data] secret-output')
+    expect(JSON.stringify(otherPayload)).not.toContain(leak)
+    expect(JSON.stringify(otherPayload)).not.toContain('base64')
+    expect(JSON.stringify(otherPayload)).not.toContain('AAAA')
+
+    for (const outputExcerpt of ['', ' \n\t ']) {
+      const quietCommand = noticeOf(evidence('cargo build', 1, { outputExcerpt }))
+      expect(quietCommand).toContain('the command "cargo build" exited 1. This is not a test command and is not test evidence.')
+      expect(quietCommand).not.toContain('Incomplete output clip')
+      expect(quietCommand).not.toContain('only verdict')
+    }
+
+    const keyedCommand = noticeOf(evidence('npx tsc -b', 2, { outputExcerpt: 'error TS2307 sk-abcdefghijklmnop data:image/png;base64,DDDD' }))
+    expect(keyedCommand).toContain('the command "npx tsc -b" exited 2. This is not a test command and is not test evidence.')
+    expect(keyedCommand).toContain('Incomplete output clip, not the full log (exit code is the only verdict): error TS2307 [secret] [data]')
+    expect(keyedCommand).not.toContain('the test command "npx tsc -b"')
+    expect(keyedCommand).not.toContain('sk-abcdefghijklmnop')
+    expect(keyedCommand).not.toContain('base64')
+    expect(keyedCommand).not.toContain('DDDD')
+    expect(keyedCommand).not.toContain('data:')
 
     const saysPassed = noticeOf(evidence('npm test', 4, {
       fresh: true,
@@ -470,6 +498,213 @@ describe('request preview', () => {
     expect(seenBefore).toContain('seen-before [data]')
     expect(seenBefore).not.toContain('Z'.repeat(20))
     expect(seenBefore).not.toContain('base64')
+
+    const commandHead = 'CMD-HEAD '
+    const commandTail = ' CMD-TAIL'
+    const commandUri = `data:application/octet-stream;base64,${'Q'.repeat(400)}`
+    const longCommand = noticeOf(evidence('cargo build', 1, { outputExcerpt: `${commandHead}${'y'.repeat(400)} ${commandUri}${commandTail}` }))
+    expect(longCommand).toContain('the command "cargo build" exited 1')
+    expect(longCommand).toContain('not a test command')
+    expect(longCommand).toContain('CMD-TAIL')
+    expect(longCommand).toContain('[data]')
+    expect(longCommand).not.toContain('CMD-HEAD')
+    expect(longCommand).not.toContain('base64')
+    expect(longCommand).not.toContain('Q'.repeat(40))
+    const commandClip = longCommand.slice(longCommand.indexOf('Incomplete output clip'))
+    expect(commandClip.length).toBeLessThanOrEqual('Incomplete output clip, not the full log (exit code is the only verdict): '.length + 180)
+  })
+
+  it('mentions a later failed command beside an earlier test, and still reserves its room', () => {
+    const buildLeak = `error[E0425]\n${LEAK}\napi_key=supersecretvalue`
+    const beside = noticeOf(evidence('cargo build', 1, {
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 2,
+      commandAt: 9,
+      outputExcerpt: 'test stayed quiet',
+      commandExcerpt: buildLeak,
+    }))
+    expect(beside).toContain('the test command "npm test" passed with exit 0')
+    expect(beside).toContain('This is current evidence that this test command passed.')
+    expect(beside).toContain('The command "cargo build" exited 1. This is not a test command and is not test evidence.')
+    expect(beside).toContain('Incomplete output clip, not the full log (exit code is the only verdict): error[E0425] LEAK [data] secret-output [secret]')
+    expect(beside.indexOf('the test command "npm test"')).toBeLessThan(beside.indexOf('The command "cargo build"'))
+    expect(beside).not.toContain('the test command "cargo build"')
+    expect(beside).not.toContain('test stayed quiet')
+    expect(beside).not.toContain(LEAK)
+    expect(beside).not.toContain('base64')
+    expect(beside).not.toContain('AAAA')
+    expect(beside).not.toContain('supersecretvalue')
+    const besidePayload = fittedPayload([{ role: 'user', content: '现在' }], 'default', 32_768, evidence('cargo build', 1, {
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 2,
+      commandAt: 9,
+      commandExcerpt: buildLeak,
+    }))
+    expect(JSON.stringify(besidePayload)).not.toContain(LEAK)
+    expect(JSON.stringify(besidePayload)).not.toContain('base64')
+    expect(JSON.stringify(besidePayload)).not.toContain('supersecretvalue')
+    expect(JSON.stringify(besidePayload)).toContain('LEAK [data] secret-output [secret]')
+
+    const bothFail = noticeOf(evidence('npx tsc -b', 1, {
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 2,
+      testAt: 1,
+      commandAt: 6,
+      outputExcerpt: 'FAIL src/a.test.ts expected 1',
+      commandExcerpt: `error TS2307\n${LEAK}`,
+    }))
+    expect(bothFail).toContain('the test command "npm test" failed with exit 2')
+    expect(bothFail).toContain('This is current evidence that this test command failed.')
+    expect(bothFail).toContain('Incomplete output clip, not the full log (exit code is the only verdict): FAIL src/a.test.ts expected 1')
+    expect(bothFail).toContain('The command "npx tsc -b" exited 1. This is not a test command and is not test evidence.')
+    expect(bothFail).toContain('error TS2307 LEAK [data] secret-output')
+    expect(bothFail.match(/Incomplete output clip/g)).toHaveLength(2)
+    expect(bothFail.indexOf('FAIL src/a.test.ts')).toBeLessThan(bothFail.indexOf('The command "npx tsc -b"'))
+    expect(bothFail).not.toContain('the test command "npx tsc -b"')
+    expect(bothFail).not.toContain(LEAK)
+    expect(bothFail).not.toContain('base64')
+
+    const staleAndBuild = noticeOf(evidence('cargo build', 1, {
+      fresh: false,
+      testCommand: 'py -m pytest',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 7,
+      outputExcerpt: 'old passed output',
+      commandExcerpt: 'error: could not compile',
+    }))
+    expect(staleAndBuild).toContain('the test command "py -m pytest" previously exited 0')
+    expect(staleAndBuild).toContain('does not prove the current files')
+    expect(staleAndBuild).toContain('The command "cargo build" exited 1. This is not a test command and is not test evidence.')
+    expect(staleAndBuild).toContain('Incomplete output clip, not the full log (exit code is the only verdict): error: could not compile')
+    expect(staleAndBuild).not.toContain('current evidence that this test command passed')
+    expect(staleAndBuild).not.toContain('old passed output')
+
+    const laterOk = noticeOf(evidence('echo hi', 0, {
+      fresh: true,
+      testCommand: 'npx vitest run',
+      testCode: 2,
+      testAt: 2,
+      commandAt: 9,
+      outputExcerpt: 'FAIL assertion',
+      commandExcerpt: LEAK,
+    }))
+    expect(laterOk).toContain('the test command "npx vitest run" failed with exit 2')
+    expect(laterOk).toContain('Incomplete output clip, not the full log (exit code is the only verdict): FAIL assertion')
+    expect(laterOk).not.toContain('echo hi')
+    expect(laterOk).not.toContain('not a test command')
+    expect(laterOk).not.toContain('LEAK')
+    expect(laterOk).not.toContain('base64')
+
+    const laterRejected = noticeOf(evidence('echo later', 1, {
+      disposition: 'rejected',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 2,
+      commandAt: 9,
+      commandExcerpt: LEAK,
+    }))
+    expect(laterRejected).toContain('the test command "npm test" passed with exit 0')
+    expect(laterRejected).not.toContain('echo later')
+    expect(laterRejected).not.toContain('rejected')
+    expect(laterRejected).not.toContain('Incomplete output clip')
+    expect(laterRejected).not.toContain('LEAK')
+
+    const laterAbort = noticeOf(evidence('cargo build', 1, {
+      disposition: 'aborted',
+      fresh: false,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 2,
+      commandAt: 9,
+      commandExcerpt: LEAK,
+    }))
+    expect(laterAbort).toContain('previously exited 0')
+    expect(laterAbort).toContain('does not prove the current files')
+    expect(laterAbort).not.toContain('cargo build')
+    expect(laterAbort).not.toContain('aborted')
+    expect(laterAbort).not.toContain('Incomplete output clip')
+
+    const emptyLater = noticeOf(evidence('cargo build', 1, {
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 4,
+      outputExcerpt: 'unused test output',
+      commandExcerpt: '  \n',
+    }))
+    expect(emptyLater).toContain('the test command "npm test" passed with exit 0')
+    expect(emptyLater).toContain('The command "cargo build" exited 1. This is not a test command and is not test evidence.')
+    expect(emptyLater).not.toContain('Incomplete output clip')
+    expect(emptyLater).not.toContain('unused test output')
+
+    const laterTest = noticeOf(evidence('cargo test', 1, {
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 3,
+      commandAt: 8,
+      commandExcerpt: 'failed tests should stay off this sentence',
+    }))
+    expect(laterTest).toContain('the test command "npm test" passed with exit 0')
+    expect(laterTest).not.toContain('cargo test')
+    expect(laterTest).not.toContain('not a test command')
+    expect(laterTest).not.toContain('failed tests should stay off this sentence')
+
+    const contextWindow = 32_768
+    const budget = promptBudget(contextWindow)
+    const verification = evidence('echo hi', 1, { outputExcerpt: LEAK })
+    const probe = fittedPayload([], 'default', contextWindow, verification)
+    const evidenceMessage = probe[1]
+    expect(evidenceMessage?.role).toBe('system')
+    expect(String(evidenceMessage?.content)).toContain('Incomplete output clip')
+    const evidenceCost = estimateMessages([evidenceMessage ?? { role: 'system', content: '' }])
+    const quiet = evidence('echo hi', 1, { outputExcerpt: '' })
+    const quietCost = estimateMessages([fittedPayload([], 'default', contextWindow, quiet)[1] ?? { role: 'system', content: '' }])
+    expect(evidenceCost).toBeGreaterThan(quietCost)
+    const systemCost = estimateMessages([{ role: 'system', content: systemPrompt() }])
+    const roundsCost = estimateMessages([{ role: 'system', content: toolRoundNotice() }])
+    const newest: OaiMessage = { role: 'user', content: '现在' }
+    const oldCost = budget - systemCost - roundsCost - estimateMessages([newest])
+    expect(oldCost).toBeGreaterThan(evidenceCost)
+    const old = userCosting(oldCost)
+    const bare = fittedPayload([old, newest], 'default', contextWindow)
+    expect(bare.some((message) => message.content === old.content)).toBe(true)
+    const payload = fittedPayload([old, newest], 'default', contextWindow, verification)
+    expect(String(payload[2]?.content)).toContain('the command "echo hi" exited 1')
+    expect(String(payload[2]?.content)).toContain('LEAK [data] secret-output')
+    expect(payload.at(-1)).toEqual(newest)
+    expect(payload.some((message) => message.content === old.content)).toBe(false)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(budget)
+    expect(JSON.stringify(payload)).not.toContain(LEAK)
+
+    const source = [{ role: 'user' as const, content: '现在' }]
+    const snapshot = source.map((message) => ({ ...message }))
+    const preview = buildRequestPreview({
+      transcript: source,
+      user: '接着看',
+      model: 'test',
+      contextWindow,
+      verification,
+    })
+    expect(preview.kept.some((line) => line.label === '验证证据')).toBe(true)
+    expect(preview.estimatedTokens).toBe(estimateMessages(fittedPayload(
+      pendingTranscript(source, '接着看', [], 'test'),
+      'default',
+      contextWindow,
+      verification,
+    )))
+    expect(preview.estimatedTokens).toBe(preview.kept.reduce((sum, line) => sum + line.tokens, 0))
+    expect(source).toEqual(snapshot)
+    expect(JSON.stringify(source)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(source)).not.toContain('Incomplete output clip')
   })
 
   it('keeps the notice short and leaves the system prompt unchanged', () => {
@@ -1542,11 +1777,26 @@ const LEAK = 'LEAK data:image/png;base64,AAAA secret-output'
 function evidence(
   command: string,
   code: number,
-  options: { fresh?: boolean; disposition?: CommandDisposition; testCommand?: string; testCode?: number; outputExcerpt?: string } = {},
+  options: {
+    fresh?: boolean
+    disposition?: CommandDisposition
+    testCommand?: string
+    testCode?: number
+    outputExcerpt?: string
+    commandExcerpt?: string
+    commandAt?: number
+    testAt?: number
+  } = {},
 ): VerificationState {
   const disposition = options.disposition ?? 'ran'
   const outputExcerpt = options.outputExcerpt ?? LEAK
-  const lastCommand = { command, code, outputExcerpt, at: 5, disposition }
+  const lastCommand = {
+    command,
+    code,
+    outputExcerpt: options.commandExcerpt ?? outputExcerpt,
+    at: options.commandAt ?? 5,
+    disposition,
+  }
   if (options.fresh == null && options.testCommand == null) return { editEpoch: 1, lastCommand, lastTest: null }
   const testCommand = options.testCommand ?? command
   const testCode = options.testCode ?? code
@@ -1557,7 +1807,7 @@ function evidence(
       command: testCommand,
       code: testCode,
       outputExcerpt,
-      at: 5,
+      at: options.testAt ?? 5,
       disposition: 'ran',
       fresh: options.fresh !== false,
     },

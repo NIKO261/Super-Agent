@@ -1,6 +1,6 @@
 import { parseAx, tokenize, type Statement } from '../ax/parse'
 import { clipLine, splitLines } from '../ax/text'
-import type { VerificationState } from '../model/verification'
+import { isTestCommand, type CommandEvidence, type TestEvidence, type VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
 import { TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice, type ToolRoundBudget } from './rounds'
 import { UNSAVED_NOTICE_PREFIX, unsavedNotice } from './unsaved'
@@ -139,10 +139,12 @@ export function pendingTranscript(
  * request only. When any older tool result was shortened, a system notice
  * says those results are incomplete. When this session has last-test or
  * last-command evidence, a separate system notice describes it. A fresh failed
- * test may include a short redacted output clip in that notice. When editor
- * buffers are dirty, a separate system notice lists those paths. A tool-round
- * notice always names this round in the current stretch and how many tool
- * rounds may follow. When a request or token cap is active, a budget notice
+ * test, and a finished non-test command that exited non-zero, may include a
+ * short redacted output clip in that notice. A later failed non-test command
+ * is mentioned after the test notice. When editor buffers are dirty, a
+ * separate system notice lists those paths. A tool-round notice always names
+ * this round in the current stretch and how many tool rounds may follow.
+ * When a request or token cap is active, a budget notice
  * says what remains. Notices are rebuilt for this request and are not written
  * into the session transcript. The stable system prompt stays the first message.
  */
@@ -826,9 +828,11 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
 }
 
 /**
- * Same priority as the status bar: the last real test run, otherwise the last
- * command. No evidence means no notice. A fresh failed test may add a short
- * redacted output clip. The clip is rebuilt for this request and is not a verdict.
+ * The last real test run, when there is one, otherwise the last command.
+ * A later non-test command that actually ran and failed is mentioned after
+ * the test notice. No evidence means no notice. A fresh failed test, and a
+ * finished non-test command that exited non-zero, may add a short redacted
+ * output clip. The clip is rebuilt for this request and is not a verdict.
  */
 function verificationMessage(state: VerificationState | null | undefined): OaiMessage | null {
   const content = verificationNotice(state)
@@ -839,30 +843,58 @@ function verificationMessage(state: VerificationState | null | undefined): OaiMe
 /** Same tail length as the status-bar excerpt. Never the full log. */
 const FAILURE_CLIP_CHARS = 180
 
+const FAILURE_CLIP_LABEL = 'Incomplete output clip, not the full log (exit code is the only verdict):'
+
 function verificationNotice(state: VerificationState | null | undefined): string | null {
   if (!state?.lastTest && !state?.lastCommand) return null
   const test = state.lastTest
   if (test) {
-    const command = shownCommand(test.command)
-    if (!test.fresh) {
-      return `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run. Re-run the project's test if you need current evidence.`
-    }
-    if (test.code === 0) {
-      return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
-    }
-    const verdict = `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
-    const clip = test.disposition === 'ran' ? failedOutputClip(test.outputExcerpt) : null
-    if (!clip) return verdict
-    return `${verdict} Incomplete output clip, not the full log (exit code is the only verdict): ${clip}`
+    const notice = testEvidenceNotice(test)
+    const later = laterFailedNonTest(test, state.lastCommand)
+    return later ? `${notice} ${later}` : notice
   }
   const last = state.lastCommand
   if (!last) return null
+  return commandEvidenceNotice(last)
+}
+
+function testEvidenceNotice(test: TestEvidence): string {
+  const command = shownCommand(test.command)
+  if (!test.fresh) {
+    return `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run. Re-run the project's test if you need current evidence.`
+  }
+  if (test.code === 0) {
+    return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
+  }
+  const verdict = `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
+  return withRanFailureClip(verdict, test)
+}
+
+function commandEvidenceNotice(last: CommandEvidence): string {
   const command = shownCommand(last.command)
   if (last.disposition === 'rejected' || last.disposition === 'aborted') {
     const how = last.disposition === 'rejected' ? 'rejected' : 'aborted'
     return `${VERIFICATION_PREFIX}: the command "${command}" was ${how} and did not complete. This is not test evidence.`
   }
-  return `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+  const verdict = `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+  return withRanFailureClip(verdict, last)
+}
+
+/** A later ran non-test failure. Rejected, aborted, exit 0, and the test's own record stay out. */
+function laterFailedNonTest(test: TestEvidence, last: CommandEvidence | null): string | null {
+  if (!last || last.disposition !== 'ran' || last.code === 0) return null
+  if (!(last.at > test.at)) return null
+  if (isTestCommand(last.command)) return null
+  const command = shownCommand(last.command)
+  const verdict = `The command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+  return withRanFailureClip(verdict, last)
+}
+
+function withRanFailureClip(verdict: string, record: CommandEvidence): string {
+  if (record.disposition !== 'ran' || record.code === 0) return verdict
+  const clip = failedOutputClip(record.outputExcerpt)
+  if (!clip) return verdict
+  return `${verdict} ${FAILURE_CLIP_LABEL} ${clip}`
 }
 
 /** Redact, then keep a short tail. Empty after redaction means no clip section. */
