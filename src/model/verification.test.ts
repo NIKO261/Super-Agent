@@ -773,6 +773,9 @@ describe('staleness', () => {
     const kept = recordExec(stale, { command: 'ls', code: 0, now: 6_000 })
     expect(kept.lastTest).toBe(stale.lastTest)
     expect(kept.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(kept.lastCommand?.fresh).toBe(true)
+    expect(kept.lastCommand?.stalePaths).toEqual([])
+    expect(formatVerificationLabel(kept)).toBe('测试已过期 · 此前 exit 0')
   })
 
   it('stales on a list of changed files and ignores a directory-only mkdir', () => {
@@ -810,8 +813,11 @@ describe('staleness', () => {
     const plain = after('ls', 0)
     const edited = noteWorkspaceEdit(plain, 'src/a.ts')
     expect(edited.lastTest).toBeNull()
-    expect(edited.lastCommand).toBe(plain.lastCommand)
+    expect(edited.lastCommand).not.toBe(plain.lastCommand)
+    expect(edited.lastCommand).toMatchObject({ command: 'ls', code: 0, fresh: false, stalePaths: ['src/a.ts'], disposition: 'ran' })
+    expect(edited.lastCommand?.outputExcerpt).toBe(plain.lastCommand?.outputExcerpt)
     expect(edited.editEpoch).toBe(plain.editEpoch + 1)
+    expect(formatVerificationLabel(edited)).toBe('命令已过期 · 此前 exit 0')
     expect(noteWorkspaceEdit(emptyVerification(), 'src/a.ts').editEpoch).toBe(1)
     const empty = emptyVerification()
     expect(noteWorkspaceEdit(empty, 'src/a.ts', { count: false })).toBe(empty)
@@ -822,13 +828,82 @@ describe('staleness', () => {
     const synced = noteWorkspaceEdit(passed, ['src/b.ts', 'src/a.ts', 'src/a.ts'], { count: false })
     expect(synced.lastTest?.fresh).toBe(false)
     expect(synced.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(synced.lastCommand?.fresh).toBe(false)
+    expect(synced.lastCommand?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
     expect(synced.editEpoch).toBe(passed.editEpoch)
     expect(noteWorkspaceEdit(synced, 'src/a.ts', { count: false })).toBe(synced)
     const again = noteWorkspaceEdit(synced, { path: 'src/c.ts', kind: 'write' }, { count: false })
     expect(again.editEpoch).toBe(synced.editEpoch)
     expect(again.lastTest?.fresh).toBe(false)
     expect(again.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts'])
+    expect(again.lastCommand?.stalePaths).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts'])
     expect(noteWorkspaceEdit(synced, { path: 'src/only-dir', kind: 'mkdir' }, { count: false })).toBe(synced)
+  })
+
+  it('records stale paths on the last command, and a later command clears them', () => {
+    const failed = after('cargo build', 1, 'error[E0425]: cannot find value secret file body')
+    expect(noteWorkspaceEdit(failed, { path: 'src/new', kind: 'mkdir' })).toBe(failed)
+    expect(noteWorkspaceEdit(failed, { path: 'src/new', kind: 'dir' })).toBe(failed)
+    const stale = noteWorkspaceEdit(failed, ['src/b.rs', 'src/a.rs', 'src/a.rs'])
+    expect(stale.lastTest).toBeNull()
+    expect(stale.lastCommand?.fresh).toBe(false)
+    expect(stale.lastCommand?.stalePaths).toEqual(['src/a.rs', 'src/b.rs'])
+    expect(stale.lastCommand?.stalePaths?.join('\n')).not.toContain('secret file body')
+    expect(stale.lastCommand?.stalePaths?.join('\n')).not.toContain('cannot find')
+    expect(formatVerificationLabel(stale)).toBe('命令已过期 · 此前 exit 1')
+    expect(verificationTone(stale)).toBe('stale')
+    const renamed = noteWorkspaceEdit(failed, ['src/New.rs', 'src/old.rs'])
+    expect(renamed.lastCommand?.stalePaths).toEqual(['src/New.rs', 'src/old.rs'].sort())
+    const spaced = noteWorkspaceEdit(failed, 'my file.rs')
+    expect(spaced.lastCommand?.stalePaths).toEqual(['my file.rs'])
+    const more = noteWorkspaceEdit(stale, 'src/a.rs')
+    expect(more.lastCommand?.stalePaths).toEqual(stale.lastCommand?.stalePaths)
+    expect(more.editEpoch).toBe(stale.editEpoch + 1)
+
+    const synced = noteWorkspaceEdit(failed, ['src/lib.rs', 'src/main.rs'], { count: false })
+    expect(synced.editEpoch).toBe(failed.editEpoch)
+    expect(synced.lastCommand?.fresh).toBe(false)
+    expect(synced.lastCommand?.stalePaths).toEqual(['src/lib.rs', 'src/main.rs'])
+    expect(noteWorkspaceEdit(synced, 'src/main.rs', { count: false })).toBe(synced)
+    expect(noteWorkspaceEdit(synced, { path: 'target', kind: 'mkdir' }, { count: false })).toBe(synced)
+
+    const replaced = recordExec(stale, { command: 'npx tsc -b', code: 2, now: 3_000 })
+    expect(replaced.lastCommand?.command).toBe('npx tsc -b')
+    expect(replaced.lastCommand?.fresh).toBe(true)
+    expect(replaced.lastCommand?.stalePaths).toEqual([])
+    expect(formatVerificationLabel(replaced)).toBe('命令失败 · exit 2')
+    expect(formatVerificationTitle(replaced)).not.toContain('src/a.rs')
+    expect(formatVerificationTitle(replaced)).not.toContain('src/b.rs')
+
+    const already = recordExec(stale, { command: 'npx tsc -b', code: 1, fresh: false, output: 'error TS2307', now: 4_000 })
+    expect(already.lastCommand?.fresh).toBe(false)
+    expect(already.lastCommand?.stalePaths).toEqual([])
+    expect(formatVerificationLabel(already)).toBe('命令已过期 · 此前 exit 1')
+    expect(formatVerificationTitle(already)).not.toContain('src/a.rs')
+    expect(formatVerificationTitle(already)).not.toContain('src/b.rs')
+    expect(formatVerificationTitle(already)?.split('\n')).toEqual([
+      'npx tsc -b · exit 1',
+      '命令证据已过期：未保存的修改或之后的改动没有被这次命令覆盖',
+      'error TS2307',
+    ])
+
+    const legacy: VerificationState = {
+      editEpoch: 1,
+      lastCommand: { command: 'ls', code: 2, outputExcerpt: 'nope', at: 1, disposition: 'ran' },
+      lastTest: null,
+    }
+    expect(formatVerificationLabel(legacy)).toBe('命令失败 · exit 2')
+    expect(verificationTone(legacy)).toBe('neutral')
+    const editedLegacy = noteWorkspaceEdit(legacy, 'src/a.ts')
+    expect(editedLegacy.lastCommand?.fresh).toBe(false)
+    expect(editedLegacy.lastCommand?.stalePaths).toEqual(['src/a.ts'])
+    expect(formatVerificationLabel(editedLegacy)).toBe('命令已过期 · 此前 exit 2')
+
+    const withTest = noteWorkspaceEdit(after('npm test', 0), 'src/a.ts')
+    expect(formatVerificationLabel(withTest)).toBe('测试已过期 · 此前 exit 0')
+    expect(withTest.lastCommand?.stalePaths).toEqual(['src/a.ts'])
+    expect(formatVerificationTitle(withTest)).toContain('测试证据已过期')
+    expect(formatVerificationTitle(withTest)).not.toContain('命令证据已过期')
   })
 
   it('covers the workspace only when the epoch is unchanged and nothing is dirty', () => {
@@ -900,6 +975,24 @@ describe('labels and titles', () => {
     expect(commandTitle).toContain('ls')
     expect(commandTitle).toContain('未识别为测试命令')
 
+    const staleCommand = noteWorkspaceEdit(after('cargo build', 1, 'error[E0425]: missing'), ['src/b.rs', 'src/a.rs'])
+    const staleCommandTitle = formatVerificationTitle(staleCommand)!
+    expect(staleCommandTitle.split('\n')).toEqual([
+      'cargo build · exit 1',
+      '命令证据已过期：未保存的修改或之后的改动没有被这次命令覆盖',
+      'src/a.rs',
+      'src/b.rs',
+      staleCommand.lastCommand?.outputExcerpt,
+    ])
+    expect(staleCommandTitle).not.toContain('未识别为测试命令')
+    const manyCommands = Array.from({ length: 13 }, (_, index) => `c${String(index).padStart(2, '0')}.rs`)
+    const longCommandTitle = formatVerificationTitle(noteWorkspaceEdit(after('cargo build', 1), manyCommands))!
+    expect(longCommandTitle).toContain('c00.rs')
+    expect(longCommandTitle).toContain('# +1')
+    expect(longCommandTitle).toContain('c12.rs')
+    expect(longCommandTitle).not.toContain('c06.rs')
+    expect(formatVerificationLabel(noteWorkspaceEdit(after('cargo build', 1), manyCommands))).toBe('命令已过期 · 此前 exit 1')
+
     const rejectedTitle = formatVerificationTitle(
       recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' }),
     )!
@@ -925,6 +1018,30 @@ describe('labels and titles', () => {
     expect(stale.className).toBe('stale')
     expect(stale.title).toContain('src/a.ts')
     expect(stale.title).toContain('过期')
+    const staleCommand = statusEvidence(noteWorkspaceEdit(after('cargo build', 2, 'error'), 'src/main.rs'))!
+    expect(staleCommand.label).toBe('命令已过期 · 此前 exit 2')
+    expect(staleCommand.className).toBe('stale')
+    expect(staleCommand.title).toContain('src/main.rs')
+    expect(staleCommand.title).toContain('命令证据已过期：未保存的修改或之后的改动没有被这次命令覆盖')
+    const dirtyAtRecord = statusEvidence(recordExec(emptyVerification(), { command: 'npx tsc -b', code: 1, fresh: false, output: 'error TS2307' }))!
+    expect(dirtyAtRecord.label).toBe('命令已过期 · 此前 exit 1')
+    expect(dirtyAtRecord.className).toBe('stale')
+    expect(dirtyAtRecord.title).not.toContain('# +')
+    expect(dirtyAtRecord.title.split('\n').filter((line) => line.endsWith('.ts') || line.endsWith('.rs'))).toEqual([])
+    const rejectedAfterEdit = noteWorkspaceEdit(
+      recordExec(emptyVerification(), { command: 'cargo build', code: 1, output: 'nope', disposition: 'rejected' }),
+      'src/a.ts',
+    )
+    expect(formatVerificationLabel(rejectedAfterEdit)).toBe('未执行 · 已拒绝')
+    expect(verificationTone(rejectedAfterEdit)).toBe('neutral')
+    expect(formatVerificationTitle(rejectedAfterEdit)).toContain('没有运行')
+    expect(formatVerificationTitle(rejectedAfterEdit)).not.toContain('命令证据已过期')
+    const abortedAfterEdit = noteWorkspaceEdit(
+      recordExec(emptyVerification(), { command: 'cargo build', code: 1, output: 'aborted', disposition: 'aborted' }),
+      'src/a.ts',
+    )
+    expect(formatVerificationLabel(abortedAfterEdit)).toBe('未执行 · 已中止')
+    expect(verificationTone(abortedAfterEdit)).toBe('neutral')
     const rejected = statusEvidence(
       recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' }),
     )!

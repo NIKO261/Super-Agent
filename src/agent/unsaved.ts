@@ -35,7 +35,7 @@ function sortedPaths(paths: readonly string[] | null | undefined): string[] {
 
 /**
  * Head, `# +N`, and a short tail. The tail takes the extra slot when the cap is odd.
- * The stale-test notice uses the same split. Empty input is an empty string.
+ * The stale-test notice and the stale-command notice use the same split. Empty input is an empty string.
  */
 export function formatPathList(paths: readonly string[], limit = UNSAVED_PATH_LIMIT): string {
   if (paths.length === 0) return ''
