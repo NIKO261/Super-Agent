@@ -265,6 +265,28 @@ function onlyListsOrBuilds(args: readonly string[]): boolean {
   return args.some((word) => NO_RUN_FLAGS.has(word.toLowerCase()))
 }
 
+/**
+ * Watch mode never finishes one test run, so exit 0 is not "tests passed".
+ * Kept out of NO_RUN_FLAGS on purpose: `--watch` is not a global no-run flag,
+ * and `-w` means something else for uv, poetry, cargo, and an npm workspace.
+ * `--watch` and `--watchAll` count, including `=true`, unless the value is `false`.
+ * `--watch-path` is Node's path watch. A longer name such as `--watchman` is not.
+ * `short` is only vitest, jest, `bun test`, and `node --test`, where `-w` is watch.
+ */
+function isWatchMode(args: readonly string[], options?: { short?: boolean }): boolean {
+  const short = options?.short === true
+  for (const word of args) {
+    if (short && word === '-w') return true
+    const eq = word.indexOf('=')
+    const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
+    if (flag === '--watch-path') return true
+    if (flag !== '--watch' && flag !== '--watchall') continue
+    const value = eq === -1 ? undefined : word.slice(eq + 1).toLowerCase()
+    if (value !== 'false') return true
+  }
+  return false
+}
+
 function isTestScript(name: string | undefined): boolean {
   if (!name) return false
   const script = name.toLowerCase()
@@ -280,17 +302,20 @@ function isDirectRunner(word: string | undefined, args: readonly string[]): bool
   if (name !== 'vitest' && name !== 'jest') return false
   const sub = positional(args)
   if (sub === 'list' || sub === 'init' || sub === 'help') return false
-  return true
+  // Vitest's `watch` and `dev` stay running. Jest has no such subcommand.
+  if (name === 'vitest' && (sub === 'watch' || sub === 'dev')) return false
+  return !isWatchMode(args, { short: true })
 }
 
 function isPackageManagerTest(manager: string, args: readonly string[]): boolean {
   const rest = afterFlags(args)
   const sub = rest[0]?.toLowerCase()
   if (sub === undefined) return false
-  if (sub === 'test') return true
-  if (sub === 'run' || sub === 'run-script') return isTestScript(rest[1])
+  // Only `bun test -w` is watch. `-w` after npm, pnpm, or yarn `test` is not.
+  if (sub === 'test') return !isWatchMode(rest.slice(1), { short: manager === 'bun' })
+  if (sub === 'run' || sub === 'run-script') return isTestScript(rest[1]) && !isWatchMode(rest.slice(2))
   // `npm test:unit` is not a real npm command. Other managers accept the script name.
-  if (manager !== 'npm' && isTestScript(sub)) return true
+  if (manager !== 'npm' && isTestScript(sub)) return !isWatchMode(rest.slice(1))
   if (manager !== 'npm' && (sub === 'exec' || sub === 'dlx')) {
     const after = afterFlags(rest.slice(1))
     return isDirectRunner(after[0], after.slice(1))
@@ -649,7 +674,8 @@ export function isTestCommand(command: string): boolean {
     case 'pytest':
       return true
     case 'node':
-      return rest.includes('--test')
+      // `--test` runs once. `--watch`, `--watch-path`, and `-w` do not finish.
+      return rest.includes('--test') && !isWatchMode(rest, { short: true })
     case 'cargo':
       // `test` and `nextest run`. Option values stay in this branch.
       return isCargoTest(rest)

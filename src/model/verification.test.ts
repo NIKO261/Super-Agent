@@ -24,6 +24,7 @@ describe('isTestCommand', () => {
   it('recognizes direct test commands, including Windows executable names', () => {
     for (const command of [
       'npm test',
+      'npm test -- --watch=false',
       'npm run test',
       'npm run test:unit',
       'npm run test:integration -- --silent',
@@ -38,17 +39,25 @@ describe('isTestCommand', () => {
       'yarn test',
       'yarn run test:e2e',
       'bun test',
+      'bun test --watch=false',
       'npx vitest',
       'npx vitest run src/model',
+      'vitest run',
+      'vitest --run',
+      'vitest --watch=false',
       'npx jest --coverage',
       'npx --yes jest',
       'pnpm exec vitest',
       'yarn dlx jest',
       'vitest',
       'jest',
+      'jest --watchman',
+      'jest --watch=false',
+      'jest --watchAll=false',
       'bunx vitest',
       'node --test',
       'node --test src/model/verification.test.ts',
+      'node --test --watch=false',
       '/usr/bin/node --test',
       String.raw`.\node_modules\.bin\vitest.cmd run`,
       'cargo test',
@@ -514,6 +523,32 @@ describe('isTestCommand', () => {
       'cargo test --no-run',
       'jest --listTests',
       'vitest list',
+      'vitest --watch',
+      'vitest -w',
+      'vitest watch',
+      'vitest dev',
+      'npx vitest --watch',
+      'npx vitest watch',
+      'bunx vitest --watch',
+      'pnpm exec vitest --watch',
+      'jest --watch',
+      'jest --watchAll',
+      'jest -w',
+      'npx jest --watch',
+      'bun test --watch',
+      'bun test -w',
+      'node --test --watch',
+      'node --watch --test',
+      'node --test --watch-path src',
+      'node --test --watch-path=src',
+      'node --test -w',
+      'npm test -- --watch',
+      'pnpm test --watch',
+      'yarn test --watchAll',
+      'vitest.cmd --watch',
+      'node.exe --test --watch',
+      'vitest --watch=true',
+      'jest --watchAll=true',
       'pytest --collect-only',
       'pytest --co',
       'npm test --help',
@@ -579,6 +614,70 @@ describe('verdicts', () => {
       expect(skipped.lastTest, command).toBeNull()
       expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
       expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
+    }
+  })
+
+  it('records a finished vitest, node, or bun test from the exit code and ignores watch mode', () => {
+    const passed = after('npx vitest run', 0, 'PASS')
+    expect(passed.lastTest).toMatchObject({ command: 'npx vitest run', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+    expect(verificationVerdict('npx vitest run', 0).testsPassed).toBe(true)
+
+    const nodePassed = after('node --test', 0, 'PASS')
+    expect(nodePassed.lastTest).toMatchObject({ command: 'node --test', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(nodePassed)).toBe('测试通过 · exit 0')
+    expect(verificationVerdict('node --test', 0).testsPassed).toBe(true)
+
+    const bunPassed = after('bun test', 0, 'PASS')
+    expect(bunPassed.lastTest).toMatchObject({ command: 'bun test', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(bunPassed)).toBe('测试通过 · exit 0')
+    expect(verificationVerdict('bun test', 0).testsPassed).toBe(true)
+
+    expect(formatVerificationLabel(after('jest --watchman', 0, 'PASS'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('vitest --watch=false', 0, 'PASS'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('jest --watch=false', 0, 'PASS'))).toBe('测试通过 · exit 0')
+
+    const stale = noteWorkspaceEdit(passed, 'src/model/verification.ts')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(stale.lastTest?.stalePaths).toEqual(['src/model/verification.ts'])
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(formatVerificationLabel(stale)).not.toContain('测试通过')
+    expect(formatVerificationTitle(stale)).toContain('测试证据已过期')
+
+    for (const command of [
+      'vitest --watch',
+      'vitest -w',
+      'vitest watch',
+      'vitest dev',
+      'npx vitest --watch',
+      'npx vitest watch',
+      'bunx vitest --watch',
+      'pnpm exec vitest --watch',
+      'jest --watch',
+      'jest --watchAll',
+      'jest -w',
+      'npx jest --watch',
+      'bun test --watch',
+      'bun test -w',
+      'node --test --watch',
+      'node --watch --test',
+      'node --test --watch-path src',
+      'node --test --watch-path=src',
+      'node --test -w',
+      'npm test -- --watch',
+      'pnpm test --watch',
+      'yarn test --watchAll',
+      'vitest.cmd --watch',
+      'node.exe --test --watch',
+      'vitest --watch=true',
+      'jest --watchAll=true',
+    ]) {
+      const skipped = after(command, 0, 'PASS')
+      expect(skipped.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
+      expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
+      expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
     }
   })
 
