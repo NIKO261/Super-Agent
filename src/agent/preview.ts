@@ -138,7 +138,8 @@ export function pendingTranscript(
  * (clipped user tasks and workspace paths). The digest is rebuilt for this
  * request only. When any older tool result was shortened, a system notice
  * says those results are incomplete. When this session has last-test or
- * last-command evidence, a separate system notice describes it. When editor
+ * last-command evidence, a separate system notice describes it. A fresh failed
+ * test may include a short redacted output clip in that notice. When editor
  * buffers are dirty, a separate system notice lists those paths. A tool-round
  * notice always names this round in the current stretch and how many tool
  * rounds may follow. When a request or token cap is active, a budget notice
@@ -505,9 +506,13 @@ function clipTask(text: string): string {
   return `${flat.slice(0, OMISSION_TASK_CHARS)}…`
 }
 
+/** Same `data:` redaction as command text in the verification notice. */
+function redactEmbeddedData(text: string): string {
+  return text.replace(/data:[^\s]+/gi, '[data]')
+}
+
 function redactSecrets(text: string): string {
-  return text
-    .replace(/data:[^\s]+/gi, '[data]')
+  return redactEmbeddedData(text)
     .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}\b/g, '[secret]')
     .replace(/\bsk_[A-Za-z0-9_-]{8,}\b/g, '[secret]')
     .replace(/\bghp_[A-Za-z0-9]{8,}\b/g, '[secret]')
@@ -822,13 +827,17 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
 
 /**
  * Same priority as the status bar: the last real test run, otherwise the last
- * command. No evidence means no notice. Output excerpts stay out.
+ * command. No evidence means no notice. A fresh failed test may add a short
+ * redacted output clip. The clip is rebuilt for this request and is not a verdict.
  */
 function verificationMessage(state: VerificationState | null | undefined): OaiMessage | null {
   const content = verificationNotice(state)
   if (!content) return null
   return { role: 'system', content }
 }
+
+/** Same tail length as the status-bar excerpt. Never the full log. */
+const FAILURE_CLIP_CHARS = 180
 
 function verificationNotice(state: VerificationState | null | undefined): string | null {
   if (!state?.lastTest && !state?.lastCommand) return null
@@ -841,7 +850,10 @@ function verificationNotice(state: VerificationState | null | undefined): string
     if (test.code === 0) {
       return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
     }
-    return `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
+    const verdict = `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
+    const clip = test.disposition === 'ran' ? failedOutputClip(test.outputExcerpt) : null
+    if (!clip) return verdict
+    return `${verdict} Incomplete output clip, not the full log (exit code is the only verdict): ${clip}`
   }
   const last = state.lastCommand
   if (!last) return null
@@ -853,12 +865,20 @@ function verificationNotice(state: VerificationState | null | undefined): string
   return `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
 }
 
+/** Redact, then keep a short tail. Empty after redaction means no clip section. */
+function failedOutputClip(excerpt: string): string | null {
+  const flat = redactSecrets(excerpt).replace(/\s+/g, ' ').trim()
+  if (!flat) return null
+  if (flat.length <= FAILURE_CLIP_CHARS) return flat
+  return `…${flat.slice(-(FAILURE_CLIP_CHARS - 1))}`
+}
+
 function shownExit(code: number): string {
   return Number.isFinite(code) ? String(code) : 'unknown'
 }
 
 function shownCommand(command: string): string {
-  const flat = command.replace(/data:[^\s]+/gi, '[data]').replace(/\s+/g, ' ').trim().replaceAll('"', "'")
+  const flat = redactEmbeddedData(command).replace(/\s+/g, ' ').trim().replaceAll('"', "'")
   const shown = flat || '(empty command)'
   const max = 120
   return shown.length <= max ? shown : `${shown.slice(0, max)}…`

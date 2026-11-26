@@ -71,6 +71,7 @@ describe('verification evidence on the model request', () => {
       expect(messages[0]?.content).toBe(systemPrompt())
       expect(String(messages[1]?.content)).toContain('Current verification evidence')
       expect(String(messages[1]?.content)).toContain('the test command "npm test" passed with exit 0')
+      expect(String(messages[1]?.content)).not.toContain('Incomplete output clip')
       expect(String(messages[1]?.content)).not.toContain('secret-output')
       expect(String(messages[1]?.content)).not.toContain('base64')
     }
@@ -223,6 +224,10 @@ describe('verification evidence on the model request', () => {
     const notices = fetchMock.mock.calls.map((call) => noticeOf(call))
     expect(notices[0]).toContain('failed with exit 1')
     expect(notices[0]).not.toContain('passed with exit 0')
+    expect(notices[0]).toContain('Incomplete output clip, not the full log (exit code is the only verdict):')
+    expect(notices[0]).toContain('LEAK [data] secret-output')
+    expect(notices[0]).not.toContain(leak)
+    expect(notices[0]).not.toContain('base64')
     expect(notices[1]).toContain('previously exited 0')
     expect(notices[1]).toContain('does not prove the current files')
     expect(notices[2]).toContain('the command "echo hi" exited 0')
@@ -232,9 +237,11 @@ describe('verification evidence on the model request', () => {
     expect(notices[4]).toContain('was aborted and did not complete')
     expect(notices[4]).toContain('This is not test evidence.')
     expect(notices[5]).not.toContain('Current verification evidence')
-    for (const notice of notices) {
+    for (const notice of notices.slice(1)) {
       expect(notice).not.toContain('secret-output')
+      expect(notice).not.toContain('Incomplete output clip')
       expect(notice).not.toContain('base64')
+      expect(notice).not.toContain(leak)
     }
     expect(result.error).toBeUndefined()
     expect(result.stopped).toBeUndefined()
@@ -280,7 +287,10 @@ describe('verification evidence on the model request', () => {
     const second = noticeOf(fetchMock.mock.calls[1] ?? [])
     expect(second).toContain('failed with exit 1')
     expect(second).not.toContain('passed with exit 0')
-    expect(second).not.toContain('secret-output')
+    expect(second).toContain('Incomplete output clip, not the full log (exit code is the only verdict):')
+    expect(second).toContain('LEAK [data] secret-output')
+    expect(second).not.toContain('base64')
+    expect(second).not.toContain(leak)
     expect(result.error).toBeUndefined()
     expect(result.content).toBe('好')
     expect(result.tools).toHaveLength(2)
@@ -288,6 +298,8 @@ describe('verification evidence on the model request', () => {
     expect(result.transcript.filter((message) => message.role === 'user')).toHaveLength(1)
     expect(JSON.stringify(transcript)).not.toContain('Current verification evidence')
     expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('Incomplete output clip')
+    expect(JSON.stringify(result.transcript)).not.toContain(leak)
   })
 
   it('keeps the passed snapshot when no getter is given', async () => {
