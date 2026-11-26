@@ -28,6 +28,8 @@ describe('isTestCommand', () => {
       'npm run test:unit',
       'npm run test:integration -- --silent',
       'npm --silent test',
+      'npm --color test',
+      'npm --color=always test',
       'npm.cmd test',
       'npm.exe run test',
       'pnpm test',
@@ -52,6 +54,32 @@ describe('isTestCommand', () => {
       'cargo test',
       'cargo test --all',
       'cargo +nightly test',
+      'cargo --offline test',
+      'cargo --locked test',
+      'cargo --workspace test',
+      'cargo -p app test',
+      'cargo -C app test',
+      'cargo --manifest-path app/Cargo.toml test',
+      'cargo --manifest-path=app/Cargo.toml test',
+      'cargo --color always test',
+      'cargo --features serde test',
+      'cargo nextest run',
+      'cargo nextest run --lib',
+      'cargo nextest run --all',
+      'cargo nextest run --profile ci',
+      'cargo +nightly nextest run',
+      'cargo +nightly --offline nextest run',
+      'cargo.exe nextest run',
+      'cargo.cmd nextest run',
+      '& cargo nextest run',
+      String.raw`& "C:\Users\me\.cargo\bin\cargo.exe" nextest run`,
+      'cargo nextest run 2>&1',
+      'cargo nextest run > out.txt',
+      'cargo --offline nextest run',
+      'cargo --locked nextest run',
+      'cargo --manifest-path Cargo.toml nextest run',
+      'cargo --profile ci nextest run',
+      'cargo -j 1 nextest run',
       'go test ./...',
       'dotnet test',
       'dotnet.exe test',
@@ -244,9 +272,38 @@ describe('isTestCommand', () => {
       'npm run build',
       'npm install',
       'npm test:unit',
+      'npm --color always test',
       'make build',
       'make test',
       'cargo build',
+      'cargo check',
+      'cargo nextest',
+      'cargo nextest list',
+      'cargo nextest show-config',
+      'cargo nextest archive',
+      'cargo nextest self',
+      'cargo +nightly nextest',
+      'cargo +nightly nextest list',
+      'cargo nextest run --help',
+      'cargo nextest run --version',
+      'cargo nextest run -h',
+      'cargo llvm-cov nextest run',
+      'cargo hack nextest run',
+      'cargo --manifest-path Cargo.toml',
+      'cargo --manifest-path test build',
+      'cargo --manifest-path Cargo.toml build',
+      'cargo --offline build',
+      'cargo --offline check',
+      'cargo --color nextest run',
+      'cargo -j nextest run',
+      'nextest run',
+      'powershell -Command "cargo nextest run"',
+      'cmd /c cargo nextest run',
+      'CI=1 cargo nextest run',
+      'cargo nextest run && echo done',
+      'cargo nextest run || true',
+      'cargo nextest run; exit 0',
+      'cargo nextest run | tee out.txt',
       'go build ./...',
       'go test -c',
       'dotnet build',
@@ -478,6 +535,88 @@ describe('verdicts', () => {
     const state = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'Tests: 12 passed, 1 failed' })
     expect(state.lastTest?.fresh).toBe(true)
     expect(formatVerificationLabel(state)).toBe('测试失败 · exit 1')
+  })
+
+  it('records a cargo nextest run from the exit code and stales it after an edit', () => {
+    const passed = after('cargo nextest run', 0, 'Summary: 3 passed, 0 failed')
+    expect(passed.lastTest).toMatchObject({ command: 'cargo nextest run', code: 0, fresh: true, disposition: 'ran' })
+    expect(passed.lastTest?.outputExcerpt).toBe('Summary: 3 passed, 0 failed')
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+    expect(verificationVerdict('cargo nextest run', 0)).toMatchObject({
+      isTest: true,
+      executionOk: true,
+      testsPassed: true,
+      testsFailed: false,
+    })
+
+    const failed = after('cargo nextest run --lib', 1, 'Summary: 2 passed, 1 failed')
+    expect(failed.lastTest).toMatchObject({ command: 'cargo nextest run --lib', code: 1, fresh: true })
+    expect(failed.lastTest?.outputExcerpt).toBe('Summary: 2 passed, 1 failed')
+    expect(formatVerificationLabel(failed)).toBe('测试失败 · exit 1')
+    expect(statusEvidence(failed)).toMatchObject({ label: '测试失败 · exit 1', className: 'live' })
+    expect(verificationVerdict('cargo nextest run', 1)).toMatchObject({ testsPassed: false, testsFailed: true })
+    expect(formatVerificationTitle(failed)).not.toContain('测试通过')
+
+    const textDoesNotDecide = after('cargo nextest run', 0, '1 failed')
+    expect(textDoesNotDecide.lastTest?.outputExcerpt).toBe('1 failed')
+    expect(formatVerificationLabel(textDoesNotDecide)).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('cargo nextest run', 2, '3 passed'))).toBe('测试失败 · exit 2')
+
+    const withManifest = after('cargo --manifest-path app/Cargo.toml test', 1, 'test result: FAILED')
+    expect(withManifest.lastTest).toMatchObject({
+      command: 'cargo --manifest-path app/Cargo.toml test',
+      code: 1,
+      fresh: true,
+    })
+    expect(formatVerificationLabel(withManifest)).toBe('测试失败 · exit 1')
+
+    const stale = noteWorkspaceEdit(passed, ['src/b.rs', 'src/a.rs'])
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(stale.lastTest?.stalePaths).toEqual(['src/a.rs', 'src/b.rs'])
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(statusEvidence(stale)).toMatchObject({ label: '测试已过期 · 此前 exit 0', className: 'stale' })
+    const staleTitle = formatVerificationTitle(stale)!
+    expect(staleTitle).toContain('src/a.rs')
+    expect(staleTitle).toContain('src/b.rs')
+    expect(staleTitle).toContain('测试证据已过期')
+
+    const later = recordExec(passed, { command: 'cargo build', code: 1, output: 'error[E0425]: missing', now: 2_000 })
+    expect(later.lastTest).toEqual(passed.lastTest)
+    expect(later.lastCommand).toMatchObject({ command: 'cargo build', code: 1 })
+    expect(formatVerificationLabel(later)).toBe('测试通过 · exit 0')
+
+    const listed = after('cargo nextest list', 0, '3 tests')
+    expect(listed.lastTest).toBeNull()
+    expect(formatVerificationLabel(listed)).toBe('命令成功 · exit 0')
+    const checked = after('cargo check', 0, 'Finished')
+    expect(checked.lastTest).toBeNull()
+    expect(formatVerificationLabel(checked)).toBe('命令成功 · exit 0')
+
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const skipped = recordExec(passed, { command: 'cargo nextest run', code: 1, output: 'stopped', disposition })
+      expect(skipped.lastTest).toEqual(passed.lastTest)
+      expect(verificationVerdict('cargo nextest run', 1, disposition).isTest).toBe(false)
+      expect(verificationVerdict('cargo nextest run', 0, disposition).testsPassed).toBe(false)
+    }
+
+    const onlyRejected = recordExec(emptyVerification(), {
+      command: 'cargo nextest run',
+      code: 1,
+      output: 'rejected',
+      disposition: 'rejected',
+    })
+    expect(onlyRejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyRejected)).toBe('未执行 · 已拒绝')
+
+    const onlyAborted = recordExec(emptyVerification(), {
+      command: 'cargo nextest run',
+      code: 1,
+      output: 'aborted',
+      disposition: 'aborted',
+    })
+    expect(onlyAborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(onlyAborted)).toBe('未执行 · 已中止')
   })
 
   it('records a dotnet test from the exit code and stales it after an edit', () => {
