@@ -727,7 +727,15 @@ describe('recording evidence', () => {
   it('can record a test run as already stale when the editor was dirty', () => {
     const state = recordExec(emptyVerification(), { command: 'npm test', code: 0, fresh: false })
     expect(state.lastTest?.fresh).toBe(false)
+    expect(state.lastTest?.stalePaths).toEqual([])
     expect(formatVerificationLabel(state)).toBe('测试已过期 · 此前 exit 0')
+    const title = formatVerificationTitle(state)!
+    expect(title).toContain('测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
+    expect(title).not.toContain('# +')
+    expect(title.split('\n')).toEqual([
+      'npm test · exit 0',
+      '测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖',
+    ])
   })
 })
 
@@ -739,16 +747,63 @@ describe('staleness', () => {
 
   it('is fresh again after a new test run following the edit', () => {
     const stale = noteWorkspaceEdit(after('npm test', 0), 'src/duration.js')
+    expect(stale.lastTest?.stalePaths).toEqual(['src/duration.js'])
     const rerun = recordExec(stale, { command: 'npm test', code: 0, now: 2_000 })
     expect(rerun.lastTest?.fresh).toBe(true)
+    expect(rerun.lastTest?.stalePaths).toEqual([])
     expect(formatVerificationLabel(rerun)).toBe('测试通过 · exit 0')
+    expect(formatVerificationTitle(rerun)).not.toContain('src/duration.js')
+  })
+
+  it('clears recorded paths when a new test is already stale, and keeps them for a non-test', () => {
+    const stale = noteWorkspaceEdit(after('npm test', 0, 'secret file body'), ['src/b.ts', 'src/a.ts'])
+    expect(stale.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(stale.lastTest?.stalePaths?.join('\n')).not.toContain('secret file body')
+    const replaced = recordExec(stale, { command: 'npm test', code: 1, fresh: false, now: 4_000 })
+    expect(replaced.lastTest?.fresh).toBe(false)
+    expect(replaced.lastTest?.stalePaths).toEqual([])
+    expect(formatVerificationLabel(replaced)).toBe('测试已过期 · 此前 exit 1')
+    expect(formatVerificationTitle(replaced)).not.toContain('src/a.ts')
+    expect(formatVerificationTitle(replaced)).not.toContain('src/b.ts')
+    const beforeAnyTest = noteWorkspaceEdit(emptyVerification(), 'src/leftover.ts')
+    const recorded = recordExec(beforeAnyTest, { command: 'npm test', code: 0, fresh: false, now: 5_000 })
+    expect(recorded.lastTest?.fresh).toBe(false)
+    expect(recorded.lastTest?.stalePaths).toEqual([])
+    expect(formatVerificationTitle(recorded)).not.toContain('src/leftover.ts')
+    const kept = recordExec(stale, { command: 'ls', code: 0, now: 6_000 })
+    expect(kept.lastTest).toBe(stale.lastTest)
+    expect(kept.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
   })
 
   it('stales on a list of changed files and ignores a directory-only mkdir', () => {
     const passed = after('npm test', 0)
     expect(noteWorkspaceEdit(passed, { path: 'src/new', kind: 'mkdir' })).toBe(passed)
+    expect(noteWorkspaceEdit(passed, { path: 'src/new', kind: 'dir' })).toBe(passed)
     expect(noteWorkspaceEdit(passed, [])).toBe(passed)
-    expect(noteWorkspaceEdit(passed, ['src/a.ts', 'src/b.ts']).lastTest?.fresh).toBe(false)
+    const mixed = noteWorkspaceEdit(passed, [
+      { path: 'src/new', kind: 'mkdir' },
+      { path: 'src/dir', kind: 'dir' },
+      'src/b.ts',
+      { path: 'src/a.ts' },
+      'src/b.ts',
+      { path: 'src/c.ts', kind: 'write' },
+      { path: 'src/d.ts', kind: 'remove' },
+      { path: 'src/e.ts', kind: 'rename' },
+      { path: 'src/f.ts', kind: 'file' },
+      { path: 'src/g.ts', kind: 'content' },
+      { path: '', kind: 'write' },
+    ])
+    expect(mixed.lastTest?.fresh).toBe(false)
+    expect(mixed.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts', 'src/g.ts'])
+    expect(mixed.lastTest?.stalePaths).not.toContain('src/new')
+    expect(mixed.lastTest?.stalePaths).not.toContain('src/dir')
+    const renamed = noteWorkspaceEdit(passed, ['src/New.ts', 'src/old.ts'])
+    expect(renamed.lastTest?.stalePaths).toEqual(['src/New.ts', 'src/old.ts'].sort())
+    const spaced = noteWorkspaceEdit(passed, 'my file.ts')
+    expect(spaced.lastTest?.stalePaths).toEqual(['my file.ts'])
+    const more = noteWorkspaceEdit(mixed, 'src/a.ts')
+    expect(more.lastTest?.stalePaths).toEqual(mixed.lastTest?.stalePaths)
+    expect(more.editEpoch).toBe(mixed.editEpoch + 1)
   })
 
   it('bumps the edit epoch even when there is no test to stale', () => {
@@ -758,14 +813,22 @@ describe('staleness', () => {
     expect(edited.lastCommand).toBe(plain.lastCommand)
     expect(edited.editEpoch).toBe(plain.editEpoch + 1)
     expect(noteWorkspaceEdit(emptyVerification(), 'src/a.ts').editEpoch).toBe(1)
+    const empty = emptyVerification()
+    expect(noteWorkspaceEdit(empty, 'src/a.ts', { count: false })).toBe(empty)
   })
 
   it('lets a command disk sync stale the previous run without moving the edit epoch', () => {
     const passed = after('npm test', 0)
-    const synced = noteWorkspaceEdit(passed, 'src/a.ts', { count: false })
+    const synced = noteWorkspaceEdit(passed, ['src/b.ts', 'src/a.ts', 'src/a.ts'], { count: false })
     expect(synced.lastTest?.fresh).toBe(false)
+    expect(synced.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts'])
     expect(synced.editEpoch).toBe(passed.editEpoch)
     expect(noteWorkspaceEdit(synced, 'src/a.ts', { count: false })).toBe(synced)
+    const again = noteWorkspaceEdit(synced, { path: 'src/c.ts', kind: 'write' }, { count: false })
+    expect(again.editEpoch).toBe(synced.editEpoch)
+    expect(again.lastTest?.fresh).toBe(false)
+    expect(again.lastTest?.stalePaths).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts'])
+    expect(noteWorkspaceEdit(synced, { path: 'src/only-dir', kind: 'mkdir' }, { count: false })).toBe(synced)
   })
 
   it('covers the workspace only when the epoch is unchanged and nothing is dirty', () => {
@@ -779,8 +842,12 @@ describe('staleness', () => {
 
 describe('clearing evidence', () => {
   it('empties both slots on a workspace switch', () => {
-    const state = recordExec(after('npm test', 0), { command: 'ls', code: 0 })
+    const stale = noteWorkspaceEdit(after('npm test', 0), 'src/a.ts')
+    const state = recordExec(stale, { command: 'ls', code: 0 })
+    expect(state.lastTest?.stalePaths).toEqual(['src/a.ts'])
     expect(clearVerification()).toEqual(emptyVerification())
+    expect(JSON.stringify(clearVerification())).not.toContain('stalePaths')
+    expect(JSON.stringify(clearVerification())).not.toContain('src/a.ts')
     expect(state.lastTest).not.toBeNull()
   })
 })
@@ -811,8 +878,23 @@ describe('labels and titles', () => {
     expect(freshTitle).toContain('最新')
     expect(freshTitle).toContain('ok')
 
-    const staleTitle = formatVerificationTitle(noteWorkspaceEdit(after('npm test -- --silent', 0), 'src/a.ts'))!
+    const staleTitle = formatVerificationTitle(noteWorkspaceEdit(after('npm test -- --silent', 0, 'ok'), ['src/b.ts', 'src/a.ts']))!
     expect(staleTitle).toContain('过期')
+    expect(staleTitle).toContain('测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
+    expect(staleTitle.split('\n')).toEqual([
+      'npm test -- --silent · exit 0',
+      '测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖',
+      'src/a.ts',
+      'src/b.ts',
+      'ok',
+    ])
+    const many = Array.from({ length: 13 }, (_, index) => `f${String(index).padStart(2, '0')}.ts`)
+    const longTitle = formatVerificationTitle(noteWorkspaceEdit(after('npm test', 0), many))!
+    expect(longTitle).toContain('f00.ts')
+    expect(longTitle).toContain('# +1')
+    expect(longTitle).toContain('f12.ts')
+    expect(longTitle).not.toContain('f06.ts')
+    expect(formatVerificationLabel(noteWorkspaceEdit(after('npm test', 0), many))).toBe('测试已过期 · 此前 exit 0')
 
     const commandTitle = formatVerificationTitle(after('ls', 1))!
     expect(commandTitle).toContain('ls')
@@ -841,6 +923,8 @@ describe('labels and titles', () => {
     const stale = statusEvidence(noteWorkspaceEdit(after('npm test', 0), 'src/a.ts'))!
     expect(stale.label).toBe('测试已过期 · 此前 exit 0')
     expect(stale.className).toBe('stale')
+    expect(stale.title).toContain('src/a.ts')
+    expect(stale.title).toContain('过期')
     const rejected = statusEvidence(
       recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' }),
     )!

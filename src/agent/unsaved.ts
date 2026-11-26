@@ -33,10 +33,15 @@ function sortedPaths(paths: readonly string[] | null | undefined): string[] {
   return paths.filter((path): path is string => typeof path === 'string').sort()
 }
 
-function formatPathList(paths: readonly string[]): string {
-  if (paths.length <= UNSAVED_PATH_LIMIT) return paths.join('\n')
-  const tail = Math.ceil(UNSAVED_PATH_LIMIT / 2)
-  const head = UNSAVED_PATH_LIMIT - tail
-  const hidden = paths.length - UNSAVED_PATH_LIMIT
+/**
+ * Head, `# +N`, and a short tail. The tail takes the extra slot when the cap is odd.
+ * The stale-test notice uses the same split. Empty input is an empty string.
+ */
+export function formatPathList(paths: readonly string[], limit = UNSAVED_PATH_LIMIT): string {
+  if (paths.length === 0) return ''
+  if (paths.length <= limit) return paths.join('\n')
+  const tail = Math.ceil(limit / 2)
+  const head = limit - tail
+  const hidden = paths.length - limit
   return [...paths.slice(0, head), `# +${hidden}`, ...paths.slice(paths.length - tail)].join('\n')
 }

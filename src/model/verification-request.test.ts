@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { systemPrompt } from '../agent/prompt'
 import { toolRoundNotice } from '../agent/rounds'
-import { unsavedNotice } from '../agent/unsaved'
+import { UNSAVED_PATH_LIMIT, unsavedNotice } from '../agent/unsaved'
 import { buildRequestPreview, fittedPayload } from '../agent/preview'
 import { emptyUsage, estimateMessages } from '../agent/usage'
 import { sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
@@ -245,7 +245,13 @@ describe('verification evidence travels with send and retry', () => {
     expect(notices[2]).toContain('the test command "npm test" passed with exit 0')
     expect(notices[3]).toContain('previously exited 0')
     expect(notices[3]).toContain('does not prove the current files')
+    const staleNotice = systemText(fetchMock.mock.calls[3] ?? []).find((line) => line.startsWith('Current verification evidence')) ?? ''
+    expect(staleNotice.split('\n').filter((line) => line === 'a.txt')).toEqual(['a.txt'])
+    expect(staleNotice).not.toContain('hi')
+    expect(staleNotice).not.toContain('draft')
     expect(notices[4]).toContain('failed with exit 1')
+    expect(notices[4]).not.toContain('does not prove the current files')
+    expect(notices[4]).not.toContain('a.txt')
     expect(notices[4]).toContain('Incomplete output clip, not the full log (exit code is the only verdict):')
     expect(notices[4]).toContain('fail LEAK secret-output')
     expect(notices[4]).not.toContain('passed with exit 0')
@@ -340,6 +346,70 @@ describe('verification evidence travels with send and retry', () => {
     expect(messages.filter((message) => message.role === 'user')).toHaveLength(1)
     expect(messages.at(-1)?.content).toBe('好')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
+  })
+
+  it('names recorded paths on a send, keeps a no-path stale sentence, and leaves both out of the transcript', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const bare: VerificationState = {
+      editEpoch: 2,
+      lastCommand: { command: 'npm test', code: 0, outputExcerpt: 'FILE BODY', at: 2, disposition: 'ran' },
+      lastTest: { command: 'npm test', code: 0, outputExcerpt: 'FILE BODY', at: 2, disposition: 'ran', fresh: false },
+    }
+    arm('s-stale-empty', bare)
+    expect(await useIde.getState().send('你好', [])).toBe(true)
+    await settle()
+    const first = systemText(fetchMock.mock.calls[0] ?? [])
+    const emptyStale = first.find((line) => line.startsWith('Current verification evidence')) ?? ''
+    expect(emptyStale).toContain('previously exited 0')
+    expect(emptyStale).toContain('does not prove the current files')
+    expect(emptyStale).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
+    expect(emptyStale).not.toContain('note.js')
+    expect(emptyStale).not.toContain('draft')
+    expect(emptyStale).not.toContain('FILE BODY')
+    expect(emptyStale).not.toContain('# +')
+    expect(first.some((line) => line.startsWith('Unsaved editor buffers:'))).toBe(true)
+    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+
+    const many = Array.from({ length: UNSAVED_PATH_LIMIT + 1 }, (_, index) => `p${String(index).padStart(2, '0')}.ts`)
+    const hidden = many.length - UNSAVED_PATH_LIMIT
+    const tail = Math.ceil(UNSAVED_PATH_LIMIT / 2)
+    const head = UNSAVED_PATH_LIMIT - tail
+    useIde.setState({
+      verification: {
+        editEpoch: 3,
+        lastCommand: { command: 'npm test', code: 0, outputExcerpt: 'FILE BODY', at: 3, disposition: 'ran' },
+        lastTest: {
+          command: 'npm test',
+          code: 0,
+          outputExcerpt: 'FILE BODY',
+          at: 3,
+          disposition: 'ran',
+          fresh: false,
+          stalePaths: [...many].reverse(),
+        },
+      },
+    })
+    expect(await useIde.getState().send('再看', [])).toBe(true)
+    await settle()
+    const second = systemText(fetchMock.mock.calls[1] ?? [])
+    const listed = second.find((line) => line.startsWith('Current verification evidence')) ?? ''
+    expect(listed).toContain('does not prove the current files')
+    const lines = listed.split('\n')
+    const start = lines.indexOf(many[0]!)
+    expect(lines.slice(start, start + head)).toEqual(many.slice(0, head))
+    expect(lines[start + head]).toBe(`# +${hidden}`)
+    expect(lines.slice(start + head + 1, start + head + 1 + tail)).toEqual(many.slice(many.length - tail))
+    expect(listed).toContain('The # +N line counts paths left out of this list.')
+    expect(listed).not.toContain(many[head]!)
+    expect(listed).not.toContain('FILE BODY')
+    expect(listed).not.toContain('draft')
+    expect(listed).not.toContain('Unsaved editor buffers may be listed')
+    const transcript = JSON.stringify(useIde.getState().sessions[0]?.transcript)
+    expect(transcript).not.toContain('Current verification evidence')
+    expect(transcript).not.toContain('# +')
+    expect(transcript).not.toContain(many[0])
+    expect(transcript).not.toContain('FILE BODY')
   })
 })
 

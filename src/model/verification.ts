@@ -12,6 +12,7 @@
  */
 
 import { clipFailedWithin } from '../ax/text'
+import { formatPathList } from '../agent/unsaved'
 
 export type CommandDisposition = 'ran' | 'rejected' | 'aborted'
 
@@ -27,6 +28,11 @@ export type CommandEvidence = {
 export type TestEvidence = CommandEvidence & {
   /** False once the editor or the workspace changed out from under this run. */
   fresh: boolean
+  /**
+   * Workspace-relative paths of content changes after this run. Empty when the
+   * run is fresh, or when it was already stale at record time. Paths only, never file contents.
+   */
+  stalePaths?: readonly string[]
 }
 
 export type VerificationState = {
@@ -664,7 +670,7 @@ export function recordExec(
   const ranTest = disposition === 'ran' && isTestCommand(evidence.command)
   return {
     lastCommand: record,
-    lastTest: ranTest ? { ...record, fresh: evidence.fresh !== false } : state.lastTest,
+    lastTest: ranTest ? { ...record, fresh: evidence.fresh !== false, stalePaths: [] } : state.lastTest,
     editEpoch: state.editEpoch,
   }
 }
@@ -673,11 +679,33 @@ function isDirectoryOnly(change: WorkspaceChange): boolean {
   return typeof change === 'object' && (change.kind === 'dir' || change.kind === 'mkdir')
 }
 
+/** A content change's workspace-relative path. Directory-only creates and blank paths are not content. */
+function contentPath(change: WorkspaceChange): string | null {
+  if (isDirectoryOnly(change)) return null
+  const path = typeof change === 'string' ? change : change.path
+  return path ? path : null
+}
+
+/** De-duplicated, then `.sort()`, same order as the unsaved-buffer notice. Paths are not rewritten. */
+function uniqueSortedPaths(paths: readonly string[]): string[] {
+  return [...new Set(paths)].sort()
+}
+
+function samePaths(left: readonly string[] | undefined, right: readonly string[]): boolean {
+  const current = left ?? []
+  if (current.length !== right.length) return false
+  for (let index = 0; index < current.length; index += 1) {
+    if (current[index] !== right[index]) return false
+  }
+  return true
+}
+
 /**
  * A content edit invalidates the last test run. There is no test graph, so every file counts.
- * Directory-only mkdir does not. `count: false` is the command's own disk sync: it still
- * invalidates a previous run, but it does not move `editEpoch`, so the run being recorded
- * afterwards is not stale merely because it wrote files.
+ * Directory-only `dir` / `mkdir` does not. The paths that do count are kept, de-duplicated,
+ * and sorted, so a later notice can name them. `count: false` is the command's own disk sync:
+ * it still invalidates a previous run and still records those paths, but it does not move
+ * `editEpoch`, so the run being recorded afterwards is not stale merely because it wrote files.
  */
 export function noteWorkspaceEdit(
   state: VerificationState,
@@ -688,7 +716,18 @@ export function noteWorkspaceEdit(
   if (list.length === 0 || list.every(isDirectoryOnly)) return state
   const count = options?.count !== false
   const editEpoch = count ? state.editEpoch + 1 : state.editEpoch
-  const lastTest = state.lastTest?.fresh ? { ...state.lastTest, fresh: false } : state.lastTest
+  let lastTest = state.lastTest
+  if (lastTest) {
+    const added: string[] = []
+    for (const change of list) {
+      const path = contentPath(change)
+      if (path) added.push(path)
+    }
+    const stalePaths = uniqueSortedPaths([...(lastTest.stalePaths ?? []), ...added])
+    if (lastTest.fresh || !samePaths(lastTest.stalePaths, stalePaths)) {
+      lastTest = { ...lastTest, fresh: false, stalePaths }
+    }
+  }
   if (editEpoch === state.editEpoch && lastTest === state.lastTest) return state
   return { ...state, editEpoch, lastTest }
 }
@@ -734,7 +773,12 @@ export function formatVerificationTitle(state: VerificationState): string | null
   if (record.disposition === 'rejected') lines.push('命令被拒绝，没有运行，不能说明测试结果')
   else if (record.disposition === 'aborted') lines.push('命令已中止，没有完整运行，不能说明测试结果')
   else if (state.lastTest && record === state.lastTest) {
-    lines.push(state.lastTest.fresh ? '测试证据为最新' : '测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
+    if (state.lastTest.fresh) lines.push('测试证据为最新')
+    else {
+      lines.push('测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
+      const paths = formatPathList(uniqueSortedPaths(state.lastTest.stalePaths ?? []))
+      if (paths) lines.push(paths)
+    }
   } else lines.push('未识别为测试命令，不能说明测试通过')
   if (record.outputExcerpt) lines.push(record.outputExcerpt)
   return lines.join('\n')

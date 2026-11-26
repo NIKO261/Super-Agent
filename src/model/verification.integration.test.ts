@@ -174,7 +174,7 @@ describe('command evidence through the workspace hook', () => {
     const result = await workspaceIo(controller.signal).exec('npm test', controller.signal)
     expect(result).toEqual({ code: 1, output: 'aborted' })
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'a1', saved: 'a1' })
-    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 0, fresh: false })
+    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 0, fresh: false, stalePaths: ['a.js'] })
     expect(useIde.getState().verification.lastCommand).toMatchObject({ disposition: 'aborted', code: 1 })
     expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试已过期 · 此前 exit 0')
   })
@@ -193,6 +193,7 @@ describe('command evidence through the workspace hook', () => {
     expect(useIde.getState().buffers['b.js']).toEqual({ content: 'dirty', saved: 'b0' })
     expect(await workspace.read('b.js')).toBe('b0')
     expect(useIde.getState().verification.lastTest?.fresh).toBe(false)
+    expect(useIde.getState().verification.lastTest?.stalePaths).toEqual([])
     expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试已过期 · 此前 exit 0')
   })
 
@@ -204,7 +205,7 @@ describe('command evidence through the workspace hook', () => {
     }
     await workspaceIo(signal()).exec('npm test', signal())
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'a1', saved: 'a1' })
-    expect(useIde.getState().verification.lastTest).toMatchObject({ fresh: true, code: 0 })
+    expect(useIde.getState().verification.lastTest).toMatchObject({ fresh: true, code: 0, stalePaths: [] })
     expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
   })
 
@@ -243,6 +244,7 @@ describe('command evidence through the workspace hook', () => {
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'typed', saved: 'a0' })
     expect(await workspace.read('a.js')).toBe('a0')
     expect(useIde.getState().verification.lastTest?.fresh).toBe(false)
+    expect(useIde.getState().verification.lastTest?.stalePaths).toEqual([])
   })
 
   it('stales a fresh run on a later edit, but not on mkdir', async () => {
@@ -252,9 +254,11 @@ describe('command evidence through the workspace hook', () => {
     await io.exec('npm test', signal())
     await io.mkdir('notes')
     expect(useIde.getState().verification.lastTest?.fresh).toBe(true)
+    expect(useIde.getState().verification.lastTest?.stalePaths).toEqual([])
     await io.write('a.js', 'next')
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'next', saved: 'next' })
     expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试已过期 · 此前 exit 0')
+    expect(useIde.getState().verification.lastTest?.stalePaths).toEqual(['a.js'])
   })
 
   it('syncs a thrown command and does not invent a passing test', async () => {
@@ -267,7 +271,7 @@ describe('command evidence through the workspace hook', () => {
     }
     await expect(workspaceIo(signal()).exec('npm test', signal())).rejects.toThrow('boom')
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'x', saved: 'x' })
-    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 0, fresh: false })
+    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 0, fresh: false, stalePaths: ['a.js'] })
     expect(formatVerificationLabel(useIde.getState().verification)).not.toContain('测试通过')
   })
 
@@ -352,6 +356,8 @@ describe('command evidence through the workspace hook', () => {
     const saved = jar.get('super-agent.v1') ?? ''
     expect(saved).not.toContain('lastTest')
     expect(saved).not.toContain('verification')
+    expect(saved).not.toContain('stalePaths')
+    expect(useIde.getState().verification.lastTest?.stalePaths).toEqual(['a.js'])
     expect(saved).toContain('typed')
     expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试已过期 · 此前 exit 0')
   })

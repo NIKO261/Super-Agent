@@ -6,6 +6,7 @@ import { resumeTurn, runTurn } from './loop'
 import type { Settings } from './openai'
 import { systemPrompt } from './prompt'
 import { buildRequestPreview } from './preview'
+import { UNSAVED_PATH_LIMIT } from './unsaved'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
 const leak = 'LEAK data:image/png;base64,AAAA secret-output'
@@ -230,6 +231,10 @@ describe('verification evidence on the model request', () => {
     expect(notices[0]).not.toContain('base64')
     expect(notices[1]).toContain('previously exited 0')
     expect(notices[1]).toContain('does not prove the current files')
+    expect(notices[1]).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
+    const staleLine = notices[1].split('\n').find((line) => line.startsWith('Current verification evidence')) ?? ''
+    expect(staleLine).not.toContain('# +')
+    expect(staleLine).not.toContain('src/')
     expect(notices[2]).toContain('the command "echo hi" exited 0')
     expect(notices[2]).toContain('is not a test command')
     expect(notices[3]).toContain('was rejected and did not complete')
@@ -248,6 +253,55 @@ describe('verification evidence on the model request', () => {
     expect(result.content).toBe('好')
     expect(result.transcript.some((message) => message.role === 'system')).toBe(false)
     expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+  })
+
+  it('names stale paths on the request, caps them, and does not store the notice', async () => {
+    const many = Array.from({ length: UNSAVED_PATH_LIMIT + 1 }, (_, index) => `p${String(index).padStart(2, '0')}.ts`)
+    const hidden = many.length - UNSAVED_PATH_LIMIT
+    const tail = Math.ceil(UNSAVED_PATH_LIMIT / 2)
+    const head = UNSAVED_PATH_LIMIT - tail
+    const withPaths: VerificationState = {
+      editEpoch: 4,
+      lastCommand: { command: 'npm test', code: 0, outputExcerpt: 'FILE BODY secret-output', at: 4, disposition: 'ran' },
+      lastTest: {
+        command: 'npm test',
+        code: 0,
+        outputExcerpt: 'FILE BODY secret-output',
+        at: 4,
+        disposition: 'ran',
+        fresh: false,
+        stalePaths: [...many].reverse(),
+      },
+    }
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: '现在',
+      verification: withPaths,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    const notice = noticeOf(fetchMock.mock.calls[0] ?? [])
+    expect(notice).toContain('previously exited 0')
+    expect(notice).toContain('does not prove the current files')
+    const lines = notice.split('\n')
+    const start = lines.indexOf(many[0]!)
+    expect(lines.slice(start, start + head)).toEqual(many.slice(0, head))
+    expect(lines[start + head]).toBe(`# +${hidden}`)
+    expect(lines.slice(start + head + 1, start + head + 1 + tail)).toEqual(many.slice(many.length - tail))
+    expect(notice).toContain('The # +N line counts paths left out of this list.')
+    expect(notice).not.toContain(many[head]!)
+    expect(notice).not.toContain('FILE BODY')
+    expect(notice).not.toContain('secret-output')
+    expect(notice).not.toContain('Unsaved editor buffers may be listed')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('# +')
+    expect(JSON.stringify(result.transcript)).not.toContain(many[0])
+    expect(JSON.stringify(result.transcript)).not.toContain('FILE BODY')
+    expect(result.content).toBe('好')
   })
 
   it('reads updated evidence on later rounds of a retry', async () => {
