@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { emptyVerification, type CommandDisposition, type VerificationState } from '../model/verification'
+import { UNSAVED_PATH_LIMIT } from './unsaved'
 import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
 import { systemPrompt, userContent } from './prompt'
@@ -344,6 +345,9 @@ describe('request preview', () => {
     expect(stale).toContain('the test command "py -m pytest" previously exited 0')
     expect(stale).toContain('does not prove the current files')
     expect(stale).toContain('Re-run the project\'s test if you need current evidence.')
+    expect(stale).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
+    expect(stale).not.toContain('# +')
+    expect(stale).not.toContain('src/')
     expect(stale).not.toContain('current evidence that this test command passed')
     expect(stale).not.toContain('failed')
     expect(stale).not.toContain('Incomplete output clip')
@@ -379,8 +383,10 @@ describe('request preview', () => {
     const staleBeatsAbort = noticeOf(evidence('npm test', 1, { disposition: 'aborted', fresh: false, testCommand: 'npm test', testCode: 0 }))
     expect(staleBeatsAbort).toContain('previously exited 0')
     expect(staleBeatsAbort).toContain('does not prove the current files')
+    expect(staleBeatsAbort).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
     expect(staleBeatsAbort).not.toContain('aborted')
     expect(staleBeatsAbort).not.toContain('Incomplete output clip')
+    expect(staleBeatsAbort).not.toContain('# +')
 
     for (const text of [freshPass, stale, other, rejected, aborted, stillTheTest, staleBeatsAbort]) {
       expect(text.startsWith('Current verification evidence')).toBe(true)
@@ -389,6 +395,55 @@ describe('request preview', () => {
       expect(text).not.toContain('LEAK')
     }
     expect(freshFail.startsWith('Current verification evidence')).toBe(true)
+  })
+
+  it('names the paths that staled a test, caps the list at 12, and leaves the transcript alone', () => {
+    const named = noticeOf(evidence('npm test', 0, {
+      fresh: false,
+      stalePaths: ['src/b.ts', 'src/a.ts', 'src/b.ts'],
+      outputExcerpt: 'FILE BODY secret-output',
+    }))
+    expect(named).toContain('the test command "npm test" previously exited 0')
+    expect(named).toContain('does not prove the current files, because files changed or unsaved buffers came after that run.')
+    expect(named).toContain("Re-run the project's test if you need current evidence.")
+    expect(named).toContain('src/a.ts\nsrc/b.ts')
+    expect(named).not.toContain('Unsaved editor buffers may be listed')
+    expect(named).not.toContain('# +')
+    expect(named).not.toContain('FILE BODY')
+    expect(named).not.toContain('secret-output')
+    expect(named).not.toContain('current evidence that this test command passed')
+    expect(named).not.toContain('Incomplete output clip')
+
+    const source = [{ role: 'user' as const, content: '现在' }]
+    const snapshot = source.map((message) => ({ ...message }))
+    const state = evidence('npm test', 0, { fresh: false, stalePaths: ['src/a.ts'], outputExcerpt: 'FILE BODY' })
+    const payload = fittedPayload(source, 'default', 32_768, state)
+    expect(source).toEqual(snapshot)
+    expect(JSON.stringify(source)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(source)).not.toContain('src/a.ts')
+    expect(JSON.stringify(source)).not.toContain('FILE BODY')
+    expect(String(payload[1]?.content)).toContain('src/a.ts')
+    expect(String(payload[1]?.content)).not.toContain('FILE BODY')
+
+    const many = Array.from({ length: 20 }, (_, index) => `p${String(index).padStart(2, '0')}.ts`)
+    const hidden = many.length - UNSAVED_PATH_LIMIT
+    const tail = Math.ceil(UNSAVED_PATH_LIMIT / 2)
+    const head = UNSAVED_PATH_LIMIT - tail
+    const capped = noticeOf(evidence('npm test', 1, { fresh: false, stalePaths: [...many].reverse(), outputExcerpt: 'FILE BODY' }))
+    expect(capped).toContain('previously exited 1')
+    expect(capped).toContain('does not prove the current files')
+    const lines = capped.split('\n')
+    const start = lines.indexOf(many[0]!)
+    expect(start).toBeGreaterThan(0)
+    expect(lines.slice(start, start + head)).toEqual(many.slice(0, head))
+    expect(lines[start + head]).toBe(`# +${hidden}`)
+    expect(lines.slice(start + head + 1, start + head + 1 + tail)).toEqual(many.slice(many.length - tail))
+    expect(capped).toContain('The # +N line counts paths left out of this list.')
+    expect(capped).toContain("Re-run the project's test if you need current evidence.")
+    for (const path of many.slice(head, many.length - tail)) expect(capped).not.toContain(path)
+    expect(capped).not.toContain('FILE BODY')
+    expect(capped).not.toContain('Incomplete output clip')
+    expect(capped).not.toContain('Unsaved editor buffers may be listed')
   })
 
   it('redacts embedded data in a fresh failure clip and omits an empty excerpt', () => {
@@ -431,6 +486,7 @@ describe('request preview', () => {
 
     const staleFail = noticeOf(evidence('npm test', 1, { fresh: false, outputExcerpt: `still failing\n${leak}` }))
     expect(staleFail).toContain('does not prove the current files')
+    expect(staleFail).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
     expect(staleFail).not.toContain('Incomplete output clip')
     expect(staleFail).not.toContain('not a test command')
     expect(staleFail).not.toContain('secret-output')
@@ -584,6 +640,7 @@ describe('request preview', () => {
 
     const stale = noticeOf(evidence('npm test', 1, { fresh: false, outputExcerpt: log }))
     expect(stale).toContain('does not prove the current files')
+    expect(stale).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
     expect(stale).not.toContain('Incomplete output clip')
     expect(stale).not.toContain('AssertionError')
     expect(stale).not.toContain('supersecretvalue')
@@ -658,6 +715,7 @@ describe('request preview', () => {
 
     const staleAndBuild = noticeOf(evidence('cargo build', 1, {
       fresh: false,
+      stalePaths: ['src/b.ts', 'src/a.ts'],
       testCommand: 'py -m pytest',
       testCode: 0,
       testAt: 1,
@@ -667,10 +725,13 @@ describe('request preview', () => {
     }))
     expect(staleAndBuild).toContain('the test command "py -m pytest" previously exited 0')
     expect(staleAndBuild).toContain('does not prove the current files')
+    expect(staleAndBuild).toContain('src/a.ts\nsrc/b.ts')
+    expect(staleAndBuild.indexOf('src/a.ts')).toBeLessThan(staleAndBuild.indexOf('The command "cargo build"'))
     expect(staleAndBuild).toContain('The command "cargo build" exited 1. This is not a test command and is not test evidence.')
     expect(staleAndBuild).toContain('Incomplete output clip, not the full log (exit code is the only verdict): error: could not compile')
     expect(staleAndBuild).not.toContain('current evidence that this test command passed')
     expect(staleAndBuild).not.toContain('old passed output')
+    expect(staleAndBuild).not.toContain('Unsaved editor buffers may be listed')
 
     const laterOk = noticeOf(evidence('echo hi', 0, {
       fresh: true,
@@ -714,6 +775,7 @@ describe('request preview', () => {
     }))
     expect(laterAbort).toContain('previously exited 0')
     expect(laterAbort).toContain('does not prove the current files')
+    expect(laterAbort).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
     expect(laterAbort).not.toContain('cargo build')
     expect(laterAbort).not.toContain('aborted')
     expect(laterAbort).not.toContain('Incomplete output clip')
@@ -1881,6 +1943,7 @@ function evidence(
     commandExcerpt?: string
     commandAt?: number
     testAt?: number
+    stalePaths?: readonly string[]
   } = {},
 ): VerificationState {
   const disposition = options.disposition ?? 'ran'
@@ -1905,6 +1968,7 @@ function evidence(
       at: options.testAt ?? 5,
       disposition: 'ran',
       fresh: options.fresh !== false,
+      ...(options.stalePaths ? { stalePaths: options.stalePaths } : {}),
     },
   }
 }

@@ -3,7 +3,7 @@ import { clipFailedWithin, clipLine, splitLines } from '../ax/text'
 import { isTestCommand, type CommandEvidence, type TestEvidence, type VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
 import { TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice, type ToolRoundBudget } from './rounds'
-import { UNSAVED_NOTICE_PREFIX, unsavedNotice } from './unsaved'
+import { UNSAVED_NOTICE_PREFIX, UNSAVED_PATH_LIMIT, formatPathList, unsavedNotice } from './unsaved'
 import { supportsVision } from './catalog'
 import { userContentParts } from './images'
 import type { OaiMessage } from './openai'
@@ -867,14 +867,30 @@ function verificationNotice(state: VerificationState | null | undefined): string
 
 function testEvidenceNotice(test: TestEvidence): string {
   const command = shownCommand(test.command)
-  if (!test.fresh) {
-    return `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run. Re-run the project's test if you need current evidence.`
-  }
+  if (!test.fresh) return staleTestNotice(command, test)
   if (test.code === 0) {
     return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
   }
   const verdict = `${VERIFICATION_PREFIX}: the test command "${command}" failed with exit ${shownExit(test.code)}. This is current evidence that this test command failed.`
   return withRanFailureClip(verdict, test)
+}
+
+/**
+ * The existing stale sentences, plus the workspace-relative paths recorded after that run.
+ * No recorded path means the run was already stale (dirty buffers); those files stay on the unsaved notice.
+ */
+function staleTestNotice(command: string, test: TestEvidence): string {
+  const lead = `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`
+  const rerun = `Re-run the project's test if you need current evidence.`
+  const paths = [...new Set(test.stalePaths ?? [])].sort()
+  if (paths.length === 0) {
+    return `${lead} ${rerun} Unsaved editor buffers may be listed in the separate unsaved notice.`
+  }
+  const shown = formatPathList(paths)
+  const omitted = paths.length > UNSAVED_PATH_LIMIT
+    ? ' The # +N line counts paths left out of this list.'
+    : ''
+  return `${lead}\n${shown}\n${rerun}${omitted}`
 }
 
 function commandEvidenceNotice(last: CommandEvidence): string {
