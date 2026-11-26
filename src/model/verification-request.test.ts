@@ -246,11 +246,20 @@ describe('verification evidence travels with send and retry', () => {
     expect(notices[3]).toContain('previously exited 0')
     expect(notices[3]).toContain('does not prove the current files')
     expect(notices[4]).toContain('failed with exit 1')
-    for (const notice of notices) {
+    expect(notices[4]).toContain('Incomplete output clip, not the full log (exit code is the only verdict):')
+    expect(notices[4]).toContain('fail LEAK secret-output')
+    expect(notices[4]).not.toContain('passed with exit 0')
+    for (const notice of notices.filter((_, index) => index !== 4)) {
       expect(notice).not.toContain('secret-output')
-      expect(notice).not.toContain('base64')
+      expect(notice).not.toContain('Incomplete output clip')
     }
-    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+    for (const notice of notices) {
+      expect(notice).not.toContain('base64')
+      expect(notice).not.toContain('data:image')
+    }
+    const transcript = JSON.stringify(useIde.getState().sessions[0]?.transcript)
+    expect(transcript).not.toContain('Current verification evidence')
+    expect(transcript).not.toContain('Incomplete output clip')
     expect(useIde.getState().sessions[0]?.messages.at(-1)?.content).toBe('好')
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
     expect(await workspace.read('a.txt')).toBe('hi\n')
@@ -317,10 +326,16 @@ describe('verification evidence travels with send and retry', () => {
     const retrySecond = systemText(fetchMock.mock.calls[2] ?? [])
     expect(retryFirst[1]).toContain('passed with exit 0')
     const retryNotice = retrySecond[1] ?? ''
+    expect(retryFirst[1]).not.toContain('Incomplete output clip')
+    expect(retryFirst[1]).not.toContain('secret-output')
     expect(retryNotice).toContain('failed with exit 1')
     expect(retryNotice).not.toContain('passed with exit 0')
-    expect(retryNotice).not.toContain('secret-output')
-    expect(JSON.stringify(useIde.getState().sessions[0]?.transcript)).not.toContain('Current verification evidence')
+    expect(retryNotice).toContain('Incomplete output clip, not the full log (exit code is the only verdict):')
+    expect(retryNotice).toContain('nope LEAK secret-output')
+    expect(retryNotice).not.toContain('base64')
+    const transcript = JSON.stringify(useIde.getState().sessions[0]?.transcript)
+    expect(transcript).not.toContain('Current verification evidence')
+    expect(transcript).not.toContain('Incomplete output clip')
     const messages = useIde.getState().sessions[0]?.messages ?? []
     expect(messages.filter((message) => message.role === 'user')).toHaveLength(1)
     expect(messages.at(-1)?.content).toBe('好')
