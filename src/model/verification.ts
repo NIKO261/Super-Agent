@@ -4,7 +4,8 @@
  * One slot remembers the last finished command. Another remembers the last command that
  * actually ran and was recognizably a test runner. The exit code is the evidence. Output is
  * clipped for the tooltip and is never parsed into a pass or a fail. A finished non-zero
- * exit may keep a mid-log failure line in that clip. Nothing here is persisted.
+ * exit may keep a mid-log failure line in that clip. A later content edit marks the last
+ * command stale the same way as the last test, and records those paths. Nothing here is persisted.
  *
  * Commands run through Windows PowerShell (`powershell.exe -Command`), not bash. A compound
  * statement, a pipeline, or a wrapper can exit 0 while the tests failed, so those strings are
@@ -23,16 +24,21 @@ export type CommandEvidence = {
   outputExcerpt: string
   at: number
   disposition: CommandDisposition
-}
-
-export type TestEvidence = CommandEvidence & {
-  /** False once the editor or the workspace changed out from under this run. */
-  fresh: boolean
+  /**
+   * False once the editor or the workspace changed out from under this run.
+   * Omitted means current, so an older record without the field still counts.
+   */
+  fresh?: boolean
   /**
    * Workspace-relative paths of content changes after this run. Empty when the
    * run is fresh, or when it was already stale at record time. Paths only, never file contents.
    */
   stalePaths?: readonly string[]
+}
+
+/** A command that actually ran and was recognizably a test runner. `fresh` is always set. */
+export type TestEvidence = CommandEvidence & {
+  fresh: boolean
 }
 
 export type VerificationState = {
@@ -658,6 +664,7 @@ export function recordExec(
   const evidence: ExecEvidenceInput = typeof input === 'string' ? { command: input, code: code ?? 1, output, now } : input
   const at = evidence.now ?? Date.now()
   const disposition = evidence.disposition ?? 'ran'
+  const fresh = evidence.fresh !== false
   const record: CommandEvidence = {
     command: evidence.command,
     code: evidence.code,
@@ -666,11 +673,13 @@ export function recordExec(
     }),
     at,
     disposition,
+    fresh,
+    stalePaths: [],
   }
   const ranTest = disposition === 'ran' && isTestCommand(evidence.command)
   return {
     lastCommand: record,
-    lastTest: ranTest ? { ...record, fresh: evidence.fresh !== false, stalePaths: [] } : state.lastTest,
+    lastTest: ranTest ? { ...record, fresh, stalePaths: [] } : state.lastTest,
     editEpoch: state.editEpoch,
   }
 }
@@ -701,7 +710,8 @@ function samePaths(left: readonly string[] | undefined, right: readonly string[]
 }
 
 /**
- * A content edit invalidates the last test run. There is no test graph, so every file counts.
+ * A content edit invalidates the last test run and the last finished command.
+ * There is no test graph, so every file counts.
  * Directory-only `dir` / `mkdir` does not. The paths that do count are kept, de-duplicated,
  * and sorted, so a later notice can name them. `count: false` is the command's own disk sync:
  * it still invalidates a previous run and still records those paths, but it does not move
@@ -716,20 +726,24 @@ export function noteWorkspaceEdit(
   if (list.length === 0 || list.every(isDirectoryOnly)) return state
   const count = options?.count !== false
   const editEpoch = count ? state.editEpoch + 1 : state.editEpoch
-  let lastTest = state.lastTest
-  if (lastTest) {
-    const added: string[] = []
-    for (const change of list) {
-      const path = contentPath(change)
-      if (path) added.push(path)
-    }
-    const stalePaths = uniqueSortedPaths([...(lastTest.stalePaths ?? []), ...added])
-    if (lastTest.fresh || !samePaths(lastTest.stalePaths, stalePaths)) {
-      lastTest = { ...lastTest, fresh: false, stalePaths }
-    }
+  const added: string[] = []
+  for (const change of list) {
+    const path = contentPath(change)
+    if (path) added.push(path)
   }
-  if (editEpoch === state.editEpoch && lastTest === state.lastTest) return state
-  return { ...state, editEpoch, lastTest }
+  const lastTest = state.lastTest ? withStalePaths(state.lastTest, added) : state.lastTest
+  const lastCommand = state.lastCommand ? withStalePaths(state.lastCommand, added) : state.lastCommand
+  if (editEpoch === state.editEpoch && lastTest === state.lastTest && lastCommand === state.lastCommand) return state
+  return { ...state, editEpoch, lastTest, lastCommand }
+}
+
+/** Missing `fresh` counts as current. An unchanged path list keeps the same record. */
+function withStalePaths<T extends CommandEvidence>(record: T, added: readonly string[]): T {
+  const stalePaths = uniqueSortedPaths([...(record.stalePaths ?? []), ...added])
+  if (record.fresh !== false || !samePaths(record.stalePaths, stalePaths)) {
+    return { ...record, fresh: false, stalePaths }
+  }
+  return record
 }
 
 /** Chinese status-bar label. Null means there is nothing to show yet. */
@@ -741,6 +755,7 @@ export function formatVerificationLabel(state: VerificationState): string | null
   if (!state.lastCommand) return null
   if (state.lastCommand.disposition === 'rejected') return '未执行 · 已拒绝'
   if (state.lastCommand.disposition === 'aborted') return '未执行 · 已中止'
+  if (state.lastCommand.fresh === false) return `命令已过期 · 此前 exit ${state.lastCommand.code}`
   return state.lastCommand.code === 0 ? '命令成功 · exit 0' : `命令失败 · exit ${state.lastCommand.code}`
 }
 
@@ -749,6 +764,7 @@ export type VerificationTone = 'fail' | 'stale' | 'neutral'
 export function verificationTone(state: VerificationState): VerificationTone {
   if (state.lastTest && !state.lastTest.fresh) return 'stale'
   if (state.lastTest?.fresh && state.lastTest.code !== 0) return 'fail'
+  if (!state.lastTest && state.lastCommand?.disposition === 'ran' && state.lastCommand.fresh === false) return 'stale'
   return 'neutral'
 }
 
@@ -776,10 +792,17 @@ export function formatVerificationTitle(state: VerificationState): string | null
     if (state.lastTest.fresh) lines.push('测试证据为最新')
     else {
       lines.push('测试证据已过期：未保存的修改或之后的改动没有被这次测试覆盖')
-      const paths = formatPathList(uniqueSortedPaths(state.lastTest.stalePaths ?? []))
-      if (paths) lines.push(paths)
+      pushStalePaths(lines, state.lastTest.stalePaths)
     }
+  } else if (state.lastCommand?.disposition === 'ran' && state.lastCommand.fresh === false) {
+    lines.push('命令证据已过期：未保存的修改或之后的改动没有被这次命令覆盖')
+    pushStalePaths(lines, state.lastCommand.stalePaths)
   } else lines.push('未识别为测试命令，不能说明测试通过')
   if (record.outputExcerpt) lines.push(record.outputExcerpt)
   return lines.join('\n')
+}
+
+function pushStalePaths(lines: string[], paths: readonly string[] | undefined) {
+  const listed = formatPathList(uniqueSortedPaths(paths ?? []))
+  if (listed) lines.push(listed)
 }

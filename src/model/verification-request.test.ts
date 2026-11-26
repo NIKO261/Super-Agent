@@ -411,6 +411,42 @@ describe('verification evidence travels with send and retry', () => {
     expect(transcript).not.toContain(many[0])
     expect(transcript).not.toContain('FILE BODY')
   })
+
+  it('sends a stale non-test command without its old failure clip', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const staleCommand: VerificationState = {
+      editEpoch: 4,
+      lastCommand: {
+        command: 'npx tsc -b',
+        code: 2,
+        outputExcerpt: 'error TS2307 FILE BODY',
+        at: 4,
+        disposition: 'ran',
+        fresh: false,
+        stalePaths: ['src/a.ts'],
+      },
+      lastTest: null,
+    }
+    arm('s-stale-command', staleCommand)
+    expect(await useIde.getState().send('再编', [])).toBe(true)
+    await settle()
+    const sent = systemText(fetchMock.mock.calls[0] ?? [])
+    const notice = sent.find((line) => line.startsWith('Current verification evidence')) ?? ''
+    expect(notice).toContain('the command "npx tsc -b" previously exited 2')
+    expect(notice).toContain('does not prove the current files')
+    expect(notice).toContain('src/a.ts')
+    expect(notice).not.toContain('the command "npx tsc -b" exited 2')
+    expect(notice).not.toContain('Incomplete output clip')
+    expect(notice).not.toContain('FILE BODY')
+    expect(notice).not.toContain('error TS2307')
+    expect(notice).not.toContain('draft')
+    const transcript = JSON.stringify(useIde.getState().sessions[0]?.transcript)
+    expect(transcript).not.toContain('Current verification evidence')
+    expect(transcript).not.toContain('src/a.ts')
+    expect(transcript).not.toContain('FILE BODY')
+    expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'disk' })
+  })
 })
 
 function arm(id: string, verification: VerificationState) {

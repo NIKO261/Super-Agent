@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptyVerification, type CommandDisposition, type VerificationState } from '../model/verification'
+import { emptyVerification, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
 import { UNSAVED_PATH_LIMIT } from './unsaved'
 import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
@@ -444,6 +444,123 @@ describe('request preview', () => {
     expect(capped).not.toContain('FILE BODY')
     expect(capped).not.toContain('Incomplete output clip')
     expect(capped).not.toContain('Unsaved editor buffers may be listed')
+  })
+
+  it('drops a stale command failure clip and names the paths that came after', () => {
+    const leak = 'error[E0425]: cannot find value `missing` FILE BODY secret-output'
+    const named = noticeOf(evidence('cargo build', 1, {
+      commandFresh: false,
+      commandStalePaths: ['src/b.rs', 'src/a.rs', 'src/b.rs'],
+      outputExcerpt: leak,
+    }))
+    expect(named).toContain('the command "cargo build" previously exited 1')
+    expect(named).toContain('does not prove the current files, because files changed or unsaved buffers came after that run.')
+    expect(named).toContain('This is not a test command and is not test evidence.')
+    expect(named).toContain('src/a.rs\nsrc/b.rs')
+    expect(named).not.toContain('the command "cargo build" exited 1')
+    expect(named).not.toContain('Incomplete output clip')
+    expect(named).not.toContain('FILE BODY')
+    expect(named).not.toContain('cannot find value')
+    expect(named).not.toContain('secret-output')
+    expect(named).not.toContain('Unsaved editor buffers may be listed')
+    expect(named).not.toContain('# +')
+    expect(named.startsWith('Current verification evidence')).toBe(true)
+
+    const noPaths = noticeOf(evidence('npx tsc -b', 2, {
+      commandFresh: false,
+      outputExcerpt: 'error TS2307 FILE BODY',
+    }))
+    expect(noPaths).toContain('the command "npx tsc -b" previously exited 2')
+    expect(noPaths).toContain('does not prove the current files')
+    expect(noPaths).toContain('This is not a test command and is not test evidence.')
+    expect(noPaths).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
+    expect(noPaths).not.toContain('the command "npx tsc -b" exited 2')
+    expect(noPaths).not.toContain('Incomplete output clip')
+    expect(noPaths).not.toContain('FILE BODY')
+    expect(noPaths).not.toContain('error TS2307')
+    expect(noPaths).not.toContain('# +')
+
+    const passedDirty = noticeOf(evidence('echo hi', 0, {
+      commandFresh: false,
+      outputExcerpt: 'FILE BODY',
+    }))
+    expect(passedDirty).toContain('the command "echo hi" previously exited 0')
+    expect(passedDirty).toContain('does not prove the current files')
+    expect(passedDirty).toContain('Unsaved editor buffers may be listed in the separate unsaved notice.')
+    expect(passedDirty).not.toContain('the command "echo hi" exited 0')
+    expect(passedDirty).not.toContain('Incomplete output clip')
+    expect(passedDirty).not.toContain('FILE BODY')
+
+    const rejected = noticeOf(evidence('cargo build', 1, {
+      disposition: 'rejected',
+      commandFresh: false,
+      commandStalePaths: ['src/a.rs'],
+      outputExcerpt: 'FILE BODY',
+    }))
+    expect(rejected).toContain('was rejected and did not complete')
+    expect(rejected).not.toContain('previously exited')
+    expect(rejected).not.toContain('src/a.rs')
+    expect(rejected).not.toContain('Incomplete output clip')
+    expect(rejected).not.toContain('FILE BODY')
+
+    const aborted = noticeOf(evidence('cargo build', 1, {
+      disposition: 'aborted',
+      commandFresh: false,
+      commandStalePaths: ['src/a.rs'],
+      outputExcerpt: 'FILE BODY',
+    }))
+    expect(aborted).toContain('was aborted and did not complete')
+    expect(aborted).not.toContain('previously exited')
+    expect(aborted).not.toContain('src/a.rs')
+    expect(aborted).not.toContain('Incomplete output clip')
+
+    const later = noticeOf(evidence('cargo build', 1, {
+      fresh: false,
+      stalePaths: ['src/a.ts'],
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 8,
+      commandFresh: false,
+      commandStalePaths: ['src/main.rs', 'src/a.ts'],
+      outputExcerpt: 'old test output FILE BODY',
+      commandExcerpt: 'error[E0425]: missing FILE BODY',
+    }))
+    expect(later).toContain('the test command "npm test" previously exited 0')
+    expect(later).toContain('src/a.ts')
+    expect(later).toContain('The command "cargo build" previously exited 1')
+    expect(later).toContain('does not prove the current files')
+    expect(later).toContain('src/main.rs')
+    expect(later.indexOf('the test command "npm test"')).toBeLessThan(later.indexOf('The command "cargo build"'))
+    expect(later).not.toContain('The command "cargo build" exited 1')
+    expect(later).not.toContain('Incomplete output clip')
+    expect(later).not.toContain('FILE BODY')
+    expect(later).not.toContain('error[E0425]')
+    expect(later).not.toContain('old test output')
+
+    const many = Array.from({ length: UNSAVED_PATH_LIMIT + 1 }, (_, index) => `c${String(index).padStart(2, '0')}.rs`)
+    const hidden = many.length - UNSAVED_PATH_LIMIT
+    const tail = Math.ceil(UNSAVED_PATH_LIMIT / 2)
+    const head = UNSAVED_PATH_LIMIT - tail
+    const cappedCommand = noticeOf(evidence('cargo build', 1, {
+      commandFresh: false,
+      commandStalePaths: [...many].reverse(),
+      outputExcerpt: 'FILE BODY',
+    }))
+    expect(cappedCommand).toContain('previously exited 1')
+    expect(cappedCommand).toContain('does not prove the current files')
+    const lines = cappedCommand.split('\n')
+    const start = lines.indexOf(many[0]!)
+    expect(start).toBeGreaterThan(0)
+    expect(lines.slice(start, start + head)).toEqual(many.slice(0, head))
+    expect(lines[start + head]).toBe(`# +${hidden}`)
+    expect(lines.slice(start + head + 1, start + head + 1 + tail)).toEqual(many.slice(many.length - tail))
+    expect(cappedCommand).toContain('The # +N line counts paths left out of this list.')
+    expect(cappedCommand).toContain('This is not a test command and is not test evidence.')
+    for (const path of many.slice(head, many.length - tail)) expect(cappedCommand).not.toContain(path)
+    expect(cappedCommand).not.toContain('FILE BODY')
+    expect(cappedCommand).not.toContain('Incomplete output clip')
+    expect(cappedCommand).not.toContain('Unsaved editor buffers may be listed')
   })
 
   it('redacts embedded data in a fresh failure clip and omits an empty excerpt', () => {
@@ -1944,17 +2061,23 @@ function evidence(
     commandAt?: number
     testAt?: number
     stalePaths?: readonly string[]
+    /** Freshness of the command slot. Independent of the test's `fresh`. Missing means current. */
+    commandFresh?: boolean
+    commandStalePaths?: readonly string[]
   } = {},
 ): VerificationState {
   const disposition = options.disposition ?? 'ran'
   const outputExcerpt = options.outputExcerpt ?? LEAK
-  const lastCommand = {
+  const lastCommand: CommandEvidence = {
     command,
     code,
     outputExcerpt: options.commandExcerpt ?? outputExcerpt,
     at: options.commandAt ?? 5,
     disposition,
   }
+  if (options.commandFresh != null) lastCommand.fresh = options.commandFresh
+  if (options.commandStalePaths) lastCommand.stalePaths = options.commandStalePaths
+  else if (options.commandFresh === false) lastCommand.stalePaths = []
   if (options.fresh == null && options.testCommand == null) return { editEpoch: 1, lastCommand, lastTest: null }
   const testCommand = options.testCommand ?? command
   const testCode = options.testCode ?? code

@@ -831,9 +831,11 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
  * The last real test run, when there is one, otherwise the last command.
  * A later non-test command that actually ran and failed is mentioned after
  * the test notice. No evidence means no notice. A fresh failed test, and a
- * finished non-test command that exited non-zero, may add a short redacted
- * output clip. That clip may keep a mid-log error line, same as a failed `ps`
- * log. The clip is rebuilt for this request and is not a verdict.
+ * finished non-test command that exited non-zero and still covers the current
+ * files, may add a short redacted output clip. That clip may keep a mid-log
+ * error line, same as a failed `ps` log. A command that no longer covers the
+ * current files names the paths instead and omits that clip. The clip is
+ * rebuilt for this request and is not a verdict.
  */
 function verificationMessage(state: VerificationState | null | undefined): OaiMessage | null {
   const content = verificationNotice(state)
@@ -882,16 +884,14 @@ function testEvidenceNotice(test: TestEvidence): string {
 function staleTestNotice(command: string, test: TestEvidence): string {
   const lead = `${VERIFICATION_PREFIX}: the test command "${command}" previously exited ${shownExit(test.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`
   const rerun = `Re-run the project's test if you need current evidence.`
-  const paths = [...new Set(test.stalePaths ?? [])].sort()
-  if (paths.length === 0) {
+  const listed = listedStalePaths(test.stalePaths)
+  if (!listed) {
     return `${lead} ${rerun} Unsaved editor buffers may be listed in the separate unsaved notice.`
   }
-  const shown = formatPathList(paths)
-  const omitted = paths.length > UNSAVED_PATH_LIMIT
-    ? ' The # +N line counts paths left out of this list.'
-    : ''
-  return `${lead}\n${shown}\n${rerun}${omitted}`
+  return `${lead}\n${listed.shown}\n${rerun}${listed.omitted}`
 }
+
+const NOT_TEST_EVIDENCE = 'This is not a test command and is not test evidence.'
 
 function commandEvidenceNotice(last: CommandEvidence): string {
   const command = shownCommand(last.command)
@@ -899,7 +899,11 @@ function commandEvidenceNotice(last: CommandEvidence): string {
     const how = last.disposition === 'rejected' ? 'rejected' : 'aborted'
     return `${VERIFICATION_PREFIX}: the command "${command}" was ${how} and did not complete. This is not test evidence.`
   }
-  const verdict = `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+  if (last.fresh === false) {
+    const lead = `${VERIFICATION_PREFIX}: the command "${command}" previously exited ${shownExit(last.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`
+    return staleCommandNotice(lead, last)
+  }
+  const verdict = `${VERIFICATION_PREFIX}: the command "${command}" exited ${shownExit(last.code)}. ${NOT_TEST_EVIDENCE}`
   return withRanFailureClip(verdict, last)
 }
 
@@ -909,8 +913,35 @@ function laterFailedNonTest(test: TestEvidence, last: CommandEvidence | null): s
   if (!(last.at > test.at)) return null
   if (isTestCommand(last.command)) return null
   const command = shownCommand(last.command)
-  const verdict = `The command "${command}" exited ${shownExit(last.code)}. This is not a test command and is not test evidence.`
+  if (last.fresh === false) {
+    const lead = `The command "${command}" previously exited ${shownExit(last.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`
+    return staleCommandNotice(lead, last)
+  }
+  const verdict = `The command "${command}" exited ${shownExit(last.code)}. ${NOT_TEST_EVIDENCE}`
   return withRanFailureClip(verdict, last)
+}
+
+/**
+ * The same stale sentences as a test, for a finished command that no longer covers the files.
+ * No recorded path means the run was already stale (dirty buffers); those files stay on the unsaved notice.
+ * No failure clip: the old output does not describe the current files.
+ */
+function staleCommandNotice(lead: string, last: CommandEvidence): string {
+  const listed = listedStalePaths(last.stalePaths)
+  if (!listed) {
+    return `${lead} ${NOT_TEST_EVIDENCE} Unsaved editor buffers may be listed in the separate unsaved notice.`
+  }
+  return `${lead}\n${listed.shown}\n${NOT_TEST_EVIDENCE}${listed.omitted}`
+}
+
+/** De-duplicated, then sorted. Longer than the cap keeps a head, `# +N`, and a short tail. */
+function listedStalePaths(paths: readonly string[] | undefined): { shown: string; omitted: string } | null {
+  const unique = [...new Set(paths ?? [])].sort()
+  if (unique.length === 0) return null
+  const omitted = unique.length > UNSAVED_PATH_LIMIT
+    ? ' The # +N line counts paths left out of this list.'
+    : ''
+  return { shown: formatPathList(unique), omitted }
 }
 
 function withRanFailureClip(verdict: string, record: CommandEvidence): string {

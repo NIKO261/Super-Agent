@@ -304,6 +304,45 @@ describe('verification evidence on the model request', () => {
     expect(result.content).toBe('好')
   })
 
+  it('omits a stale command failure clip and does not store the notice', async () => {
+    const staleCommand: VerificationState = {
+      editEpoch: 5,
+      lastCommand: {
+        command: 'cargo build',
+        code: 1,
+        outputExcerpt: 'error[E0425]: missing FILE BODY secret-output',
+        at: 5,
+        disposition: 'ran',
+        fresh: false,
+        stalePaths: ['src/main.rs', 'src/lib.rs'],
+      },
+      lastTest: null,
+    }
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: [],
+      user: '现在',
+      verification: staleCommand,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    const notice = noticeOf(fetchMock.mock.calls[0] ?? [])
+    expect(notice).toContain('the command "cargo build" previously exited 1')
+    expect(notice).toContain('does not prove the current files')
+    expect(notice).toContain('src/lib.rs\nsrc/main.rs')
+    expect(notice).not.toContain('Incomplete output clip')
+    expect(notice).not.toContain('FILE BODY')
+    expect(notice).not.toContain('error[E0425]')
+    expect(notice).not.toContain('secret-output')
+    expect(JSON.stringify(result.transcript)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(result.transcript)).not.toContain('src/main.rs')
+    expect(JSON.stringify(result.transcript)).not.toContain('FILE BODY')
+    expect(result.content).toBe('好')
+  })
+
   it('reads updated evidence on later rounds of a retry', async () => {
     let live: VerificationState | null = passed
     const fetchMock = vi.fn().mockImplementation(async () => {
