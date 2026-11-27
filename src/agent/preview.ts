@@ -57,9 +57,11 @@ const VERIFICATION_PREFIX = 'Current verification evidence'
 /**
  * Characters of an older tool result kept when the unshortened fit would
  * drop earlier turns. Split evenly into a head and a tail so a log header and
- * a trailing summary can both survive. `# +N` is the number of characters
- * left out between them (JavaScript `string.length`). This excerpt is rebuilt
- * for the request only. It does not change Ax command caps.
+ * a trailing summary can both survive. When the omitted middle has a failure
+ * line, the excerpt keeps those lines the same way `clipFailedWithin` does.
+ * `# +N` is the `string.length` of one omitted span and does not count toward
+ * this cap. This excerpt is rebuilt for the request only. It does not change
+ * Ax command caps.
  */
 export const TOOL_RESULT_KEEP_CHARS = 1_600
 
@@ -132,8 +134,9 @@ export function pendingTranscript(
 /**
  * The payload `runTurn` sends. History is fitted to `promptBudget`.
  * When that fit would drop earlier turns, older tool results are shortened
- * first (head, `# +N`, tail) so more of the conversation can stay. Shortened
- * text is a copy for this request only. When turns are still dropped, a system
+ * first (head, `# +N`, tail; a mid-log failure line stays in that excerpt)
+ * so more of the conversation can stay. Shortened text is a copy for this
+ * request only. When turns are still dropped, a system
  * notice says how many, and names a short digest of those omitted turns
  * (clipped user tasks and workspace paths). The digest is rebuilt for this
  * request only. When any older tool result was shortened, a system notice
@@ -736,7 +739,7 @@ function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiM
 /**
  * The most recent group that includes a tool result stays complete, including
  * a mid-turn resume whose last messages are the tool call and its results.
- * Older tool results are copied only when a head and tail are actually shorter.
+ * Older tool results are copied only when the excerpt is actually shorter.
  */
 function shrinkOlderToolResults(messages: readonly OaiMessage[]): { messages: OaiMessage[]; shortened: number } {
   const protectedTools = latestToolResults(messages)
@@ -796,8 +799,20 @@ function shrinkToolMessage(message: OaiMessage): OaiMessage {
   return { ...message, content: parts }
 }
 
+/**
+ * Over the keep cap, keep a mid-log failure line when `clipFailedWithin`
+ * finds one and that excerpt is shorter. A failure excerpt that is not
+ * shorter leaves the log whole, so the failure is not dropped. With no
+ * failure line in the omitted middle, the head, `# +N`, and tail stay on
+ * the current character split. Only the failure excerpt folds newlines.
+ */
 function shrinkToolText(text: string): string {
   if (text.length <= TOOL_RESULT_KEEP_CHARS) return text
+  const failed = clipFailedWithin(text, TOOL_RESULT_KEEP_CHARS)
+  if (failed !== null) {
+    if (failed.length < text.length) return failed
+    return text
+  }
   const omitted = text.length - TOOL_RESULT_KEEP_CHARS
   const marker = `\n# +${omitted}\n`
   if (TOOL_RESULT_KEEP_CHARS + marker.length >= text.length) return text
