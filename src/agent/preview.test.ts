@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { emptyVerification, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
 import { UNSAVED_PATH_LIMIT } from './unsaved'
 import type { OaiMessage } from './openai'
-import { AX_LIMITS, clipLine, splitLines } from '../ax/text'
+import { AX_LIMITS, clipFailedWithin, clipLine, splitLines } from '../ax/text'
 import { systemPrompt, userContent } from './prompt'
 import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
 import { MAX_ROUNDS, TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice } from './rounds'
@@ -1189,6 +1189,101 @@ describe('request preview', () => {
     expect(previewSummary(preview)).not.toContain('缩短了 0')
   })
 
+  it('keeps a mid-log failure line when an older tool result is shortened', () => {
+    const failedText = failedToolLog()
+    const quietText = `\r${toolText(8_000)}`
+    const shortText = 'ERROR: fits'
+    const newestText = overKeep('NEW')
+    const failedExcerpt = clipFailedWithin(failedText, TOOL_RESULT_KEEP_CHARS)
+    const quietExcerpt = expectedExcerpt(quietText)
+    expect(failedText.length).toBeGreaterThan(TOOL_RESULT_KEEP_CHARS)
+    expect(quietText.length).toBeGreaterThan(TOOL_RESULT_KEEP_CHARS)
+    expect(shortText.length).toBeLessThanOrEqual(TOOL_RESULT_KEEP_CHARS)
+    expect(newestText.length).toBeGreaterThan(TOOL_RESULT_KEEP_CHARS)
+    if (failedExcerpt == null) throw new Error('clipFailedWithin returned null')
+    expect(failedExcerpt).toContain('src/app.test.ts:12:1\nsuite > adds\nAssertionError: expected true to be false')
+    expect(failedExcerpt).toContain('before later one\nbefore later two\nERROR: later boom')
+    expect(failedExcerpt.indexOf('AssertionError: expected true to be false')).toBeLessThan(failedExcerpt.indexOf('ERROR: later boom'))
+    expect(failedExcerpt).toContain('ONLY-AT-START')
+    expect(failedExcerpt).toContain('ONLY-AT-END')
+    expect(failedExcerpt).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(failedExcerpt).not.toContain('\r')
+    expect(failedExcerpt.length).toBeLessThan(failedText.length)
+    expectOmissionAccounting(failedExcerpt, failedText)
+    expect(expectedExcerpt(failedText)).not.toContain('AssertionError: expected true to be false')
+    expect(expectedExcerpt(failedText)).not.toContain('ERROR: later boom')
+    expect(quietExcerpt).toContain('\r')
+    expect(quietExcerpt.startsWith('\r')).toBe(true)
+
+    const early: OaiMessage = { role: 'user', content: `keep-early ${'U'.repeat(2_000)}` }
+    const failedCall = toolCall('failed', 'cat failed.log')
+    const quietCall = toolCall('quiet', 'cat quiet.log')
+    const shortCall = toolCall('short', 'pwd')
+    const newCall = toolCall('new', 'cat new.log')
+    const failedTool = toolResult('failed', failedText)
+    const quietTool = toolResult('quiet', quietText)
+    const shortTool = toolResult('short', shortText)
+    const newTool = toolResult('new', newestText)
+    const now: OaiMessage = { role: 'user', content: 'now' }
+    const transcript = [early, failedCall, failedTool, quietCall, quietTool, shortCall, shortTool, newCall, newTool, now]
+    const snapshot = structuredClone(transcript)
+    const shrunk = [
+      early,
+      failedCall,
+      toolResult('failed', failedExcerpt),
+      quietCall,
+      toolResult('quiet', quietExcerpt),
+      shortCall,
+      shortTool,
+      newCall,
+      newTool,
+      now,
+    ]
+    const shrunkCost = estimateMessages([
+      { role: 'system', content: systemPrompt() },
+      { role: 'system', content: TRUNCATION_NOTICE },
+      { role: 'system', content: toolRoundNotice() },
+      ...shrunk,
+    ])
+    const fullCost = estimateMessages([{ role: 'system', content: systemPrompt() }, ...transcript])
+    const contextWindow = contextWindowCovering(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeGreaterThanOrEqual(shrunkCost)
+    expect(promptBudget(contextWindow)).toBeLessThan(fullCost)
+
+    const payload = fittedPayload(transcript, 'default', contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(failedTool.content).toBe(failedText)
+    expect(quietTool.content).toBe(quietText)
+    expect(shortTool.content).toBe(shortText)
+    expect(newTool.content).toBe(newestText)
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload[1]).toMatchObject({ role: 'system', content: TRUNCATION_NOTICE })
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(false)
+    expect(payload.find((message) => message.tool_call_id === 'failed')?.content).toBe(failedExcerpt)
+    expect(payload.find((message) => message.tool_call_id === 'quiet')?.content).toBe(quietExcerpt)
+    expect(payload.find((message) => message.tool_call_id === 'short')).toBe(shortTool)
+    expect(payload.find((message) => message.tool_call_id === 'new')).toBe(newTool)
+    expect(payload).toContain(early)
+    expect(payload.at(-1)).toBe(now)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(promptBudget(contextWindow))
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(JSON.stringify(transcript)).not.toContain('Older tool results were truncated')
+
+    const preview = buildRequestPreview({
+      transcript: transcript.slice(0, -1),
+      user: 'now',
+      model: 'test',
+      contextWindow,
+    })
+    expect(preview.droppedMessages).toBe(0)
+    expect(preview.droppedTurns).toBe(0)
+    expect(preview.shortenedToolResults).toBe(2)
+    expect(preview.kept[1]).toMatchObject({ role: 'system', label: '工具节选' })
+    expect(previewSummary(preview)).toContain('缩短了 2 条更早的工具结果')
+    expect(previewSummary(preview)).toContain('没有略过')
+  })
+
   it('counts the sent omission after shortening, and still names the truncated results', () => {
     const contextWindow = 32_768
     const budget = promptBudget(contextWindow)
@@ -2156,4 +2251,51 @@ function expectedExcerpt(text: string): string {
   const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
   const omitted = text.length - TOOL_RESULT_KEEP_CHARS
   return `${text.slice(0, headChars)}\n# +${omitted}\n${text.slice(text.length - tailChars)}`
+}
+
+/** A long CRLF log whose failure lines sit in the character-split middle. */
+function failedToolLog(): string {
+  const lines = Array.from({ length: 80 }, (_, index) => `line ${index} ${'x'.repeat(80)}`)
+  lines[0] = `ONLY-AT-START ${'x'.repeat(60)}`
+  lines[28] = 'src/app.test.ts:12:1'
+  lines[29] = 'suite > adds'
+  lines[30] = 'AssertionError: expected true to be false'
+  lines[40] = 'ONLY-IN-THE-MIDDLE'
+  lines[48] = 'before later one'
+  lines[49] = 'before later two'
+  lines[50] = 'ERROR: later boom'
+  lines[79] = `ONLY-AT-END ${'x'.repeat(60)}`
+  return lines.join('\r\n')
+}
+
+/** Body slices match the normalized log, and each `# +N` is one omitted span. */
+function expectOmissionAccounting(excerpt: string, source: string) {
+  const normalized = source.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trimEnd()
+  const rows = excerpt.split('\n')
+  let cursor = 0
+  let bodyChars = 0
+  let index = 0
+  let marks = 0
+  while (index < rows.length) {
+    const mark = /^# \+(\d+)$/.exec(rows[index] ?? '')
+    if (mark) {
+      const omitted = Number(mark[1])
+      expect(omitted).toBeGreaterThan(0)
+      cursor += omitted
+      marks += 1
+      index += 1
+      continue
+    }
+    const start = index
+    while (index < rows.length && !/^# \+(\d+)$/.test(rows[index] ?? '')) index += 1
+    const span = rows.slice(start, index).join('\n')
+    expect(span.length).toBeGreaterThan(0)
+    expect(normalized.slice(cursor, cursor + span.length)).toBe(span)
+    cursor += span.length
+    bodyChars += span.length
+  }
+  expect(marks).toBeGreaterThan(0)
+  expect(cursor).toBe(normalized.length)
+  expect(bodyChars).toBeLessThanOrEqual(TOOL_RESULT_KEEP_CHARS)
+  expect(excerpt.length).toBeGreaterThan(bodyChars)
 }
