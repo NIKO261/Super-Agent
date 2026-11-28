@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptyVerification, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
+import { emptyVerification, recordExec, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
 import { UNSAVED_PATH_LIMIT } from './unsaved'
 import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipFailedWithin, clipLine, splitLines } from '../ax/text'
@@ -2126,6 +2126,46 @@ describe('mention excerpts', () => {
     expect(body).not.toContain('line-41-marker')
     expect(body).not.toContain('line-50-marker')
     expect(content).toBe(Array.from({ length: 90 }, (_, index) => `line-${index + 1}-marker`).join('\n'))
+  })
+
+  it('does not tell the model that a pytest loop from addopts passed', () => {
+    const state = recordExec(emptyVerification(), {
+      command: 'pytest',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { configAddopts: '--looponfail' },
+    })
+    const notice = noticeOf(state)
+    expect(notice).toContain('the command "pytest" exited 0')
+    expect(notice).toContain('This is not a test command and is not test evidence.')
+    expect(notice).not.toContain('test command "pytest" passed')
+    expect(notice).not.toContain('--looponfail')
+    expect(notice).not.toContain('configAddopts')
+
+    const beside = noticeOf({
+      editEpoch: 1,
+      lastTest: {
+        command: 'npm test',
+        code: 0,
+        outputExcerpt: 'ok',
+        at: 1,
+        disposition: 'ran',
+        fresh: true,
+      },
+      lastCommand: {
+        command: 'pytest',
+        code: 1,
+        outputExcerpt: 'stopped',
+        at: 4,
+        disposition: 'ran',
+        fresh: true,
+        pytestSources: { configAddopts: '--looponfail' },
+      },
+    })
+    expect(beside).toContain('the test command "npm test" passed with exit 0')
+    expect(beside).toContain('The command "pytest" exited 1. This is not a test command and is not test evidence.')
+    expect(beside).not.toContain('the test command "pytest"')
+    expect(beside).not.toContain('--looponfail')
   })
 })
 

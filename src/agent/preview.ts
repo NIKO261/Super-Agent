@@ -926,7 +926,7 @@ function commandEvidenceNotice(last: CommandEvidence): string {
 function laterFailedNonTest(test: TestEvidence, last: CommandEvidence | null): string | null {
   if (!last || last.disposition !== 'ran' || last.code === 0) return null
   if (!(last.at > test.at)) return null
-  if (isTestCommand(last.command)) return null
+  if (isTestCommand(last.command, last.pytestSources)) return null
   const command = shownCommand(last.command)
   if (last.fresh === false) {
     const lead = `The command "${command}" previously exited ${shownExit(last.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`

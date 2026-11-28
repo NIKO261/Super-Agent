@@ -320,6 +320,48 @@ describe('command evidence through the workspace hook', () => {
     expect(useIde.getState().verification).toEqual(emptyVerification())
   })
 
+  it('does not record a pytest loop configured outside the command text', async () => {
+    const previous = process.env.PYTEST_ADDOPTS
+    delete process.env.PYTEST_ADDOPTS
+    try {
+      const files = {
+        'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+        'test_app.py': 'def test_ok():\n    assert True\n',
+        'pom.xml': '<project/>',
+      }
+      const workspace = arm(new MemoryWorkspace(files), {
+        'test_app.py': { content: files['test_app.py'], saved: files['test_app.py'] },
+      })
+      workspace.exec = async () => ({ code: 0, output: 'looping' })
+      await workspaceIo(signal()).exec('pytest', signal())
+      expect(useIde.getState().verification.lastTest).toBeNull()
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('命令成功 · exit 0')
+      expect(useIde.getState().verification.lastCommand?.pytestSources).toEqual({ configAddopts: '--looponfail' })
+
+      await workspaceIo(signal()).exec('pytest -o addopts=-q', signal())
+      expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'pytest -o addopts=-q', code: 0, fresh: true })
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+
+      await workspaceIo(signal()).exec('python -m unittest -f', signal())
+      expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'python -m unittest -f', code: 0 })
+
+      await workspaceIo(signal()).exec('mvn -f pom.xml test', signal())
+      expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'mvn -f pom.xml test', code: 0 })
+
+      process.env.PYTEST_ADDOPTS = '--looponfail'
+      await workspaceIo(signal()).exec('pytest -q', signal())
+      expect(useIde.getState().verification.lastTest?.command).toBe('mvn -f pom.xml test')
+      expect(useIde.getState().verification.lastCommand).toMatchObject({
+        command: 'pytest -q',
+        pytestSources: { envAddopts: '--looponfail', configAddopts: '--looponfail' },
+      })
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+    } finally {
+      if (previous === undefined) delete process.env.PYTEST_ADDOPTS
+      else process.env.PYTEST_ADDOPTS = previous
+    }
+  })
+
   it('clears evidence when the sample project is reset', async () => {
     const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
     workspace.exec = async () => ({ code: 0, output: 'ok' })

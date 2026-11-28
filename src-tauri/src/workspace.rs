@@ -710,6 +710,12 @@ fn combine(mut output: String, err: String) -> String {
     output
 }
 
+/// `PYTEST_ADDOPTS` is inherited by the shell that runs pytest. The webview cannot see it.
+#[tauri::command]
+pub fn pytest_addopts() -> String {
+    std::env::var("PYTEST_ADDOPTS").unwrap_or_default()
+}
+
 /// Windows PowerShell `-Command` keeps only 0 or 1. A native program's code is `$LASTEXITCODE`.
 /// The check is its own statement, so a trailing `#` comment cannot skip it. `exit` in the
 /// command ends the process before this line. A cmdlet that never set `$LASTEXITCODE` leaves
