@@ -45,6 +45,7 @@ import {
   type TurnCheckpoint,
 } from './turn-recovery'
 import { defaultSettings } from './types'
+import { loadPytestLoopSources } from './pytest-sources'
 import {
   buffersAreDirty,
   clearVerification as clearEvidence,
@@ -53,6 +54,7 @@ import {
   noteWorkspaceEdit,
   recordExec,
   type CommandDisposition,
+  type PytestLoopSources,
   type VerificationState,
 } from './verification'
 
@@ -679,7 +681,7 @@ async function finishCommandEvidence(
     recordEvidence(command, { code: 1, output: 'aborted' }, 'aborted', epoch, editEpoch)
     return
   }
-  if (result) recordEvidence(command, result, 'ran', epoch, editEpoch)
+  if (result) recordEvidence(command, result, 'ran', epoch, editEpoch, await pytestSourcesFor(command))
 }
 
 /**
@@ -697,12 +699,22 @@ async function syncCommandDisk(): Promise<void> {
   }
 }
 
+/** Missing config or environment must not drop the command's own evidence. */
+async function pytestSourcesFor(command: string): Promise<PytestLoopSources | undefined> {
+  try {
+    return await loadPytestLoopSources(command, currentWorkspace())
+  } catch {
+    return undefined
+  }
+}
+
 function recordEvidence(
   command: string,
   result: { code: number; output: string },
   disposition: CommandDisposition,
   epoch: number,
   editEpoch: number,
+  pytestSources?: PytestLoopSources,
 ) {
   try {
     const at = Date.now()
@@ -716,6 +728,7 @@ function recordEvidence(
         disposition,
         fresh,
         now: at,
+        ...(pytestSources ? { pytestSources } : {}),
       })
       return verification === state.verification ? {} : { verification }
     })

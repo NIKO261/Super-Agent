@@ -10,10 +10,16 @@
  * Commands run through Windows PowerShell (`powershell.exe -Command`), not bash. A compound
  * statement, a pipeline, or a wrapper can exit 0 while the tests failed, so those strings are
  * not test commands.
+ *
+ * pytest-xdist's loop is not a finished run. `--looponfail` still counts when it arrives
+ * through config `addopts`, `PYTEST_ADDOPTS`, or `--override-ini`, not only as its own flag.
  */
 
 import { clipFailedWithin } from '../ax/text'
 import { formatPathList } from '../agent/unsaved'
+import { pytestArgsLoop, type PytestLoopSources } from './pytest-loop'
+
+export type { PytestLoopSources }
 
 export type CommandDisposition = 'ran' | 'rejected' | 'aborted'
 
@@ -34,6 +40,11 @@ export type CommandEvidence = {
    * run is fresh, or when it was already stale at record time. Paths only, never file contents.
    */
   stalePaths?: readonly string[]
+  /**
+   * `addopts` / `PYTEST_ADDOPTS` that pytest would apply, when the command text
+   * does not show them. Absent means classify from the command alone.
+   */
+  pytestSources?: PytestLoopSources
 }
 
 /** A command that actually ran and was recognizably a test runner. `fresh` is always set. */
@@ -63,6 +74,8 @@ export type ExecEvidenceInput = {
    * unsaved or an edit landed after the process started. Defaults to true.
    */
   fresh?: boolean
+  /** Config and environment addopts for this pytest command. Other runners ignore it. */
+  pytestSources?: PytestLoopSources
 }
 
 export type WorkspaceChange =
@@ -331,29 +344,36 @@ function isPackageManagerTest(manager: string, args: readonly string[]): boolean
  * Only a pytest command uses this, so `python -m unittest -f` (failfast) still finishes.
  * `--looponfail` counts, including `=true`, unless the value is `false`.
  * `-f` is only the exact short flag. A longer name is not this flag.
+ * The same flag inside `addopts`, `PYTEST_ADDOPTS`, or `--override-ini addopts=`
+ * counts too. An override replaces the config value and leaves the environment flags.
  */
-function pytestLoopsOnFail(args: readonly string[]): boolean {
-  for (const word of args) {
-    if (word === '-f') return true
-    const eq = word.indexOf('=')
-    const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
-    if (flag !== '--looponfail') continue
-    const value = eq === -1 ? undefined : word.slice(eq + 1).toLowerCase()
-    if (value !== 'false') return true
-  }
-  return false
+function pytestLoopsOnFail(args: readonly string[], sources?: PytestLoopSources): boolean {
+  return pytestArgsLoop(args, sources)
 }
 
 /** `py -3.12 -m pytest` is the Windows launcher. `py script.py` is not a test run. */
-function isPythonModuleTest(args: readonly string[]): boolean {
+function pythonModuleInvocation(args: readonly string[]): { module: string; rest: readonly string[] } | null {
   let index = 0
   while (index < args.length && /^-\d/.test(args[index]!)) index += 1
-  if (args[index] !== '-m') return false
+  if (args[index] !== '-m') return null
   const module = args[index + 1]?.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
-  if (module !== 'pytest' && module !== 'unittest') return false
+  if (!module) return null
+  return { module, rest: args.slice(index + 2) }
+}
+
+function isPythonModuleTest(args: readonly string[], sources?: PytestLoopSources): boolean {
+  const found = pythonModuleInvocation(args)
+  if (!found) return false
+  if (found.module !== 'pytest' && found.module !== 'unittest') return false
   // unittest `-f` is failfast and still finishes. Only pytest-xdist loops.
-  if (module === 'pytest' && pytestLoopsOnFail(args.slice(index + 2))) return false
+  if (found.module === 'pytest' && pytestLoopsOnFail(found.rest, sources)) return false
   return true
+}
+
+function pythonPytestArgs(args: readonly string[]): readonly string[] | null {
+  const found = pythonModuleInvocation(args)
+  if (!found || found.module !== 'pytest') return null
+  return found.rest
 }
 
 /**
@@ -558,19 +578,35 @@ function indexAfterEnvFlags(args: readonly string[]): number | null {
 }
 
 /** pytest, or `python` / `py -m pytest|unittest`. Other programs, including `test` and `ruff`, are not. */
-function isPytestOrPythonModule(command: string | undefined, rest: readonly string[]): boolean {
+function isPytestOrPythonModule(command: string | undefined, rest: readonly string[], sources?: PytestLoopSources): boolean {
   if (!command) return false
   const name = executable(command)
-  if (name === 'pytest') return !pytestLoopsOnFail(rest)
-  if (name === 'python' || name === 'py') return isPythonModuleTest(rest)
+  if (name === 'pytest') return !pytestLoopsOnFail(rest, sources)
+  if (name === 'python' || name === 'py') return isPythonModuleTest(rest, sources)
   return false
+}
+
+/** Args pytest itself sees when this program is pytest. Unittest and other programs are null. */
+function pytestArgsFromProgram(command: string | undefined, rest: readonly string[]): readonly string[] | null {
+  if (!command) return null
+  const name = executable(command)
+  if (name === 'pytest') return rest
+  if (name === 'python' || name === 'py') return pythonPytestArgs(rest)
+  return null
+}
+
+/** Args after `uv run -m pytest` / `--module=pytest`. Unittest is null. */
+function modulePytestArgs(args: readonly string[], index: number, word: string, moduleName: string): readonly string[] | null {
+  const module = moduleName.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+  if (module !== 'pytest') return null
+  return args.slice(index + (word.includes('=') ? 1 : 2))
 }
 
 /**
  * Words after `run`. For uv, `-m` / `--module` is the program.
  * Poetry and pipenv do not have that form, so a module flag there is not a test.
  */
-function isEnvProgram(args: readonly string[], uvModule: boolean): boolean {
+function isEnvProgram(args: readonly string[], uvModule: boolean, sources?: PytestLoopSources): boolean {
   let index = 0
   while (index < args.length) {
     const word = args[index]!
@@ -584,31 +620,96 @@ function isEnvProgram(args: readonly string[], uvModule: boolean): boolean {
       if (moduleName === null || !uvModule || !isPytestModuleName(moduleName)) return false
       const module = moduleName.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
       if (module !== 'pytest') return true
-      return !pytestLoopsOnFail(args.slice(index + (word.includes('=') ? 1 : 2)))
+      return !pytestLoopsOnFail(modulePytestArgs(args, index, word, moduleName) ?? [], sources)
     }
     if (!word.startsWith('-')) break
     index = advanceEnvFlag(args, index)
   }
-  return isPytestOrPythonModule(args[index], args.slice(index + 1))
+  return isPytestOrPythonModule(args[index], args.slice(index + 1), sources)
+}
+
+function pytestArgsFromEnvProgram(args: readonly string[], uvModule: boolean): readonly string[] | null {
+  let index = 0
+  while (index < args.length) {
+    const word = args[index]!
+    if (word === '--') {
+      index += 1
+      break
+    }
+    const moduleName = uvModuleArgument(word, args[index + 1])
+    if (moduleName !== undefined) {
+      if (moduleName === null || !uvModule || !isPytestModuleName(moduleName)) return null
+      return modulePytestArgs(args, index, word, moduleName)
+    }
+    if (!word.startsWith('-')) break
+    index = advanceEnvFlag(args, index)
+  }
+  return pytestArgsFromProgram(args[index], args.slice(index + 1))
 }
 
 /**
  * `uv run`, `poetry run`, and `pipenv run`.
  * Flags may sit before `run` or between `run` and the program.
  */
-function isEnvRunTest(args: readonly string[], uvModule: boolean): boolean {
+function isEnvRunTest(args: readonly string[], uvModule: boolean, sources?: PytestLoopSources): boolean {
   const runAt = indexAfterEnvFlags(args)
   if (runAt === null || args[runAt]?.toLowerCase() !== 'run') return false
-  return isEnvProgram(args.slice(runAt + 1), uvModule)
+  return isEnvProgram(args.slice(runAt + 1), uvModule, sources)
+}
+
+function pytestArgsFromEnvRun(args: readonly string[], uvModule: boolean): readonly string[] | null {
+  const runAt = indexAfterEnvFlags(args)
+  if (runAt === null || args[runAt]?.toLowerCase() !== 'run') return null
+  return pytestArgsFromEnvProgram(args.slice(runAt + 1), uvModule)
 }
 
 /** `uvx pytest`. Flags that only select the environment may lead. `uvx ruff` does not count. */
-function isUvxPytest(args: readonly string[]): boolean {
+function isUvxPytest(args: readonly string[], sources?: PytestLoopSources): boolean {
   const index = indexAfterEnvFlags(args)
   if (index === null) return false
   const command = args[index]
   if (command === undefined || executable(command) !== 'pytest') return false
-  return !pytestLoopsOnFail(args.slice(index + 1))
+  return !pytestLoopsOnFail(args.slice(index + 1), sources)
+}
+
+function pytestArgsFromUvx(args: readonly string[]): readonly string[] | null {
+  const index = indexAfterEnvFlags(args)
+  if (index === null) return null
+  const command = args[index]
+  if (command === undefined || executable(command) !== 'pytest') return null
+  return args.slice(index + 1)
+}
+
+/**
+ * Arguments pytest itself sees, for a command that invokes pytest.
+ * Null for unittest, other programs, and compound commands.
+ * Kept next to the classifier so `-c` and path args match the run we would record.
+ */
+export function pytestInvocationArgs(command: string): readonly string[] | null {
+  const cleaned = withoutComments(command)
+  if (hasCommandChain(cleaned)) return null
+  const words = tokenize(cleaned)
+  if (words[0] === '&') words.shift()
+  else if (words[0]?.startsWith('&')) words[0] = words[0].slice(1)
+  if (words.length === 0) return null
+  const name = executable(words[0]!)
+  const rest = words.slice(1)
+  switch (name) {
+    case 'pytest':
+      return rest
+    case 'python':
+    case 'py':
+      return pythonPytestArgs(rest)
+    case 'uv':
+      return pytestArgsFromEnvRun(rest, true)
+    case 'uvx':
+      return pytestArgsFromUvx(rest)
+    case 'poetry':
+    case 'pipenv':
+      return pytestArgsFromEnvRun(rest, false)
+    default:
+      return null
+  }
 }
 
 /**
@@ -679,7 +780,7 @@ function isCargoTest(args: readonly string[]): boolean {
  * Only a single recognizable test runner counts. Wrappers (`powershell -Command`, `cmd /c`),
  * bash environment prefixes, pipelines, and statement separators do not.
  */
-export function isTestCommand(command: string): boolean {
+export function isTestCommand(command: string, sources?: PytestLoopSources): boolean {
   const cleaned = withoutComments(command)
   if (hasCommandChain(cleaned)) return false
   const words = tokenize(cleaned)
@@ -703,8 +804,8 @@ export function isTestCommand(command: string): boolean {
     case 'jest':
       return isDirectRunner(name, rest)
     case 'pytest':
-      // One finished run. `-f` / `--looponfail` stays in a loop.
-      return !pytestLoopsOnFail(rest)
+      // One finished run. `-f` / `--looponfail`, including via addopts, stays in a loop.
+      return !pytestLoopsOnFail(rest, sources)
     case 'node':
       // `--test` runs once. `--watch`, `--watch-path`, and `-w` do not finish.
       return rest.includes('--test') && !isWatchMode(rest, { short: true })
@@ -738,16 +839,16 @@ export function isTestCommand(command: string): boolean {
       return isGradleTest(rest)
     case 'python':
     case 'py':
-      return isPythonModuleTest(rest)
+      return isPythonModuleTest(rest, sources)
     case 'uv':
       // `uv run pytest`, `uv run python -m pytest`, and `uv run -m pytest`. Not `uv sync` or `uv run ruff`.
-      return isEnvRunTest(rest, true)
+      return isEnvRunTest(rest, true, sources)
     case 'uvx':
-      return isUvxPytest(rest)
+      return isUvxPytest(rest, sources)
     case 'poetry':
     case 'pipenv':
       // Same runners as `uv run`, without uv's own `-m` / `--module`.
-      return isEnvRunTest(rest, false)
+      return isEnvRunTest(rest, false, sources)
     default:
       return false
   }
@@ -757,9 +858,10 @@ export function verificationVerdict(
   command: string,
   code: number,
   disposition: CommandDisposition = 'ran',
+  sources?: PytestLoopSources,
 ): VerificationVerdict {
   const executed = disposition === 'ran'
-  const isTest = executed && isTestCommand(command)
+  const isTest = executed && isTestCommand(command, sources)
   const executionOk = executed && code === 0
   return {
     isTest,
@@ -791,6 +893,7 @@ export function recordExec(
   const at = evidence.now ?? Date.now()
   const disposition = evidence.disposition ?? 'ran'
   const fresh = evidence.fresh !== false
+  const pytestSources = evidence.pytestSources
   const record: CommandEvidence = {
     command: evidence.command,
     code: evidence.code,
@@ -801,8 +904,9 @@ export function recordExec(
     disposition,
     fresh,
     stalePaths: [],
+    ...(pytestSources ? { pytestSources } : {}),
   }
-  const ranTest = disposition === 'ran' && isTestCommand(evidence.command)
+  const ranTest = disposition === 'ran' && isTestCommand(evidence.command, pytestSources)
   return {
     lastCommand: record,
     lastTest: ranTest ? { ...record, fresh, stalePaths: [] } : state.lastTest,

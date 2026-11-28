@@ -201,6 +201,14 @@ describe('isTestCommand', () => {
       'pytest --ff',
       'pytest --failed-first',
       'pytest --looponfail=false',
+      'pytest -o addopts=--lf',
+      'pytest -o addopts=--ff',
+      'pytest --override-ini addopts=--failed-first',
+      'pytest -o addopts=--looponfail=false',
+      'pytest --override-ini addopts=',
+      'pytest -o addopts=-q',
+      'pytest -o faulthandler_timeout=5',
+      'pytest -o addopts=--tb=short',
       'pytest -n auto',
       'pytest -q tests/',
       'python -m pytest',
@@ -563,6 +571,24 @@ describe('isTestCommand', () => {
       'pytest --co',
       'pytest -f',
       'pytest --looponfail',
+      'pytest -o addopts=--looponfail',
+      'pytest -o addopts=--looponfail=true',
+      'pytest -o=addopts=--looponfail',
+      'pytest -oaddopts=--looponfail',
+      'pytest --override-ini addopts=--looponfail',
+      'pytest --override-ini=addopts=--looponfail',
+      'pytest --override-ini addopts="-q --looponfail"',
+      'pytest -o addopts=-f',
+      'pytest -o addopts=-q -o addopts=--looponfail',
+      'pytest tests -o addopts=--looponfail',
+      'python -m pytest -o addopts=--looponfail',
+      'py -3 -m pytest --override-ini addopts=-f',
+      'uv run pytest -o addopts=--looponfail',
+      'uv run python -m pytest --override-ini=addopts=--looponfail',
+      'uv run -m pytest -o addopts=--looponfail',
+      'uvx pytest -o addopts=--looponfail',
+      'poetry run pytest --override-ini addopts=--looponfail',
+      'pipenv run pytest -o addopts=-f',
       'pytest tests --looponfail',
       'pytest.exe -f',
       'pytest --looponfail=true',
@@ -1023,6 +1049,9 @@ describe('verdicts', () => {
     expect(formatVerificationLabel(after('pytest --ff', 0, '3 passed'))).toBe('测试通过 · exit 0')
     expect(formatVerificationLabel(after('pytest --failed-first', 0, '3 passed'))).toBe('测试通过 · exit 0')
     expect(formatVerificationLabel(after('pytest --looponfail=false', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pytest -o addopts=--lf', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pytest --override-ini addopts=--looponfail=false', 0, '3 passed'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pytest -o addopts=--looponfail -o addopts=-q', 0, '3 passed'))).toBe('测试通过 · exit 0')
     expect(formatVerificationLabel(after('python -m unittest -f', 0, 'OK'))).toBe('测试通过 · exit 0')
     expect(formatVerificationLabel(after('mvn -f pom.xml test', 0, 'BUILD SUCCESS'))).toBe('测试通过 · exit 0')
 
@@ -1030,6 +1059,9 @@ describe('verdicts', () => {
       'pytest -f',
       'pytest --looponfail',
       'pytest tests --looponfail',
+      'pytest -o addopts=--looponfail',
+      'pytest --override-ini=addopts=--looponfail',
+      'pytest -o addopts="-q --looponfail"',
       'pytest.exe -f',
       'pytest --looponfail=true',
       'python -m pytest --looponfail',
@@ -1050,6 +1082,59 @@ describe('verdicts', () => {
       expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
       expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
     }
+  })
+
+  it('does not record a pytest loop that arrives through addopts or PYTEST_ADDOPTS', () => {
+    const loop = { configAddopts: '--looponfail' }
+    const env = { envAddopts: '--looponfail' }
+    const quiet = { configAddopts: '-q' }
+    for (const command of ['pytest', 'pytest tests', 'python -m pytest', 'uv run pytest', 'poetry run pytest', 'uvx pytest']) {
+      const fromConfig = recordExec(emptyVerification(), { command, code: 0, output: '3 passed', pytestSources: loop })
+      expect(fromConfig.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(fromConfig), command).toBe('命令成功 · exit 0')
+      expect(verificationVerdict(command, 0, 'ran', loop).testsPassed, command).toBe(false)
+
+      const fromEnv = recordExec(emptyVerification(), { command, code: 0, output: '3 passed', pytestSources: env })
+      expect(fromEnv.lastTest, command).toBeNull()
+      expect(fromEnv.lastCommand?.pytestSources).toEqual(env)
+    }
+
+    const cleared = recordExec(emptyVerification(), {
+      command: 'pytest -o addopts=-q',
+      code: 0,
+      output: '3 passed',
+      pytestSources: loop,
+    })
+    expect(cleared.lastTest).toMatchObject({ command: 'pytest -o addopts=-q', code: 0, fresh: true })
+    expect(formatVerificationLabel(cleared)).toBe('测试通过 · exit 0')
+
+    const envStillLoops = recordExec(emptyVerification(), {
+      command: 'pytest -o addopts=-q',
+      code: 0,
+      pytestSources: { configAddopts: '-q', envAddopts: '--looponfail' },
+    })
+    expect(envStillLoops.lastTest).toBeNull()
+    expect(formatVerificationLabel(envStillLoops)).toBe('命令成功 · exit 0')
+
+    const envClearsConfig = recordExec(emptyVerification(), {
+      command: 'pytest',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { configAddopts: '--looponfail', envAddopts: '-o addopts=-q' },
+    })
+    expect(envClearsConfig.lastTest).toMatchObject({ command: 'pytest', code: 0 })
+    expect(formatVerificationLabel(envClearsConfig)).toBe('测试通过 · exit 0')
+
+    expect(isTestCommand('pytest', { configAddopts: '--lf' })).toBe(true)
+    expect(isTestCommand('pytest', { configAddopts: '--ff' })).toBe(true)
+    expect(isTestCommand('pytest', { configAddopts: '--looponfail=false' })).toBe(true)
+    expect(isTestCommand('pytest', { envAddopts: '-f' })).toBe(false)
+    expect(isTestCommand('pytest', { configAddopts: '-f' })).toBe(false)
+    expect(isTestCommand('pytest', quiet)).toBe(true)
+    expect(isTestCommand('pytest --lf')).toBe(true)
+    expect(isTestCommand('pytest --lf', loop)).toBe(false)
+    expect(isTestCommand('python -m unittest -f', loop)).toBe(true)
+    expect(isTestCommand('mvn -f pom.xml test', loop)).toBe(true)
   })
 
   it('records rejected and aborted attempts without claiming tests ran', () => {

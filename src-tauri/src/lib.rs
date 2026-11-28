@@ -30,6 +30,7 @@ pub fn run() {
             workspace::workspace_rename,
             workspace::workspace_mkdir,
             workspace::workspace_exec,
+            workspace::pytest_addopts,
             workspace::workspace_exec_cancel,
             workspace::workspace_exec_cancel_all,
             workspace::workspace_prepare_sample,
