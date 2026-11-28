@@ -6,7 +6,15 @@ import {
   pytestArgsLoop,
   type PytestConfigLookup,
 } from './pytest-loop'
-import { pytestInvocationArgs } from './verification'
+import { loadPytestLoopSources } from './pytest-sources'
+import {
+  emptyVerification,
+  formatVerificationLabel,
+  isTestCommand,
+  pytestInvocationArgs,
+  pytestWorkingDirectory,
+  recordExec,
+} from './verification'
 
 function lookup(files: Record<string, string>): PytestConfigLookup {
   const workspace = new MemoryWorkspace(files)
@@ -135,5 +143,182 @@ describe('pytest addopts loop', () => {
     ])
     expect(pytestInvocationArgs('python -m unittest -f')).toBeNull()
     expect(pytestInvocationArgs('mvn -f pom.xml test')).toBeNull()
+    expect(pytestWorkingDirectory('uv run --directory app pytest -c tests/pytest.ini -q')).toBe('app')
+  })
+})
+
+const rootLoops = {
+  'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+  'tests/pytest.ini': '[pytest]\naddopts = -q\n',
+  'tests/test_foo.py': 'def test_foo():\n    assert True\n',
+}
+
+const nestedLoops = {
+  'pytest.ini': '[pytest]\naddopts = -q\n',
+  'tests/pytest.ini': '[pytest]\naddopts = --looponfail\n',
+  'tests/test_foo.py': 'def test_foo():\n    assert True\n',
+  'other/pytest.ini': '[pytest]\naddopts = -q\n',
+  'other/test_foo.py': 'def test_foo():\n    assert True\n',
+}
+
+const appLoops = {
+  'pytest.ini': '[pytest]\naddopts = -q\n',
+  'app/pytest.ini': '[pytest]\naddopts = --looponfail\n',
+  'app/test_app.py': 'def test_ok():\n    assert True\n',
+  'tests/pytest.ini': '[pytest]\naddopts = -q\n',
+  'tests/test_foo.py': 'def test_foo():\n    assert True\n',
+}
+
+const appQuiet = {
+  'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+  'app/pytest.ini': '[pytest]\naddopts = -q\n',
+  'app/test_app.py': 'def test_ok():\n    assert True\n',
+}
+
+type Finished = {
+  test: boolean
+  label: string | null
+  lastTest: { command: string } | null
+}
+
+async function finished(command: string, files: Record<string, string>, env?: string): Promise<Finished> {
+  const previous = process.env.PYTEST_ADDOPTS
+  if (env === undefined) delete process.env.PYTEST_ADDOPTS
+  else process.env.PYTEST_ADDOPTS = env
+  try {
+    const sources = await loadPytestLoopSources(command, new MemoryWorkspace(files))
+    const state = recordExec(emptyVerification(), {
+      command,
+      code: 0,
+      output: '3 passed',
+      ...(sources ? { pytestSources: sources } : {}),
+    })
+    return { test: isTestCommand(command, sources), label: formatVerificationLabel(state), lastTest: state.lastTest }
+  } finally {
+    if (previous === undefined) delete process.env.PYTEST_ADDOPTS
+    else process.env.PYTEST_ADDOPTS = previous
+  }
+}
+
+function expectLoop(result: Finished, command: string) {
+  expect(result.test, command).toBe(false)
+  expect(result.lastTest, command).toBeNull()
+  expect(result.label, command).toBe('命令成功 · exit 0')
+  expect(result.label, command).not.toContain('测试通过')
+}
+
+function expectPassed(result: Finished, command: string) {
+  expect(result.test, command).toBe(true)
+  expect(result.lastTest, command).toMatchObject({ command, code: 0 })
+  expect(result.label, command).toBe('测试通过 · exit 0')
+}
+
+describe('pytest config discovery', () => {
+  it('does not treat a pytest option value as the collection path', async () => {
+    for (const command of [
+      'pytest --rootdir tests',
+      'pytest --rootdir=tests',
+      'pytest --confcutdir tests',
+      'pytest --confcutdir=tests',
+      'pytest --basetemp tests',
+      'pytest --ignore tests',
+      'pytest --rootdir tests --confcutdir other',
+      'python -m pytest --rootdir tests',
+    ]) {
+      expectLoop(await finished(command, rootLoops), command)
+    }
+
+    for (const command of [
+      'pytest tests',
+      'pytest tests/test_foo.py',
+      'pytest --lf tests',
+      'pytest --rootdir . tests',
+      'pytest --confcutdir . tests/test_foo.py',
+      'pytest -o addopts=--lf',
+    ]) {
+      expectPassed(await finished(command, rootLoops), command)
+    }
+
+    for (const command of ['pytest tests', 'pytest tests/test_foo.py', 'pytest --lf tests', 'pytest -k other tests']) {
+      expectLoop(await finished(command, nestedLoops), command)
+    }
+    for (const command of ['pytest --rootdir tests', 'pytest --rootdir=tests', 'pytest --confcutdir tests', 'pytest other']) {
+      expectPassed(await finished(command, nestedLoops), command)
+    }
+
+    expectPassed(await finished('pytest --lf', { 'pytest.ini': '[pytest]\naddopts = -q\n' }), 'pytest --lf')
+    expectLoop(await finished('pytest -o addopts=--looponfail', appLoops), 'pytest -o addopts=--looponfail')
+    expectLoop(await finished('pytest -q', appQuiet), 'pytest -q')
+    expectPassed(await finished('pytest -o addopts=-q', rootLoops), 'pytest -o addopts=-q')
+    expectLoop(await finished('pytest', appLoops, '--looponfail'), 'pytest')
+    expectPassed(await finished('python -m unittest -f', { ...rootLoops, 'pom.xml': '<project/>' }), 'python -m unittest -f')
+    expectPassed(await finished('mvn -f pom.xml test', { ...rootLoops, 'pom.xml': '<project/>' }), 'mvn -f pom.xml test')
+  })
+
+  it('discovers config from the wrapper directory, inside the workspace', async () => {
+    expect(pytestWorkingDirectory('uv run --directory app pytest')).toBe('app')
+    expect(pytestWorkingDirectory('uv run --directory=app pytest')).toBe('app')
+    expect(pytestWorkingDirectory('uv --directory app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('uv run --directory app --directory tests pytest')).toBe('tests')
+    expect(pytestWorkingDirectory('poetry run --directory app pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry run -C app pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -C app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry --directory=app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -P app run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry run --project=app pytest')).toBe('')
+    expect(pytestWorkingDirectory('pipenv run --directory app pytest')).toBe('')
+    expect(pytestWorkingDirectory('uvx --directory app pytest')).toBe('app')
+    expect(pytestWorkingDirectory('uv run -C app pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run --project app pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run --directory ../outside pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run --directory /tmp/app pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run --directory app --directory ../outside pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run pytest --directory app')).toBe('')
+    expect(pytestWorkingDirectory('pytest --rootdir tests')).toBe('')
+
+    for (const command of [
+      'uv run --directory app pytest',
+      'uv run --directory=app pytest',
+      'uv --directory app run pytest',
+      'uv run --directory app python -m pytest',
+      'uvx --directory app pytest',
+      'poetry run --directory app pytest',
+      'poetry run -C app pytest',
+      'poetry -C app run pytest',
+      'poetry --directory=app run pytest',
+      'uv run --directory app pytest tests',
+    ]) {
+      expectLoop(await finished(command, appLoops), command)
+    }
+
+    for (const command of [
+      'uv run -C app pytest',
+      'uv run --project app pytest',
+      'uv run --directory ../outside pytest',
+      'uv run --directory /tmp/app pytest',
+      'uv run pytest --directory app tests',
+      'poetry -P app run pytest',
+      'poetry run --project app pytest',
+      'poetry run --project=app pytest',
+      'pipenv run --directory app pytest',
+    ]) {
+      expectPassed(await finished(command, appLoops), command)
+    }
+
+    expectPassed(await finished('uv run --directory app pytest', appQuiet), 'uv run --directory app pytest')
+    expectPassed(await finished('poetry run -C app pytest', appQuiet), 'poetry run -C app pytest')
+    expectLoop(await finished('poetry run --project app pytest', appQuiet), 'poetry run --project app pytest')
+    expectLoop(await finished('poetry -P app run pytest', appQuiet), 'poetry -P app run pytest')
+    expectLoop(await finished('uv run --directory app pytest', {
+      'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+      'app/test_app.py': 'def test_ok():\n    assert True\n',
+    }), 'uv run --directory app pytest')
+    expectPassed(await finished('uv run --directory app pytest tests/test_foo.py', {
+      'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+      'app/pytest.ini': '[pytest]\naddopts = --looponfail\n',
+      'app/tests/pytest.ini': '[pytest]\naddopts = -q\n',
+      'app/tests/test_foo.py': 'def test_foo():\n    assert True\n',
+    }), 'uv run --directory app pytest tests/test_foo.py')
+    expectLoop(await finished('uv run --directory app pytest -c pytest.ini', appLoops), 'uv run --directory app pytest -c pytest.ini')
   })
 })

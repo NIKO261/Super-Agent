@@ -17,6 +17,7 @@
 
 import { clipFailedWithin } from '../ax/text'
 import { formatPathList } from '../agent/unsaved'
+import { normalizePath } from '../lib/paths'
 import { pytestArgsLoop, type PytestLoopSources } from './pytest-loop'
 
 export type { PytestLoopSources }
@@ -680,18 +681,26 @@ function pytestArgsFromUvx(args: readonly string[]): readonly string[] | null {
   return args.slice(index + 1)
 }
 
-/**
- * Arguments pytest itself sees, for a command that invokes pytest.
- * Null for unittest, other programs, and compound commands.
- * Kept next to the classifier so `-c` and path args match the run we would record.
- */
-export function pytestInvocationArgs(command: string): readonly string[] | null {
+/** One command's words, after comments and a leading call operator. Null when the line is a chain. */
+function commandWords(command: string): string[] | null {
   const cleaned = withoutComments(command)
   if (hasCommandChain(cleaned)) return null
   const words = tokenize(cleaned)
   if (words[0] === '&') words.shift()
   else if (words[0]?.startsWith('&')) words[0] = words[0].slice(1)
   if (words.length === 0) return null
+  return words
+}
+
+/**
+ * Arguments pytest itself sees, for a command that invokes pytest.
+ * Null for unittest, other programs, and compound commands.
+ * Kept next to the classifier so `-c` and path args match the run we would record.
+ * The directory those args are relative to is `pytestWorkingDirectory`.
+ */
+export function pytestInvocationArgs(command: string): readonly string[] | null {
+  const words = commandWords(command)
+  if (!words) return null
   const name = executable(words[0]!)
   const rest = words.slice(1)
   switch (name) {
@@ -710,6 +719,99 @@ export function pytestInvocationArgs(command: string): readonly string[] | null 
     default:
       return null
   }
+}
+
+/**
+ * Workspace-relative directory a wrapper applies before pytest runs.
+ * Empty means the workspace root: there is no such wrapper, or the directory is
+ * outside the workspace and is ignored.
+ * uv and uvx: `--directory` only. uv's `-C` is `--config-setting`, and `--project`
+ * does not change the child cwd.
+ * Poetry: `-C` and `--directory` are the working directory. `--project` and `-P`
+ * choose Poetry's project root and leave the child cwd where it was.
+ * pipenv has no directory flag. Flags after the program name belong to pytest.
+ */
+export function pytestWorkingDirectory(command: string): string {
+  const words = commandWords(command)
+  if (!words) return ''
+  const name = executable(words[0]!)
+  const rest = words.slice(1)
+  switch (name) {
+    case 'uv':
+      return directoryAfterRun(rest, 'uv')
+    case 'uvx':
+      return scanEnvDirectory(rest, 'uv').cwd
+    case 'poetry':
+      return directoryAfterRun(rest, 'poetry')
+    case 'pipenv':
+      return directoryAfterRun(rest, 'pipenv')
+    default:
+      return ''
+  }
+}
+
+/** A directory token inside the workspace. Null when it is absolute, a flag, or escapes. */
+function wrapperDir(token: string): string | null {
+  if (!token || token.startsWith('-')) return null
+  const slash = token.replaceAll('\\', '/')
+  if (slash.startsWith('/') || /^[A-Za-z]:/.test(slash)) return null
+  try {
+    return normalizePath(slash)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The next word is a wrapper directory, or undefined when this flag is not one.
+ * uv: `--directory`. Poetry: `-C` and `--directory`. Not Poetry's `--project` / `-P`.
+ */
+function wrapperDirectoryValue(
+  tool: 'uv' | 'poetry' | 'pipenv',
+  word: string,
+  next: string | undefined,
+): { value: string; consume: boolean } | undefined {
+  const eq = word.indexOf('=')
+  const flag = eq === -1 ? word : word.slice(0, eq)
+  const long = flag.toLowerCase()
+  const isDir = (tool !== 'pipenv' && long === '--directory') || (tool === 'poetry' && flag === '-C')
+  if (!isDir) return undefined
+  if (eq !== -1) return { value: word.slice(eq + 1), consume: false }
+  if (next === undefined) return { value: '', consume: false }
+  return { value: next, consume: true }
+}
+
+/**
+ * Last wrapper directory before the program. The last flag wins.
+ * A value outside the workspace clears the directory back to the workspace root.
+ */
+function scanEnvDirectory(
+  args: readonly string[],
+  tool: 'uv' | 'poetry' | 'pipenv',
+  inherited = '',
+): { cwd: string; index: number } {
+  let cwd = inherited
+  let index = 0
+  while (index < args.length) {
+    const word = args[index]!
+    if (word === '--') return { cwd, index: index + 1 }
+    const dir = wrapperDirectoryValue(tool, word, args[index + 1])
+    if (dir) {
+      cwd = wrapperDir(dir.value) ?? ''
+      index += dir.consume ? 2 : 1
+      continue
+    }
+    if (uvModuleArgument(word, args[index + 1]) !== undefined) return { cwd, index }
+    if (!word.startsWith('-')) return { cwd, index }
+    index = advanceEnvFlag(args, index)
+  }
+  return { cwd, index }
+}
+
+function directoryAfterRun(args: readonly string[], tool: 'uv' | 'poetry' | 'pipenv'): string {
+  const before = scanEnvDirectory(args, tool)
+  if (args[before.index]?.toLowerCase() !== 'run') return ''
+  return scanEnvDirectory(args.slice(before.index + 1), tool, before.cwd).cwd
 }
 
 /**

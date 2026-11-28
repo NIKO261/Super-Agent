@@ -10,7 +10,7 @@
  * one-shot pytest filter, and `python -m unittest -f` is failfast.
  */
 
-import { normalizePath, parentPath } from '../lib/paths'
+import { joinPath, parentPath } from '../lib/paths'
 
 export type PytestLoopSources = {
   /** `PYTEST_ADDOPTS`, exactly as pytest will shell-split it. Empty means unset. */
@@ -397,14 +397,92 @@ function matchExplicitToml(text: string): PytestConfigMatch {
   return { matches: true }
 }
 
-function workspacePath(token: string): string | null {
+function workspacePath(token: string, cwd = ''): string | null {
   const file = token.split('::')[0] ?? ''
   if (!file || file.startsWith('-')) return null
   try {
-    return normalizePath(file)
+    return joinPath(cwd, file)
   } catch {
     return null
   }
+}
+
+/**
+ * Pytest options that take the next argv word.
+ * `get_dirs_from_args` only sees positionals, after argparse has consumed these.
+ * `--flag=value` keeps the value on the flag. `-W` stays uppercase; long names do not.
+ * `--lf` and `-f` are absent on purpose: the following word is still a collection path.
+ */
+const PYTEST_FLAGS_WITH_VALUE = new Set([
+  '-c',
+  '-k',
+  '-m',
+  '-n',
+  '-o',
+  '-p',
+  '-r',
+  '-W',
+  '--assert',
+  '--basetemp',
+  '--capture',
+  '--code-highlight',
+  '--color',
+  '--config-file',
+  '--confcutdir',
+  '--deselect',
+  '--dist',
+  '--doctest-glob',
+  '--doctest-report',
+  '--durations',
+  '--durations-min',
+  '--ignore',
+  '--ignore-glob',
+  '--import-mode',
+  '--junit-prefix',
+  '--junit-xml',
+  '--junitprefix',
+  '--junitxml',
+  '--last-failed-no-failures',
+  '--lfnf',
+  '--log-auto-indent',
+  '--log-cli-date-format',
+  '--log-cli-format',
+  '--log-cli-level',
+  '--log-date-format',
+  '--log-disable',
+  '--log-file',
+  '--log-file-date-format',
+  '--log-file-format',
+  '--log-file-level',
+  '--log-file-mode',
+  '--log-format',
+  '--log-level',
+  '--max-warnings',
+  '--max-worker-restart',
+  '--maxfail',
+  '--numprocesses',
+  '--override-ini',
+  '--pastebin',
+  '--pdbcls',
+  '--pythonwarnings',
+  '--report-chars',
+  '--rootdir',
+  '--rsyncdir',
+  '--rsyncignore',
+  '--show-capture',
+  '--tb',
+  '--tx',
+  '--verbosity',
+])
+
+/** A value-taking pytest option. Undefined when this word is not one of those flags. */
+function pytestOptionValue(word: string): { consumeNext: boolean } | undefined {
+  if (!word.startsWith('-') || word === '-' || word === '--') return undefined
+  const eq = word.indexOf('=')
+  const raw = eq === -1 ? word : word.slice(0, eq)
+  const flag = raw.startsWith('--') ? raw.toLowerCase() : raw
+  if (!PYTEST_FLAGS_WITH_VALUE.has(flag)) return undefined
+  return { consumeNext: eq === -1 }
 }
 
 /** Last `-c` / `--config-file` on the pytest argv. Undefined when the command does not set one. */
@@ -435,15 +513,34 @@ async function pathKind(lookup: PytestConfigLookup, path: string): Promise<'file
   return 'missing'
 }
 
-async function argDirs(args: readonly string[], lookup: PytestConfigLookup): Promise<string[]> {
+async function pushArgDir(dirs: string[], lookup: PytestConfigLookup, token: string, cwd: string): Promise<void> {
+  const path = workspacePath(token, cwd)
+  if (path === null) return
+  const kind = await pathKind(lookup, path)
+  if (kind === 'missing') return
+  dirs.push(kind === 'file' ? parentPath(path) : path)
+}
+
+/**
+ * Directories of the collection paths pytest would use to find a config file.
+ * Values of options such as `--rootdir tests` are not paths. `--` ends options.
+ * Paths are resolved from `cwd` and anything that escapes the workspace is dropped.
+ */
+async function argDirs(args: readonly string[], lookup: PytestConfigLookup, cwd: string): Promise<string[]> {
   const dirs: string[] = []
-  for (const arg of args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!
+    if (arg === '--') {
+      for (const rest of args.slice(index + 1)) await pushArgDir(dirs, lookup, rest, cwd)
+      break
+    }
+    const option = pytestOptionValue(arg)
+    if (option) {
+      if (option.consumeNext) index += 1
+      continue
+    }
     if (arg.startsWith('-')) continue
-    const path = workspacePath(arg)
-    if (path === null) continue
-    const kind = await pathKind(lookup, path)
-    if (kind === 'missing') continue
-    dirs.push(kind === 'file' ? parentPath(path) : path)
+    await pushArgDir(dirs, lookup, arg, cwd)
   }
   return dirs
 }
@@ -512,21 +609,28 @@ async function hasSetupPy(start: string, lookup: PytestConfigLookup): Promise<bo
 
 /**
  * `addopts` from the config file pytest would load for this argv.
- * The search stays inside the workspace. Undefined means no addopts applies
- * (no file, a file with no addopts, or `-c` pointing at something else).
+ * Collection paths and `-c` are resolved from `cwd` (a wrapper directory, or the
+ * workspace root). With no collection path, search starts at that directory and
+ * walks up. The search stays inside the workspace. Undefined means no addopts
+ * applies (no file, a file with no addopts, or `-c` pointing at something else).
  */
-export async function discoverPytestConfigAddopts(args: readonly string[], lookup: PytestConfigLookup): Promise<string | undefined> {
+export async function discoverPytestConfigAddopts(
+  args: readonly string[],
+  lookup: PytestConfigLookup,
+  cwd = '',
+): Promise<string | undefined> {
+  const start = cwd && (await pathKind(lookup, cwd)) === 'dir' ? cwd : ''
   const explicit = configFileArg(args)
   if (explicit !== undefined) {
-    const path = workspacePath(explicit)
+    const path = workspacePath(explicit, start)
     if (path === null) return undefined
     const text = await lookup.read(path)
     if (text === undefined) return undefined
     const matched = matchExplicitConfig(path, text)
     return matched.matches ? matched.addopts : undefined
   }
-  const dirs = await argDirs(args, lookup)
-  const ancestor = commonAncestor(dirs)
+  const dirs = await argDirs(args, lookup, start)
+  const ancestor = dirs.length === 0 ? start : commonAncestor(dirs)
   const found = await locate([ancestor], lookup)
   if (found) return found.addopts
   if (await hasSetupPy(ancestor, lookup)) return undefined
