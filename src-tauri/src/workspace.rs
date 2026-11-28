@@ -602,16 +602,31 @@ pub fn workspace_exec_cancel_all() {
     cancel_all_execs();
 }
 
+/// Wall-clock safety cap for `workspace_exec` (agent ps / desktop exec, not the PTY).
+/// Stop aborts a command the user does not want. This only ends a process that never
+/// exits. There is no idle timeout: `cargo test` and Maven can be silent for well over
+/// 20 seconds while compiling.
+const EXEC_SAFETY_CAP: Duration = Duration::from_secs(10 * 60);
+
 #[cfg(test)]
 fn run_exec(cwd: &str, command: &str) -> Result<ExecOut, String> {
+    run_exec_within(cwd, command, EXEC_SAFETY_CAP)
+}
+
+#[cfg(test)]
+fn run_exec_within(cwd: &str, command: &str, limit: Duration) -> Result<ExecOut, String> {
     let job = ExecJob {
         cancel: AtomicBool::new(false),
         pid: AtomicU32::new(0),
     };
-    run_exec_job(cwd, command, &job)
+    run_exec_job_within(cwd, command, &job, limit)
 }
 
 fn run_exec_job(cwd: &str, command: &str, job: &ExecJob) -> Result<ExecOut, String> {
+    run_exec_job_within(cwd, command, job, EXEC_SAFETY_CAP)
+}
+
+fn run_exec_job_within(cwd: &str, command: &str, job: &ExecJob, limit: Duration) -> Result<ExecOut, String> {
     let cwd = PathBuf::from(cwd);
     if !cwd.is_dir() {
         return Err("not a directory".into());
@@ -641,7 +656,8 @@ fn run_exec_job(cwd: &str, command: &str, job: &ExecJob) -> Result<ExecOut, Stri
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(20) {
+        // Stop is checked above. This cap is only for a process that never exits.
+        if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
             let output = combine(
@@ -745,8 +761,8 @@ fn shell(cwd: &Path, command: &str) -> Command {
     cmd
 }
 
-/// Keep reading after the cap so a chatty command can exit. Stopping early fills the pipe and the
-/// process blocks until the 20s timeout, which used to throw away the output we already had.
+/// Keep reading after the byte cap so a chatty command can exit. Stopping early fills the pipe
+/// and the process blocks until the safety cap, which used to throw away the output we already had.
 fn read_capped(reader: &mut dyn Read, max: usize) -> String {
     let mut buffer = [0u8; 8192];
     let mut out = Vec::new();
@@ -1162,7 +1178,8 @@ fn clip_match_line(line: &str, column: usize, length: usize) -> (String, u32, bo
 mod tests {
     use super::{
         cancel_all_execs, cancel_exec, case_only_change, explorer_command_line, locate_workspace, normalize_rel,
-        powershell_command, prepare_reveal, register_exec, rename_case_only, run_exec, run_exec_job, shell,
+        powershell_command, prepare_reveal, register_exec, rename_case_only, run_exec, run_exec_job,
+        run_exec_within, shell, EXEC_SAFETY_CAP,
         strip_verbatim, unregister_exec,
         workspace_create_file, workspace_create_project, workspace_exists, workspace_list, workspace_locate,
         workspace_mkdir, workspace_read, workspace_rename, workspace_reveal, workspace_write,
@@ -1309,12 +1326,102 @@ mod tests {
         } else {
             "dd if=/dev/zero bs=200000 count=1 status=none | tr '\\0' a"
         };
+        // A short injected cap: if the pipe is not drained, the writer blocks and this fails
+        // here instead of waiting out EXEC_SAFETY_CAP.
+        let limit = Duration::from_secs(8);
         let started = Instant::now();
-        let result = run_exec(&std::env::temp_dir().to_string_lossy(), command).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(15), "output should be drained, not blocked until timeout");
+        let result = run_exec_within(&std::env::temp_dir().to_string_lossy(), command, limit).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "output should be drained, not blocked until the safety cap"
+        );
         assert_eq!(result.code, 0);
         assert!(result.output.contains('a'));
         assert!(result.output.contains("# +"));
+    }
+
+    #[test]
+    fn exec_safety_cap_outlasts_a_real_test_run() {
+        assert_eq!(EXEC_SAFETY_CAP, Duration::from_secs(10 * 60));
+        assert!(EXEC_SAFETY_CAP > Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_finished_command_returns_its_exit_code_under_the_production_cap() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let command = if cfg!(windows) { "Write-Output 'hi'" } else { "echo hi" };
+        let started = Instant::now();
+        let result = run_exec(&cwd, command).unwrap();
+        assert_eq!(result.code, 0, "{}", result.output);
+        assert!(result.output.contains("hi"), "{}", result.output);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    fn finishes_after(wait: &str, marker: &str) -> String {
+        if cfg!(windows) {
+            format!("Start-Sleep -Milliseconds {wait}; Write-Output '{marker}'")
+        } else {
+            format!("sleep {wait}; echo {marker}")
+        }
+    }
+
+    fn hangs() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 120"
+        } else {
+            // Replace the shell so kill closes the pipes. A leftover grandchild would hold them open.
+            "exec sleep 120"
+        }
+    }
+
+    fn hangs_after(marker: &str) -> String {
+        if cfg!(windows) {
+            format!("Write-Output '{marker}'; Start-Sleep -Seconds 120")
+        } else {
+            format!("echo {marker}; exec sleep 120")
+        }
+    }
+
+    #[test]
+    fn a_command_that_finishes_before_the_cap_returns_its_exit_code() {
+        // The old hard kill was 20s. The limit is injected so CI does not wait that long:
+        // the same check (`elapsed > limit`) is what production runs with EXEC_SAFETY_CAP.
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let limit = Duration::from_secs(8);
+        let wait = if cfg!(windows) { "500" } else { "0.5" };
+        let started = Instant::now();
+        let result = run_exec_within(&cwd, &finishes_after(wait, "built-ok"), limit).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(result.code, 0, "{}", result.output);
+        assert!(result.output.contains("built-ok"), "{}", result.output);
+        assert!(!result.output.contains("timeout"), "{}", result.output);
+        assert!(elapsed > Duration::from_millis(400), "returned without waiting: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "should finish before the cap, took {elapsed:?}");
+    }
+
+    #[test]
+    fn a_hung_command_returns_timeout_at_the_safety_cap() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let limit = Duration::from_millis(500);
+        let started = Instant::now();
+        let error = run_exec_within(&cwd, hangs(), limit).expect_err("a hang should time out");
+        let elapsed = started.elapsed();
+        assert_eq!(error, "timeout");
+        assert!(elapsed >= limit, "returned before the cap: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "cap took {elapsed:?}: {error}");
+    }
+
+    #[test]
+    fn a_hung_command_keeps_output_captured_before_the_cap() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let limit = Duration::from_millis(800);
+        let started = Instant::now();
+        let error = run_exec_within(&cwd, &hangs_after("partial"), limit).expect_err("a hang should time out");
+        let elapsed = started.elapsed();
+        assert!(error.starts_with("timeout\n"), "{error}");
+        assert!(error.contains("partial"), "{error}");
+        assert!(!error.contains("aborted"), "{error}");
+        assert!(elapsed < Duration::from_secs(4), "cap took {elapsed:?}: {error}");
     }
 
     #[test]

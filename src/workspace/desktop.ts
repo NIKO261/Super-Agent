@@ -123,7 +123,7 @@ export type ExecTransport = {
 
 /**
  * Tauri commands cannot see an AbortSignal. The id lets abort kill that one child
- * instead of waiting out the 20s timeout.
+ * instead of waiting out the exec safety cap.
  */
 export async function cancellableExec(command: string, signal: AbortSignal, transport: ExecTransport): Promise<ExecResult> {
   if (signal.aborted) return { code: 1, output: 'aborted' }
