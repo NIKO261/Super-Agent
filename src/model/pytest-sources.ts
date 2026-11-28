@@ -1,7 +1,7 @@
 import { isDesktop } from '../workspace/desktop'
 import type { Workspace } from '../workspace/types'
 import { discoverPytestConfigAddopts, type PytestConfigLookup } from './pytest-loop'
-import { pytestInvocationArgs, type PytestLoopSources } from './verification'
+import { pytestInvocationArgs, pytestWorkingDirectory, type PytestLoopSources } from './verification'
 
 /**
  * addopts pytest would actually use for this command.
@@ -13,7 +13,11 @@ export async function loadPytestLoopSources(command: string, workspace: Workspac
   const args = pytestInvocationArgs(command)
   if (args === null) return undefined
   const envAddopts = await readEnvAddopts()
-  const configAddopts = await discoverPytestConfigAddopts(args, workspaceLookup(workspace)).catch(() => undefined)
+  const configAddopts = await discoverPytestConfigAddopts(
+    args,
+    workspaceLookup(workspace),
+    pytestWorkingDirectory(command),
+  ).catch(() => undefined)
   if (!envAddopts && configAddopts === undefined) return undefined
   const sources: PytestLoopSources = {}
   if (envAddopts) sources.envAddopts = envAddopts

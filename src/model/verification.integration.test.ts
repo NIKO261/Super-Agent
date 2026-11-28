@@ -362,6 +362,58 @@ describe('command evidence through the workspace hook', () => {
     }
   })
 
+  it('does not record a stopped loop when config discovery follows pytest itself', async () => {
+    const previous = process.env.PYTEST_ADDOPTS
+    delete process.env.PYTEST_ADDOPTS
+    try {
+      const rootLoop = {
+        'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+        'tests/pytest.ini': '[pytest]\naddopts = -q\n',
+        'tests/test_foo.py': 'def test_foo():\n    assert True\n',
+      }
+      const workspace = arm(new MemoryWorkspace(rootLoop), {
+        'tests/test_foo.py': { content: rootLoop['tests/test_foo.py'], saved: rootLoop['tests/test_foo.py'] },
+      })
+      workspace.exec = async () => ({ code: 0, output: '3 passed' })
+      await workspaceIo(signal()).exec('pytest --rootdir tests', signal())
+      expect(useIde.getState().verification.lastTest).toBeNull()
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('命令成功 · exit 0')
+
+      await workspaceIo(signal()).exec('pytest tests/test_foo.py', signal())
+      expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'pytest tests/test_foo.py', code: 0 })
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+
+      const appLoop = {
+        'pytest.ini': '[pytest]\naddopts = -q\n',
+        'app/pytest.ini': '[pytest]\naddopts = --looponfail\n',
+        'app/test_app.py': 'def test_ok():\n    assert True\n',
+      }
+      const nested = arm(new MemoryWorkspace(appLoop), {
+        'app/test_app.py': { content: appLoop['app/test_app.py'], saved: appLoop['app/test_app.py'] },
+      })
+      nested.exec = async () => ({ code: 0, output: '3 passed' })
+      await workspaceIo(signal()).exec('uv run --directory app pytest', signal())
+      expect(useIde.getState().verification.lastTest).toBeNull()
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('命令成功 · exit 0')
+
+      const appQuiet = {
+        'pytest.ini': '[pytest]\naddopts = --looponfail\n',
+        'app/pytest.ini': '[pytest]\naddopts = -q\n',
+        'app/test_app.py': 'def test_ok():\n    assert True\n',
+      }
+      const quiet = arm(new MemoryWorkspace(appQuiet), {
+        'app/test_app.py': { content: appQuiet['app/test_app.py'], saved: appQuiet['app/test_app.py'] },
+      })
+      quiet.exec = async () => ({ code: 0, output: '3 passed' })
+      await workspaceIo(signal()).exec('uv run --directory app pytest', signal())
+      expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'uv run --directory app pytest', code: 0 })
+      expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+    } finally {
+      if (previous === undefined) delete process.env.PYTEST_ADDOPTS
+      else process.env.PYTEST_ADDOPTS = previous
+    }
+  })
+
   it('clears evidence when the sample project is reset', async () => {
     const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
     workspace.exec = async () => ({ code: 0, output: 'ok' })
