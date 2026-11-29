@@ -1354,7 +1354,10 @@ mod tests {
         let result = run_exec(&cwd, command).unwrap();
         assert_eq!(result.code, 0, "{}", result.output);
         assert!(result.output.contains("hi"), "{}", result.output);
-        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // The production cap is 10 minutes. This only checks that a finished command
+        // returns instead of waiting that out. A busy CI runner can spend several
+        // seconds just starting the shell.
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     }
 
     fn finishes_after(wait: &str, marker: &str) -> String {

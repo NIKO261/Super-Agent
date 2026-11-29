@@ -1,8 +1,8 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import type { VerificationState } from '../model/verification'
 import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget } from './budget'
-import { chat, type OaiMessage, type OaiToolCall, type Settings } from './openai'
-import { fittedPayload, pendingTranscript } from './preview'
+import { chat, isContextOverflowError, type AssistantDraft, type OaiMessage, type OaiToolCall, type Settings } from './openai'
+import { fittedPayload, overflowPayloadFit, pendingTranscript, type PayloadFit } from './preview'
 import { wantsFrontend, type PromptMode } from './prompt'
 import { MAX_ROUNDS } from './rounds'
 import { estimateMessages, estimateText, type TokenUsage } from './usage'
@@ -33,7 +33,11 @@ export type TurnResult = {
   content: string
   tools: ToolView[]
   edits: EditRecord[]
-  /** Chat completions attempted in this turn, including one that failed. */
+  /**
+   * Chat completions counted for this turn, including one that failed.
+   * A context-overflow rejection that is sent again on a tighter fit shares
+   * this count with that retry.
+   */
   requestsSent: number
   /** Set when the turn ended early. Edits already written are still listed above so they can be undone. */
   error?: unknown
@@ -88,7 +92,8 @@ export async function runTurn(options: {
  * Send the next completion for a turn that already failed.
  * `transcript` already has the user message and any tool calls that finished.
  * Nothing here appends a user message, and tools passed in are not run again.
- * `requestsSent` counts attempts already made in this user turn, including the failed one.
+ * `requestsSent` counts attempts already made in this user turn, including a failed one.
+ * A context-overflow rejection that is refit once does not add a second count.
  */
 export async function resumeTurn(options: {
   settings: Settings
@@ -128,14 +133,22 @@ export async function resumeTurn(options: {
   try {
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
       if (options.signal.aborted) return result({ stopped: 'aborted' })
-      const verification = verificationForRequest(options.verification, options.currentVerification)
-      const unsavedPaths = pathsForRequest(unsavedSnapshot, options.currentUnsavedPaths)
-      const payload = fittedPayload(transcript, options.mode, options.settings.contextWindow, verification, {
-        maxRequests: options.settings.maxRequests,
-        maxSessionTokens: options.settings.maxSessionTokens,
-        requestsSent,
-        sessionTokens,
-      }, { round, maxRounds: MAX_ROUNDS }, unsavedPaths)
+      const payloadFor = (fit?: PayloadFit | null) => fittedPayload(
+        transcript,
+        options.mode,
+        options.settings.contextWindow,
+        verificationForRequest(options.verification, options.currentVerification),
+        {
+          maxRequests: options.settings.maxRequests,
+          maxSessionTokens: options.settings.maxSessionTokens,
+          requestsSent,
+          sessionTokens,
+        },
+        { round, maxRounds: MAX_ROUNDS },
+        pathsForRequest(unsavedSnapshot, options.currentUnsavedPaths),
+        fit,
+      )
+      const payload = payloadFor()
       const decision = checkBudget({
         maxRequests: options.settings.maxRequests,
         maxSessionTokens: options.settings.maxSessionTokens,
@@ -151,15 +164,36 @@ export async function resumeTurn(options: {
         options.onUpdate({ content, tools: tools.slice() })
         return result({ stopped: 'budget' })
       }
-      const started = performance.now()
-      // Count the attempt before it returns so a failed call still uses up the turn's allowance.
-      requestsSent += 1
-      const draft = await chat(options.settings, payload, options.signal, (text) => {
+      let mark = performance.now()
+      let streamedThisRequest = false
+      const onDelta = (text: string) => {
+        streamedThisRequest = true
         content = text
-        const seconds = (performance.now() - started) / 1000
+        const seconds = (performance.now() - mark) / 1000
         const liveRate = seconds > 0.2 ? estimateText(text) / seconds : 0
         options.onUpdate({ content, tools: tools.slice(), liveRate })
-      })
+      }
+      // A failed call still uses up the turn's allowance. The overflow rejection
+      // does not: the tighter retry below occupies this same slot.
+      let draft: AssistantDraft
+      try {
+        try {
+          draft = await chat(options.settings, payload, options.signal, onDelta)
+        } catch (error) {
+          if (streamedThisRequest || !isContextOverflowError(error)) throw error
+          if (error.usage) {
+            sessionTokens += error.usage.promptTokens + error.usage.completionTokens
+            const seconds = Math.max((performance.now() - mark) / 1000, 0.05)
+            options.onUpdate({ content, tools: tools.slice(), settled: { usage: error.usage, seconds } })
+          }
+          mark = performance.now()
+          draft = await chat(options.settings, payloadFor(overflowPayloadFit(options.settings.contextWindow)), options.signal, onDelta)
+        }
+      } catch (error) {
+        requestsSent += 1
+        throw error
+      }
+      requestsSent += 1
       content = draft.content
       sessionTokens += draft.usage.promptTokens + draft.usage.completionTokens
       options.onUpdate({ content, tools: tools.slice(), settled: { usage: draft.usage, seconds: draft.seconds } })

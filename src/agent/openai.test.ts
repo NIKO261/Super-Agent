@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sse, streamResponse, textChunks } from '../test/helpers'
-import { applyToolDelta, chat, listModels, ModelError, retryPolicy, rewrite, stripThink, type OaiToolCall, type Settings } from './openai'
+import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, retryPolicy, rewrite, stripThink, type OaiToolCall, type Settings } from './openai'
 import { readModels, suggestContext } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'm', apiKey: 'k' }
@@ -112,6 +112,57 @@ describe('errors and retries', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  it('retries a 500 that mentions context length with the same messages', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'context length exceeded upstream' } }), { status: 500 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('ok')))
+    vi.stubGlobal('fetch', fetchMock)
+    expect((await chat(settings, [{ role: 'user', content: 'hi' }], signal(), () => undefined)).content).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const first = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: unknown[] }
+    const second = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { messages: unknown[] }
+    expect(second.messages).toEqual(first.messages)
+  })
+
+  it('does not resend the same messages when a 400 is a context overflow', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: {
+        message: "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+        code: 'context_length_exceeded',
+      },
+      usage: { prompt_tokens: 9000, completion_tokens: 0 },
+    }), { status: 400 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await chat(settings, [{ role: 'user', content: 'hi' }], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(error)).toBe(true)
+    expect(error.status).toBe(400)
+    expect(error.usage).toMatchObject({ promptTokens: 9000, completionTokens: 0, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats HTTP 413 as context overflow without a second same-payload try', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('Payload Too Large', { status: 413 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await chat(settings, [], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(error)).toBe(true)
+    expect(error.status).toBe(413)
+    expect(error.usage).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not fall back to a plain request when the stream opens with a context overflow', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(streamResponse([
+      sse({ error: { message: 'exceeds the context window' }, usage: { prompt_tokens: 50, completion_tokens: 1 } }),
+    ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await chat(settings, [], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(error)).toBe(true)
+    expect(error.status).toBeUndefined()
+    expect(error.usage).toMatchObject({ promptTokens: 50, completionTokens: 1 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('does not retry once the caller aborted', async () => {
     const controller = new AbortController()
     const fetchMock = vi.fn().mockImplementation(async () => {
@@ -122,6 +173,55 @@ describe('errors and retries', () => {
     const error = await chat(settings, [], controller.signal, () => undefined).catch((caught: unknown) => caught)
     expect((error as Error).name).toBe('AbortError')
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('isContextOverflowError', () => {
+  const matching = [
+    "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+    'context_length_exceeded (HTTP 400)',
+    'Context window is full',
+    'too many tokens in the prompt',
+    'maximum context length exceeded',
+    'the prompt is too long',
+    'prompt too long for this model',
+    'the request exceeds the context',
+    "exceeds the model's context length",
+    'token limit reached',
+    'max_tokens is larger than the model allows',
+    'you requested too many tokens',
+    'the request exceeds the available context size',
+  ]
+
+  it('matches overflow wording on 400 and on a stream error with no status', () => {
+    for (const message of matching) {
+      expect(isContextOverflowError(new ModelError(message, 400)), message).toBe(true)
+      expect(isContextOverflowError(new ModelError(message)), message).toBe(true)
+    }
+  })
+
+  it('treats every 413 as overflow, and rejects unrelated failures', () => {
+    expect(isContextOverflowError(new ModelError('Payload Too Large', 413))).toBe(true)
+    expect(isContextOverflowError(new ModelError('', 413))).toBe(true)
+    expect(isContextOverflowError(new ModelError('stream unsupported', 413))).toBe(true)
+    const unrelated = [
+      [400, 'stream unsupported'],
+      [400, 'invalid request JSON'],
+      [400, 'you must provide a model'],
+      [400, ''],
+      [401, 'maximum context length'],
+      [403, 'context length exceeded'],
+      [404, 'model not found'],
+      [429, 'token limit'],
+      [500, 'context length exceeded'],
+      [408, 'context window exceeded'],
+    ] as const
+    for (const [status, message] of unrelated) {
+      expect(isContextOverflowError(new ModelError(message, status)), `${status} ${message}`).toBe(false)
+    }
+    expect(isContextOverflowError(new ModelError('stream unsupported'))).toBe(false)
+    expect(isContextOverflowError(new Error('maximum context length'))).toBe(false)
+    expect(isContextOverflowError('context length exceeded')).toBe(false)
   })
 })
 
