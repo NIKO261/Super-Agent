@@ -13,6 +13,8 @@
  *
  * pytest-xdist's loop is not a finished run. `--looponfail` still counts when it arrives
  * through config `addopts`, `PYTEST_ADDOPTS`, or `--override-ini`, not only as its own flag.
+ * A package script with a colon segment `watch` (`test:watch`) is the same kind of loop.
+ * Stopping it with exit 0 is not one finished test run. `test:watchdog` still is.
  */
 
 import { clipFailedWithin } from '../ax/text'
@@ -301,10 +303,19 @@ function isWatchMode(args: readonly string[], options?: { short?: boolean }): bo
   return false
 }
 
+/**
+ * `test` and `test:*` name a package script that runs tests once.
+ * A colon-separated segment that is exactly `watch` is the `test:watch`
+ * convention (`test:unit:watch`, `test:watch:ui`). That process stays up, so
+ * exit 0 is not one finished run. `test:watchdog` and `test:watchman` are a
+ * longer segment, same as `--watch` versus `--watchman`.
+ * CLI `--watch` is still `isWatchMode`, not this name check.
+ */
 function isTestScript(name: string | undefined): boolean {
   if (!name) return false
   const script = name.toLowerCase()
-  return script === 'test' || script.startsWith('test:')
+  if (script !== 'test' && !script.startsWith('test:')) return false
+  return !script.split(':').includes('watch')
 }
 
 function positional(args: readonly string[]): string | undefined {

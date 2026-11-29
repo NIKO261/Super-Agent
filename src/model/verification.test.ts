@@ -27,6 +27,8 @@ describe('isTestCommand', () => {
       'npm test -- --watch=false',
       'npm run test',
       'npm run test:unit',
+      'npm run test:watchdog',
+      'npm run test:watchman',
       'npm run test:integration -- --silent',
       'npm --silent test',
       'npm --color test',
@@ -35,9 +37,11 @@ describe('isTestCommand', () => {
       'npm.exe run test',
       'pnpm test',
       'pnpm run test:unit',
+      'pnpm test:watchdog',
       'pnpm -C packages/app test',
       'yarn test',
       'yarn run test:e2e',
+      'yarn test:watchman',
       'bun test',
       'bun test --watch=false',
       'npx vitest',
@@ -561,6 +565,19 @@ describe('isTestCommand', () => {
       'node --test --watch-path=src',
       'node --test -w',
       'npm test -- --watch',
+      'npm run test:watch',
+      'npm run test:unit:watch',
+      'npm run test:watch:ui',
+      'npm run "test:watch"',
+      'pnpm test:watch',
+      'pnpm run test:watch',
+      'yarn test:watch',
+      'yarn run test:watch',
+      'bun run test:watch',
+      'bun test:watch',
+      'npm.cmd run test:watch',
+      'npm.exe run test:watch',
+      'npm run test:watch -- --watch=false',
       'pnpm test --watch',
       'yarn test --watchAll',
       'vitest.cmd --watch',
@@ -729,6 +746,49 @@ describe('verdicts', () => {
       expect(skipped.lastTest, command).toBeNull()
       expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
       expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
+      expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
+    }
+  })
+
+  it('records a finished package script from the exit code and ignores a test:watch script', () => {
+    const passed = after('npm run test:unit', 0, 'PASS')
+    expect(passed.lastTest).toMatchObject({ command: 'npm run test:unit', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+    expect(verificationVerdict('npm run test', 0).testsPassed).toBe(true)
+    expect(formatVerificationLabel(after('npm run test:integration -- --silent', 0))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pnpm run test:unit', 0))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('yarn run test:e2e', 0))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('npm test -- --watch=false', 0))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('npm run test:watchdog', 0, 'PASS'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('pnpm test:watchdog', 0, 'PASS'))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('yarn test:watchman', 0, 'PASS'))).toBe('测试通过 · exit 0')
+
+    const stale = noteWorkspaceEdit(passed, 'src/model/verification.ts')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(stale.lastTest?.stalePaths).toEqual(['src/model/verification.ts'])
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(formatVerificationLabel(stale)).not.toContain('测试通过')
+    expect(statusEvidence(stale)).toMatchObject({ label: '测试已过期 · 此前 exit 0', className: 'stale' })
+
+    for (const command of [
+      'npm run test:watch',
+      'npm run test:unit:watch',
+      'npm run test:watch:ui',
+      'pnpm test:watch',
+      'pnpm run test:watch',
+      'yarn test:watch',
+      'yarn run test:watch',
+      'bun run test:watch',
+      'npm.cmd run test:watch',
+      'npm.exe run test:watch',
+    ]) {
+      const skipped = after(command, 0, 'PASS')
+      expect(skipped.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(skipped), command).toBe('命令成功 · exit 0')
+      expect(formatVerificationLabel(skipped), command).not.toContain('测试通过')
+      expect(statusEvidence(skipped)?.label, command).toBe('命令成功 · exit 0')
+      expect(statusEvidence(skipped)?.label, command).not.toContain('测试通过')
       expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
     }
   })
