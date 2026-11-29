@@ -412,6 +412,7 @@ function workspacePath(token: string, cwd = ''): string | null {
  * `get_dirs_from_args` only sees positionals, after argparse has consumed these.
  * `--flag=value` keeps the value on the flag. `-W` stays uppercase; long names do not.
  * `--lf` and `-f` are absent on purpose: the following word is still a collection path.
+ * `--cache-show` takes an optional glob and lives in the optional set below.
  */
 const PYTEST_FLAGS_WITH_VALUE = new Set([
   '-c',
@@ -475,12 +476,32 @@ const PYTEST_FLAGS_WITH_VALUE = new Set([
   '--verbosity',
 ])
 
-/** A value-taking pytest option. Undefined when this word is not one of those flags. */
-function pytestOptionValue(word: string): { consumeNext: boolean } | undefined {
+/**
+ * Pytest options with an optional value (`nargs='?'`).
+ * `--cache-show` is the core one: the following word is a glob, not a path,
+ * unless that word is another option or the glob is attached with `=`.
+ */
+const PYTEST_FLAGS_WITH_OPTIONAL_VALUE = new Set(['--cache-show'])
+
+/** The next word is a new pytest option, so an optional value does not consume it. A lone `-` is not an option. */
+function nextIsPytestOption(next: string | undefined): boolean {
+  return next !== undefined && next.startsWith('-') && next !== '-'
+}
+
+/**
+ * A value-taking pytest option. Undefined when this word is not one of those flags.
+ * A required value consumes the next word unless it is already attached with `=`.
+ * An optional value consumes the next word only when the flag has no `=` and
+ * that word is present and is not another option.
+ */
+function pytestOptionValue(word: string, next?: string): { consumeNext: boolean } | undefined {
   if (!word.startsWith('-') || word === '-' || word === '--') return undefined
   const eq = word.indexOf('=')
   const raw = eq === -1 ? word : word.slice(0, eq)
   const flag = raw.startsWith('--') ? raw.toLowerCase() : raw
+  if (PYTEST_FLAGS_WITH_OPTIONAL_VALUE.has(flag)) {
+    return { consumeNext: eq === -1 && next !== undefined && !nextIsPytestOption(next) }
+  }
   if (!PYTEST_FLAGS_WITH_VALUE.has(flag)) return undefined
   return { consumeNext: eq === -1 }
 }
@@ -534,7 +555,7 @@ async function argDirs(args: readonly string[], lookup: PytestConfigLookup, cwd:
       for (const rest of args.slice(index + 1)) await pushArgDir(dirs, lookup, rest, cwd)
       break
     }
-    const option = pytestOptionValue(arg)
+    const option = pytestOptionValue(arg, args[index + 1])
     if (option) {
       if (option.consumeNext) index += 1
       continue

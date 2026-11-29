@@ -255,6 +255,27 @@ describe('pytest config discovery', () => {
     expectPassed(await finished('mvn -f pom.xml test', { ...rootLoops, 'pom.xml': '<project/>' }), 'mvn -f pom.xml test')
   })
 
+  it('does not treat an optional pytest value as the collection path', async () => {
+    const files = lookup(rootLoops)
+    expect(await discoverPytestConfigAddopts(['--cache-show', 'tests'], files)).toBe('--looponfail')
+    expect(await discoverPytestConfigAddopts(['--cache-show'], files)).toBe('--looponfail')
+    expect(await discoverPytestConfigAddopts(['--cache-show=*'], files)).toBe('--looponfail')
+    expect(await discoverPytestConfigAddopts(['--cache-show', '-q'], files)).toBe('--looponfail')
+    expect(await discoverPytestConfigAddopts(['--cache-show', '-q', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--cache-show=*', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--cache-clear', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--fixtures', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--markers', 'tests'], files)).toBe('-q')
+
+    const shown = await loadPytestLoopSources('pytest --cache-show tests', new MemoryWorkspace(rootLoops))
+    expect(shown?.configAddopts).toBe('--looponfail')
+    expect(isTestCommand('pytest --cache-show tests', shown)).toBe(false)
+    expectLoop(await finished('pytest --cache-show tests', rootLoops), 'pytest --cache-show tests')
+    expectLoop(await finished('pytest --cache-show', { 'pytest.ini': '[pytest]\naddopts = -q\n' }), 'pytest --cache-show')
+    expectPassed(await finished('pytest --cache-clear tests', rootLoops), 'pytest --cache-clear tests')
+    expectLoop(await finished('pytest --cache-clear tests', nestedLoops), 'pytest --cache-clear tests')
+  })
+
   it('discovers config from the wrapper directory, inside the workspace', async () => {
     expect(pytestWorkingDirectory('uv run --directory app pytest')).toBe('app')
     expect(pytestWorkingDirectory('uv run --directory=app pytest')).toBe('app')
@@ -263,7 +284,22 @@ describe('pytest config discovery', () => {
     expect(pytestWorkingDirectory('poetry run --directory app pytest')).toBe('app')
     expect(pytestWorkingDirectory('poetry run -C app pytest')).toBe('app')
     expect(pytestWorkingDirectory('poetry -C app run pytest')).toBe('app')
-    expect(pytestWorkingDirectory('poetry --directory=app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -C=app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -Capp run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry.exe -Capp run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry run -Capp pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -Capp --directory other run pytest')).toBe('other')
+    expect(pytestWorkingDirectory('poetry --directory other -Capp run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry -Capp --directory tests run pytest')).toBe('tests')
+    expect(pytestWorkingDirectory('poetry --directory app run pytest')).toBe('app')
+    expect(pytestWorkingDirectory('poetry --Capp run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry --directoryapp run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry -Papp run pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv run -Capp pytest')).toBe('')
+    expect(pytestWorkingDirectory('uv -Capp run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry -C../outside run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry -Capp -C../outside run pytest')).toBe('')
+    expect(pytestWorkingDirectory('poetry -C../outside -Capp run pytest')).toBe('app')
     expect(pytestWorkingDirectory('poetry -P app run pytest')).toBe('')
     expect(pytestWorkingDirectory('poetry run --project=app pytest')).toBe('')
     expect(pytestWorkingDirectory('pipenv run --directory app pytest')).toBe('')
@@ -285,6 +321,11 @@ describe('pytest config discovery', () => {
       'poetry run --directory app pytest',
       'poetry run -C app pytest',
       'poetry -C app run pytest',
+      'poetry -C=app run pytest',
+      'poetry -Capp run pytest',
+      'poetry.exe -Capp run pytest',
+      'poetry run -Capp pytest',
+      'poetry --directory other -Capp run pytest',
       'poetry --directory=app run pytest',
       'uv run --directory app pytest tests',
     ]) {
@@ -293,6 +334,9 @@ describe('pytest config discovery', () => {
 
     for (const command of [
       'uv run -C app pytest',
+      'uv run -Capp pytest',
+      'uv -Capp run pytest',
+      'poetry -Capp --directory tests run pytest',
       'uv run --project app pytest',
       'uv run --directory ../outside pytest',
       'uv run --directory /tmp/app pytest',
@@ -307,6 +351,8 @@ describe('pytest config discovery', () => {
 
     expectPassed(await finished('uv run --directory app pytest', appQuiet), 'uv run --directory app pytest')
     expectPassed(await finished('poetry run -C app pytest', appQuiet), 'poetry run -C app pytest')
+    expectPassed(await finished('poetry -Capp run pytest', appQuiet), 'poetry -Capp run pytest')
+    expectPassed(await finished('poetry -C=app run pytest', appQuiet), 'poetry -C=app run pytest')
     expectLoop(await finished('poetry run --project app pytest', appQuiet), 'poetry run --project app pytest')
     expectLoop(await finished('poetry -P app run pytest', appQuiet), 'poetry -P app run pytest')
     expectLoop(await finished('uv run --directory app pytest', {
