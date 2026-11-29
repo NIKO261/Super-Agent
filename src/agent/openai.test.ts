@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sse, streamResponse, textChunks } from '../test/helpers'
-import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, retryPolicy, rewrite, rewriteMessages, stripThink, type OaiToolCall, type Settings } from './openai'
+import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, reportedRewriteUsage, retryPolicy, rewrite, rewriteMessages, stripThink, type OaiToolCall, type Settings } from './openai'
 import { readModels, suggestContext } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'm', apiKey: 'k' }
@@ -225,20 +225,233 @@ describe('isContextOverflowError', () => {
   })
 })
 
+function posted(fetchMock: ReturnType<typeof vi.fn>, index = 0) {
+  const init = fetchMock.mock.calls[index]?.[1] as { body?: string } | undefined
+  return JSON.parse(String(init?.body)) as {
+    model?: string
+    temperature?: number
+    messages?: unknown
+    tools?: unknown
+    stream?: unknown
+  }
+}
+
+function errorResponse(status: number, message: string, usage?: { prompt: number; completion: number; cached?: number }) {
+  const body: Record<string, unknown> = { error: { message } }
+  if (usage) {
+    body.usage = {
+      prompt_tokens: usage.prompt,
+      completion_tokens: usage.completion,
+      prompt_tokens_details: { cached_tokens: usage.cached ?? 0 },
+    }
+  }
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
 describe('rewrite', () => {
   it('strips fences and reasoning from the replacement', async () => {
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: '<think>x</think>```ts\nconst a = 1\n```' } }] }))
     vi.stubGlobal('fetch', fetchMock)
     const result = await rewrite(settings, 'a.ts', 'const a = 0', 'make it 1', signal())
     expect(result.text).toBe('const a = 1')
-    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { role: string; content: string }[] }
+    const body = posted(fetchMock)
     expect(body.messages).toEqual(rewriteMessages('a.ts', 'const a = 0', 'make it 1'))
-    expect(body.messages[0]?.content).not.toContain('visible UI')
+    const messages = body.messages as { content: string }[]
+    expect(messages[0]?.content).not.toContain('visible UI')
+    expect(body.temperature).toBe(0)
+    expect(body.tools).toBeUndefined()
+    expect(body.stream).toBeUndefined()
+    expect(result.usage.estimated).toBe(true)
+    expect(result.billed).toBeNull()
+    expect(result.usage.promptTokens).toBeGreaterThan(0)
   })
 
   it('refuses an empty reply instead of wiping the selection', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: '  ' } }] })))
-    await expect(rewrite(settings, 'a.ts', 'code', 'x', signal())).rejects.toThrow(/empty/)
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: '  ' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(ModelError)
+    expect((error as ModelError).message).toMatch(/empty/)
+    expect((error as ModelError).usage).toBeUndefined()
+    expect(reportedRewriteUsage(error)).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps provider usage on an empty reply and does not estimate or retry it', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      choices: [{ message: { content: ' \n' } }],
+      usage: { prompt_tokens: 15, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 2 } },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(error.message).toMatch(/empty/)
+    expect(error.usage).toEqual({ promptTokens: 15, completionTokens: 1, cachedTokens: 2, cacheKnown: true, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('rewrite retries', () => {
+  it('retries a 429 and then returns the rewrite with both reported usages', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(429, 'rate limit', { prompt: 10, completion: 1, cached: 4 }))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: 'const a = 2' } }],
+        usage: { prompt_tokens: 8, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 3 } },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await rewrite(settings, 'a.ts', 'const a = 0', 'make it 2', signal())
+    expect(result.text).toBe('const a = 2')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.usage).toEqual({ promptTokens: 18, completionTokens: 6, cachedTokens: 7, cacheKnown: true, estimated: false })
+    expect(result.billed).toEqual(result.usage)
+    for (const index of [0, 1]) {
+      const body = posted(fetchMock, index)
+      expect(body).toMatchObject({ model: 'm', temperature: 0, messages: rewriteMessages('a.ts', 'const a = 0', 'make it 2') })
+      expect(body.tools).toBeUndefined()
+      expect(body.stream).toBeUndefined()
+      expect(Object.keys(body).sort()).toEqual(['messages', 'model', 'temperature'])
+    }
+  })
+
+  it('retries twice on 500 and then returns the rewrite', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('a', { status: 500 }))
+      .mockResolvedValueOnce(new Response('b', { status: 500 }))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: 'ok' } }],
+        usage: { prompt_tokens: 3, completion_tokens: 1 },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await rewrite(settings, 'a.ts', 'code', 'x', signal())
+    expect(result.text).toBe('ok')
+    expect(result.usage).toMatchObject({ promptTokens: 3, completionTokens: 1, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('stops after three 500s and does not estimate a body with no usage', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => new Response('down', { status: 500 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(error).toBeInstanceOf(ModelError)
+    expect(error.status).toBe(500)
+    expect(error.usage).toBeUndefined()
+    expect(reportedRewriteUsage(error)).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(retryPolicy.retries + 1)
+  })
+
+  it('sums only the attempts that reported usage', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(500, 'a', { prompt: 10, completion: 1, cached: 2 }))
+      .mockResolvedValueOnce(new Response('down', { status: 500 }))
+      .mockResolvedValueOnce(errorResponse(500, 'c', { prompt: 7, completion: 3, cached: 1 }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'nope' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(error.status).toBe(500)
+    expect(error.usage).toEqual({ promptTokens: 17, completionTokens: 4, cachedTokens: 3, cacheKnown: true, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not retry auth, payment, or missing routes', async () => {
+    for (const status of [401, 402, 403, 404]) {
+      const fetchMock = vi.fn().mockResolvedValue(errorResponse(status, `nope ${status}`, { prompt: 4, completion: 0 }))
+      vi.stubGlobal('fetch', fetchMock)
+      const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+      expect(error.status, String(status)).toBe(status)
+      expect(error.message, String(status)).toContain(`nope ${status}`)
+      expect(error.usage, String(status)).toMatchObject({ promptTokens: 4, completionTokens: 0, estimated: false })
+      expect(fetchMock, String(status)).toHaveBeenCalledTimes(1)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not retry a context overflow', async () => {
+    const overflow = "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens."
+    const fetchMock = vi.fn().mockResolvedValue(errorResponse(400, overflow, { prompt: 9000, completion: 0 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(error)).toBe(true)
+    expect(error.status).toBe(400)
+    expect(error.usage).toMatchObject({ promptTokens: 9000, completionTokens: 0, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    vi.unstubAllGlobals()
+    const tooLarge = vi.fn().mockResolvedValue(new Response('Payload Too Large', { status: 413 }))
+    vi.stubGlobal('fetch', tooLarge)
+    const huge = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(huge)).toBe(true)
+    expect(huge.status).toBe(413)
+    expect(huge.usage).toBeUndefined()
+    expect(tooLarge).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry an unrelated 400', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(errorResponse(400, 'invalid request JSON'))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(isContextOverflowError(error)).toBe(false)
+    expect(error.status).toBe(400)
+    expect(error.usage).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries a 500 that mentions context length', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(500, 'context length exceeded upstream'))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'ok' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    expect((await rewrite(settings, 'a.ts', 'code', 'x', signal())).text).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(posted(fetchMock, 1).messages).toEqual(posted(fetchMock, 0).messages)
+  })
+
+  it('retries connection failures', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError('fetch failed'))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await rewrite(settings, 'a.ts', 'code', 'x', signal()).catch((caught: unknown) => caught)) as ModelError
+    expect(error).toBeInstanceOf(ModelError)
+    expect(error.network).toBe(true)
+    expect(error.usage).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(retryPolicy.retries + 1)
+  })
+
+  it('does not retry once the caller aborted', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, 'a.ts', 'code', 'x', controller.signal).catch((caught: unknown) => caught)
+    expect((error as Error).name).toBe('AbortError')
+    expect(reportedRewriteUsage(error)).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not start another fetch when the retry itself is aborted', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) {
+        return errorResponse(429, 'rate limit', { prompt: 6, completion: 2, cached: 1 })
+      }
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, 'a.ts', 'const a = 0', 'rename', controller.signal).catch((caught: unknown) => caught)
+    expect((error as Error).name).toBe('AbortError')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(reportedRewriteUsage(error)?.usage).toEqual({
+      promptTokens: 6,
+      completionTokens: 2,
+      cachedTokens: 1,
+      cacheKnown: true,
+      estimated: false,
+    })
   })
 })
 

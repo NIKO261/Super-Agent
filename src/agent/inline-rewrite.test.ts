@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as budget from './budget'
-import { planInlineRewrite } from './inline-rewrite'
-import { rewriteMessages, type Settings } from './openai'
+import { planInlineRewrite, settleInlineEdit } from './inline-rewrite'
+import { retryPolicy, rewrite, rewriteMessages, type Settings } from './openai'
 import { rewriteSystem } from './prompt'
-import { estimateMessages } from './usage'
+import { estimateMessages, type TokenUsage } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'm', apiKey: 'k', maxRequests: 1 }
 const signal = () => new AbortController().signal
@@ -148,5 +148,194 @@ describe('inline rewrite budget', () => {
     expect(planned.ok).toBe(true)
     if (!planned.ok) return
     await expect(planned.run(settings, signal())).rejects.toThrow(/empty/)
+  })
+})
+
+function billedUsage(prompt: number, completion: number, cached = 0): TokenUsage {
+  return { promptTokens: prompt, completionTokens: completion, cachedTokens: cached, cacheKnown: true, estimated: false }
+}
+
+function errorResponse(status: number, message: string, prompt: number, completion = 0) {
+  return new Response(JSON.stringify({
+    error: { message },
+    usage: { prompt_tokens: prompt, completion_tokens: completion },
+  }), { status })
+}
+
+describe('inline rewrite retries and failed usage', () => {
+  beforeEach(() => {
+    retryPolicy.baseMs = 1
+  })
+
+  afterEach(() => {
+    retryPolicy.baseMs = 700
+  })
+
+  it('records a billed failure as edit usage and does not replace the selection', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(errorResponse(402, 'payment required', 9, 1))
+    vi.stubGlobal('fetch', fetchMock)
+    let selectionText = selection
+    const error = await rewrite(settings, file, selection, instruction, signal()).catch((caught: unknown) => caught)
+    const settled = settleInlineEdit({ error, aborted: false })
+    expect(settled.apply).toBe(false)
+    expect(settled.showFailure).toBe(true)
+    expect(settled.charge?.kind).toBe('edit')
+    expect(settled.charge?.usage).toMatchObject({ promptTokens: 9, completionTokens: 1, estimated: false })
+    expect(settled.charge?.seconds).toBeGreaterThan(0)
+    expect(selectionText).toBe(selection)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('payment required')
+  })
+
+  it('does not invent usage for a failure the provider did not bill', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('missing', { status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, file, selection, instruction, signal()).catch((caught: unknown) => caught)
+    const settled = settleInlineEdit({ error, aborted: false })
+    expect(settled).toEqual({ charge: null, apply: false, showFailure: true })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('records an empty reply only when the provider reported usage', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      choices: [{ message: { content: '  ' } }],
+      usage: { prompt_tokens: 15, completion_tokens: 1 },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, file, selection, instruction, signal()).catch((caught: unknown) => caught)
+    const settled = settleInlineEdit({ error, aborted: false })
+    expect(settled.apply).toBe(false)
+    expect(settled.showFailure).toBe(true)
+    expect(settled.charge?.usage).toMatchObject(billedUsage(15, 1))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('records both a billed failure and the successful retry', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(429, 'rate limit', 10, 1))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: 'export function duration(ms) {\n  return ms / 1000\n}\n' } }],
+        usage: { prompt_tokens: 8, completion_tokens: 5 },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const planned = plan({ maxSessionTokens: 0, maxRequests: 1, requestsSent: 9 })
+    expect(planned.ok).toBe(true)
+    if (!planned.ok) return
+    const result = await planned.run(settings, signal())
+    const settled = settleInlineEdit({ result, aborted: false })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.text).toContain('ms / 1000')
+    expect(result.usage).toMatchObject(billedUsage(18, 6))
+    expect(result.billed).toEqual(result.usage)
+    expect(settled.apply).toBe(true)
+    expect(settled.showFailure).toBe(false)
+    expect(settled.charge).toEqual({ usage: result.usage, seconds: result.seconds, kind: 'edit' })
+  })
+
+  it('counts a billed failure toward the next rewrite cap and still ignores the request cap', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(errorResponse(402, 'payment required', 40, 5))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, file, selection, instruction, signal()).catch((caught: unknown) => caught)
+    const settled = settleInlineEdit({ error, aborted: false })
+    expect(settled.charge?.kind).toBe('edit')
+    const spent = (settled.charge?.usage.promptTokens ?? 0) + (settled.charge?.usage.completionTokens ?? 0)
+    expect(spent).toBe(45)
+    const next = nextPromptTokens()
+    const blocked = plan({ maxSessionTokens: spent, sessionTokens: spent, maxRequests: 1, requestsSent: 5 })
+    expect(blocked.ok).toBe(false)
+    if (blocked.ok) return
+    expect(blocked.selection).toBe(selection)
+    expect(blocked.status).toBe(budget.budgetStartMessage(
+      { ok: false, requests: false, tokens: true },
+      { maxSessionTokens: spent },
+      spent,
+      next,
+    ))
+    expect(blocked.status).toContain('到达上限')
+    expect(blocked.status).toContain('没有发送')
+    expect(blocked.status).not.toContain('继续')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(plan({ maxSessionTokens: spent + next + 1, sessionTokens: spent, maxRequests: 1, requestsSent: 9 }).ok).toBe(true)
+  })
+
+  it('records usage from a finished attempt when the retry is aborted, and does not apply', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) return errorResponse(429, 'rate limit', 6, 2)
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let selectionText = selection
+    const error = await rewrite(settings, file, selection, instruction, controller.signal).catch((caught: unknown) => caught)
+    const settled = settleInlineEdit({ error, aborted: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(settled.apply).toBe(false)
+    expect(settled.showFailure).toBe(false)
+    expect(settled.charge?.kind).toBe('edit')
+    expect(settled.charge?.usage).toMatchObject(billedUsage(6, 2))
+    expect(selectionText).toBe(selection)
+  })
+
+  it('does not fetch again when the caller aborts during the retry wait', async () => {
+    retryPolicy.baseMs = 300
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) {
+        setTimeout(() => controller.abort(), 20)
+        return errorResponse(500, 'unavailable', 4, 1)
+      }
+      return Response.json({ choices: [{ message: { content: 'should-not-apply' } }] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, file, selection, instruction, controller.signal).catch((caught: unknown) => caught)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(controller.signal.aborted).toBe(true)
+    const settled = settleInlineEdit({ error, aborted: true })
+    expect(settled.apply).toBe(false)
+    expect(settled.showFailure).toBe(false)
+    expect(settled.charge?.usage).toMatchObject(billedUsage(4, 1))
+    expect(settled.charge?.kind).toBe('edit')
+  })
+
+  it('does not record an abort that never finished an attempt', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await rewrite(settings, file, selection, instruction, controller.signal).catch((caught: unknown) => caught)
+    expect(settleInlineEdit({ error, aborted: true })).toEqual({ charge: null, apply: false, showFailure: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('records a finished rewrite after success, and only the billed part if that success is aborted', () => {
+    const estimated: TokenUsage = {
+      promptTokens: 30,
+      completionTokens: 4,
+      cachedTokens: 0,
+      cacheKnown: false,
+      estimated: true,
+    }
+    const billed = billedUsage(12, 0, 1)
+    const result = { text: 'return ms / 1000', usage: estimated, seconds: 0.4, billed }
+    expect(settleInlineEdit({ result, aborted: false })).toEqual({
+      charge: { usage: estimated, seconds: 0.4, kind: 'edit' },
+      apply: true,
+      showFailure: false,
+    })
+    const aborted = settleInlineEdit({ result, aborted: true })
+    expect(aborted.apply).toBe(false)
+    expect(aborted.showFailure).toBe(false)
+    expect(aborted.charge).toEqual({ usage: billed, seconds: 0.4, kind: 'edit' })
+    const estimateOnly = { text: 'return ms / 1000', usage: estimated, seconds: 0.2, billed: null }
+    expect(settleInlineEdit({ result: estimateOnly, aborted: true })).toEqual({
+      charge: null,
+      apply: false,
+      showFailure: false,
+    })
   })
 })

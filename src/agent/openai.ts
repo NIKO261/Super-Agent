@@ -60,7 +60,7 @@ export function applyToolDelta(calls: Map<number, OaiToolCall>, delta: ToolDelta
   calls.set(index, current)
 }
 
-/** Tuned down in tests. Only network errors and 429/5xx are retried, and never after text has streamed. A context-overflow rejection is not posted again with the same messages. */
+/** Tuned down in tests. `chat` and `rewrite` share it: network errors and 408/425/429/5xx, never after text has streamed, never after abort, and never for a context-overflow rejection. */
 export const retryPolicy = { retries: 2, baseMs: 700 }
 
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504])
@@ -178,6 +178,8 @@ export class ModelError extends Error {
   network: boolean
   /** Provider usage on a rejected completion, when the error body included it. */
   usage?: TokenUsage
+  /** Seconds covering the attempts included in `usage`, when rewrite summed them. */
+  seconds?: number
   constructor(message: string, status?: number, retryPlain = false, network = false, usage?: TokenUsage | null) {
     super(message)
     this.status = status
@@ -316,27 +318,113 @@ export function rewriteMessages(file: string, selection: string, instruction: st
   ]
 }
 
+export type RewriteResult = {
+  text: string
+  /** Reported usage from every attempt, plus an estimate only for a successful body that omitted usage. */
+  usage: TokenUsage
+  seconds: number
+  /** Provider-reported usage across attempts. Null when none of them included it. */
+  billed: TokenUsage | null
+}
+
+type SpentUsage = { usage: TokenUsage; seconds: number }
+
+/** Abort errors are not ModelErrors, so a billed attempt before the abort is kept here. */
+const spentOnError = new WeakMap<object, SpentUsage>()
+
+function addUsage(left: TokenUsage | null, right: TokenUsage): TokenUsage
+function addUsage(left: TokenUsage | null, right: TokenUsage | null): TokenUsage | null
+function addUsage(left: TokenUsage | null, right: TokenUsage | null): TokenUsage | null {
+  if (!left) return right
+  if (!right) return left
+  return {
+    promptTokens: left.promptTokens + right.promptTokens,
+    completionTokens: left.completionTokens + right.completionTokens,
+    cachedTokens: left.cachedTokens + right.cachedTokens,
+    cacheKnown: left.cacheKnown && right.cacheKnown,
+    estimated: left.estimated || right.estimated,
+  }
+}
+
+function chargeError(error: unknown, spent: TokenUsage | null, seconds: number): unknown {
+  if (!spent) return error
+  if (error instanceof ModelError) {
+    error.usage = spent
+    error.seconds = seconds
+    return error
+  }
+  if (typeof error === 'object' && error) spentOnError.set(error, { usage: spent, seconds })
+  return error
+}
+
+/** Provider usage a rewrite already spent, including attempts before an abort. */
+export function reportedRewriteUsage(error: unknown): SpentUsage | null {
+  if (error instanceof ModelError) {
+    if (!error.usage) return null
+    return { usage: error.usage, seconds: error.seconds && error.seconds > 0 ? error.seconds : 0.05 }
+  }
+  if (typeof error === 'object' && error) return spentOnError.get(error) ?? null
+  return null
+}
+
+function stopRewrite(error: unknown, attempt: number, signal: AbortSignal): boolean {
+  return signal.aborted || attempt >= retryPolicy.retries || isContextOverflowError(error) || !isTransient(error)
+}
+
+/**
+ * Non-streaming completion at temperature 0, with no tools.
+ * Transient failures use the same retry policy as `chat`.
+ * Context overflow, abort, and an empty reply are not retried.
+ * A failed attempt with no provider usage is not estimated.
+ */
 export async function rewrite(
   settings: Settings,
   file: string,
   selection: string,
   instruction: string,
   signal: AbortSignal,
-): Promise<{ text: string; usage: TokenUsage; seconds: number }> {
-  const started = performance.now()
+): Promise<RewriteResult> {
   const messages = rewriteMessages(file, selection, instruction)
-  const response = await send(settings, 'chat/completions', {
-    method: 'POST',
-    headers: headers(settings),
-    body: JSON.stringify({ model: settings.model, temperature: 0, messages }),
-    signal,
-  })
-  if (!response.ok) throw new ModelError(errorDetail(await response.text(), response.status), response.status)
-  const body = (await response.json()) as { choices?: { message?: { content?: string | null } }[] }
-  const text = stripFence(stripThink(body.choices?.[0]?.message?.content ?? ''))
-  // An empty reply must never replace the user's selection with nothing.
-  if (!text.trim()) throw new ModelError('the model returned an empty rewrite')
-  return { text, usage: parseUsage(body) ?? estimateUsage(messages, text), seconds: elapsed(started, 0) }
+  const payload = JSON.stringify({ model: settings.model, temperature: 0, messages })
+  let spent: TokenUsage | null = null
+  let spentSeconds = 0
+  for (let attempt = 0; ; attempt += 1) {
+    const started = performance.now()
+    try {
+      const response = await send(settings, 'chat/completions', {
+        method: 'POST',
+        headers: headers(settings),
+        body: payload,
+        signal,
+      })
+      if (!response.ok) {
+        const failure = readErrorBody(await response.text(), response.status)
+        throw new ModelError(failure.detail, response.status, false, false, failure.usage)
+      }
+      const body = (await response.json()) as { choices?: { message?: { content?: string | null } }[] }
+      const raw = body.choices?.[0]?.message?.content ?? ''
+      const text = stripFence(stripThink(raw))
+      const reported = parseUsage(body)
+      // An empty reply must never replace the user's selection with nothing.
+      if (!text.trim()) throw new ModelError('the model returned an empty rewrite', undefined, false, false, reported)
+      const attemptUsage = reported ?? estimateUsage(messages, text)
+      return {
+        text,
+        usage: addUsage(spent, attemptUsage),
+        seconds: spentSeconds + elapsed(started, 0),
+        billed: addUsage(spent, reported),
+      }
+    } catch (error) {
+      const billed = error instanceof ModelError ? (error.usage ?? null) : null
+      if (billed) {
+        spent = addUsage(spent, billed)
+        spentSeconds += elapsed(started, 0)
+      }
+      if (stopRewrite(error, attempt, signal)) throw chargeError(error, spent, spentSeconds)
+      await pause(retryPolicy.baseMs * (attempt + 1), signal)
+      if (signal.aborted) throw chargeError(error, spent, spentSeconds)
+    }
+  }
 }
 
 export function stripFence(text: string): string {

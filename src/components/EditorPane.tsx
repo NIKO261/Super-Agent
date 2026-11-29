@@ -1,7 +1,7 @@
 import { diffLines } from 'diff'
 import { X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { planInlineRewrite } from '../agent/inline-rewrite'
+import { planInlineRewrite, settleInlineEdit } from '../agent/inline-rewrite'
 import { editorSurface } from '../editor/surface'
 import { ensureMonaco, monaco } from '../editor/setup'
 import { selectionForMatch } from '../search/open'
@@ -209,15 +209,18 @@ export function EditorPane() {
     inlineAbort.current = controller
     try {
       const result = await planned.run(useIde.getState().settings, controller.signal)
-      if (controller.signal.aborted) return
-      useIde.getState().recordUsage(result.usage, result.seconds, 'edit')
+      const settled = settleInlineEdit({ result, aborted: controller.signal.aborted })
+      if (settled.charge) useIde.getState().recordUsage(settled.charge.usage, settled.charge.seconds, settled.charge.kind)
+      if (!settled.apply) return
       let next = result.text
       if (!selected.endsWith('\n') && next.endsWith('\n')) next = next.replace(/\n$/, '')
       editor.executeEdits('inline', [{ range: selection, text: next }])
       useIde.getState().setStatus('已改写选区。Ctrl+S 保存')
       setInline(null)
     } catch (error) {
-      if (controller.signal.aborted) return
+      const settled = settleInlineEdit({ error, aborted: controller.signal.aborted })
+      if (settled.charge) useIde.getState().recordUsage(settled.charge.usage, settled.charge.seconds, settled.charge.kind)
+      if (!settled.showFailure) return
       setInline((current) => (current ? { ...current, busy: false } : current))
       const reason = error instanceof Error ? error.message.slice(0, 120) : ''
       useIde.getState().setStatus(`改写失败：${reason || `检查 ${useIde.getState().settings.baseUrl}`}`)
