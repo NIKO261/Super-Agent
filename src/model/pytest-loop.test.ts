@@ -266,6 +266,11 @@ describe('pytest config discovery', () => {
     expect(await discoverPytestConfigAddopts(['--cache-clear', 'tests'], files)).toBe('-q')
     expect(await discoverPytestConfigAddopts(['--fixtures', 'tests'], files)).toBe('-q')
     expect(await discoverPytestConfigAddopts(['--markers', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--setup-plan', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--collect-only', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--co', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--setup-show', 'tests'], files)).toBe('-q')
+    expect(await discoverPytestConfigAddopts(['--setup-only', 'tests'], files)).toBe('-q')
 
     const shown = await loadPytestLoopSources('pytest --cache-show tests', new MemoryWorkspace(rootLoops))
     expect(shown?.configAddopts).toBe('--looponfail')

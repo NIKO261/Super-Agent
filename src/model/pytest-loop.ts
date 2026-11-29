@@ -134,16 +134,21 @@ function lastAddoptsOverride(args: readonly string[]): string | undefined {
 }
 
 /**
- * True when the pytest process would stay in `--looponfail`.
- * Effective argv is config `addopts`, then `PYTEST_ADDOPTS`, then the command,
+ * Argv pytest would see: config `addopts`, then `PYTEST_ADDOPTS`, then the command,
  * after a command or environment `-o addopts=` replaces the config value.
+ * Environment flags stay. An empty override clears the config value.
  */
-export function pytestArgsLoop(args: readonly string[], sources?: PytestLoopSources): boolean {
+export function pytestEffectiveArgs(args: readonly string[], sources?: PytestLoopSources): readonly string[] {
   const envArgs = sources?.envAddopts ? splitShell(sources.envAddopts) : []
   const override = lastAddoptsOverride([...envArgs, ...args])
   const configText = override !== undefined ? override : sources?.configAddopts
   const configArgs = configText ? splitShell(configText) : []
-  return argsEnableLoop([...configArgs, ...envArgs, ...args])
+  return [...configArgs, ...envArgs, ...args]
+}
+
+/** True when the pytest process would stay in `--looponfail`. */
+export function pytestArgsLoop(args: readonly string[], sources?: PytestLoopSources): boolean {
+  return argsEnableLoop(pytestEffectiveArgs(args, sources))
 }
 
 const CONFIG_NAMES = [

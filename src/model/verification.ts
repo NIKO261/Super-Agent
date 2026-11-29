@@ -13,8 +13,11 @@
  *
  * pytest-xdist's loop is not a finished run. `--looponfail` still counts when it arrives
  * through config `addopts`, `PYTEST_ADDOPTS`, or `--override-ini`, not only as its own flag.
- * pytest `--cache-show`, `--fixtures`, `--funcargs`, `--fixtures-per-test`, and `--markers`
- * only display information. Exit 0 is not one finished run. `--cache-clear` still runs tests.
+ * pytest `--cache-show`, `--fixtures`, `--funcargs`, `--fixtures-per-test`, `--markers`,
+ * and `--setup-plan` only display information. `--collect-only` and `--co` do not run tests.
+ * Exit 0 is not one finished run, including when the flag arrives through config `addopts`,
+ * `PYTEST_ADDOPTS`, or `--override-ini`, using the same argv as `--looponfail`.
+ * `--cache-clear` and `--setup-show` still run tests. `--setup-only` is left alone.
  * A package script with a colon segment `watch` (`test:watch`) is the same kind of loop.
  * Stopping it with exit 0 is not one finished test run. `test:watchdog` still is.
  */
@@ -22,7 +25,7 @@
 import { clipFailedWithin } from '../ax/text'
 import { formatPathList } from '../agent/unsaved'
 import { normalizePath } from '../lib/paths'
-import { pytestArgsLoop, type PytestLoopSources } from './pytest-loop'
+import { pytestArgsLoop, pytestEffectiveArgs, type PytestLoopSources } from './pytest-loop'
 
 export type { PytestLoopSources }
 
@@ -372,22 +375,37 @@ function pytestLoopsOnFail(args: readonly string[], sources?: PytestLoopSources)
  * change another runner that happens to use the same word.
  * `--cache-show` takes an optional glob (`--cache-show`, `--cache-show tests`,
  * `--cache-show=*`). `--cache-clear` still runs the tests, so it is not here.
- * `--collect-only` and `--co` stay in the global no-run set.
+ * `--setup-show` still runs tests. `--setup-only` is left alone.
+ * `--setup-plan` only prints the setup plan.
+ * `--collect-only` and `--co` stay in the global no-run set for command words.
+ * The same flags from config `addopts`, `PYTEST_ADDOPTS`, or `-o addopts=`
+ * are read from the effective argv `--looponfail` already assembles.
+ * These are presence flags. A following path is not a value of the flag.
  */
-const PYTEST_INSPECT_FLAGS = new Set(['--cache-show', '--fixtures', '--funcargs', '--fixtures-per-test', '--markers'])
+const PYTEST_INSPECT_FLAGS = new Set([
+  '--cache-show',
+  '--fixtures',
+  '--funcargs',
+  '--fixtures-per-test',
+  '--markers',
+  '--setup-plan',
+])
 
-function pytestInspectsOnly(args: readonly string[]): boolean {
-  for (const word of args) {
+/** Collect-only on the effective argv. Command-line words stay in NO_RUN_FLAGS. */
+const PYTEST_COLLECT_FLAGS = new Set(['--collect-only', '--co'])
+
+function pytestInspectsOnly(args: readonly string[], sources?: PytestLoopSources): boolean {
+  for (const word of pytestEffectiveArgs(args, sources)) {
     const eq = word.indexOf('=')
     const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
-    if (PYTEST_INSPECT_FLAGS.has(flag)) return true
+    if (PYTEST_INSPECT_FLAGS.has(flag) || PYTEST_COLLECT_FLAGS.has(flag)) return true
   }
   return false
 }
 
-/** One finished pytest run: not an inspect display, and not a loop that stays up. */
+/** One finished pytest run: not an inspect or collect display, and not a loop that stays up. */
 function pytestIsOneRun(args: readonly string[], sources?: PytestLoopSources): boolean {
-  return !pytestInspectsOnly(args) && !pytestLoopsOnFail(args, sources)
+  return !pytestInspectsOnly(args, sources) && !pytestLoopsOnFail(args, sources)
 }
 
 /** `py -3.12 -m pytest` is the Windows launcher. `py script.py` is not a test run. */
@@ -956,8 +974,8 @@ export function isTestCommand(command: string, sources?: PytestLoopSources): boo
     case 'jest':
       return isDirectRunner(name, rest)
     case 'pytest':
-      // One finished run. Inspect options do not run tests. `-f` / `--looponfail`,
-      // including via addopts, stays in a loop.
+      // One finished run. Inspect, collect-only, and `--setup-plan` do not run
+      // tests, including via addopts. `-f` / `--looponfail` stays in a loop.
       return pytestIsOneRun(rest, sources)
     case 'node':
       // `--test` runs once. `--watch`, `--watch-path`, and `-w` do not finish.
