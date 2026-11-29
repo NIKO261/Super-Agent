@@ -13,6 +13,8 @@
  *
  * pytest-xdist's loop is not a finished run. `--looponfail` still counts when it arrives
  * through config `addopts`, `PYTEST_ADDOPTS`, or `--override-ini`, not only as its own flag.
+ * pytest `--cache-show`, `--fixtures`, `--funcargs`, `--fixtures-per-test`, and `--markers`
+ * only display information. Exit 0 is not one finished run. `--cache-clear` still runs tests.
  * A package script with a colon segment `watch` (`test:watch`) is the same kind of loop.
  * Stopping it with exit 0 is not one finished test run. `test:watchdog` still is.
  */
@@ -363,6 +365,31 @@ function pytestLoopsOnFail(args: readonly string[], sources?: PytestLoopSources)
   return pytestArgsLoop(args, sources)
 }
 
+/**
+ * pytest options that print information and do not run tests.
+ * Exit 0 is not one finished test run.
+ * Kept out of NO_RUN_FLAGS on purpose: `--fixtures` and `--markers` must not
+ * change another runner that happens to use the same word.
+ * `--cache-show` takes an optional glob (`--cache-show`, `--cache-show tests`,
+ * `--cache-show=*`). `--cache-clear` still runs the tests, so it is not here.
+ * `--collect-only` and `--co` stay in the global no-run set.
+ */
+const PYTEST_INSPECT_FLAGS = new Set(['--cache-show', '--fixtures', '--funcargs', '--fixtures-per-test', '--markers'])
+
+function pytestInspectsOnly(args: readonly string[]): boolean {
+  for (const word of args) {
+    const eq = word.indexOf('=')
+    const flag = (eq === -1 ? word : word.slice(0, eq)).toLowerCase()
+    if (PYTEST_INSPECT_FLAGS.has(flag)) return true
+  }
+  return false
+}
+
+/** One finished pytest run: not an inspect display, and not a loop that stays up. */
+function pytestIsOneRun(args: readonly string[], sources?: PytestLoopSources): boolean {
+  return !pytestInspectsOnly(args) && !pytestLoopsOnFail(args, sources)
+}
+
 /** `py -3.12 -m pytest` is the Windows launcher. `py script.py` is not a test run. */
 function pythonModuleInvocation(args: readonly string[]): { module: string; rest: readonly string[] } | null {
   let index = 0
@@ -377,8 +404,8 @@ function isPythonModuleTest(args: readonly string[], sources?: PytestLoopSources
   const found = pythonModuleInvocation(args)
   if (!found) return false
   if (found.module !== 'pytest' && found.module !== 'unittest') return false
-  // unittest `-f` is failfast and still finishes. Only pytest-xdist loops.
-  if (found.module === 'pytest' && pytestLoopsOnFail(found.rest, sources)) return false
+  // unittest `-f` is failfast and still finishes. Only pytest inspects or loops.
+  if (found.module === 'pytest' && !pytestIsOneRun(found.rest, sources)) return false
   return true
 }
 
@@ -593,7 +620,7 @@ function indexAfterEnvFlags(args: readonly string[]): number | null {
 function isPytestOrPythonModule(command: string | undefined, rest: readonly string[], sources?: PytestLoopSources): boolean {
   if (!command) return false
   const name = executable(command)
-  if (name === 'pytest') return !pytestLoopsOnFail(rest, sources)
+  if (name === 'pytest') return pytestIsOneRun(rest, sources)
   if (name === 'python' || name === 'py') return isPythonModuleTest(rest, sources)
   return false
 }
@@ -632,7 +659,7 @@ function isEnvProgram(args: readonly string[], uvModule: boolean, sources?: Pyte
       if (moduleName === null || !uvModule || !isPytestModuleName(moduleName)) return false
       const module = moduleName.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
       if (module !== 'pytest') return true
-      return !pytestLoopsOnFail(modulePytestArgs(args, index, word, moduleName) ?? [], sources)
+      return pytestIsOneRun(modulePytestArgs(args, index, word, moduleName) ?? [], sources)
     }
     if (!word.startsWith('-')) break
     index = advanceEnvFlag(args, index)
@@ -681,7 +708,7 @@ function isUvxPytest(args: readonly string[], sources?: PytestLoopSources): bool
   if (index === null) return false
   const command = args[index]
   if (command === undefined || executable(command) !== 'pytest') return false
-  return !pytestLoopsOnFail(args.slice(index + 1), sources)
+  return pytestIsOneRun(args.slice(index + 1), sources)
 }
 
 function pytestArgsFromUvx(args: readonly string[]): readonly string[] | null {
@@ -738,8 +765,8 @@ export function pytestInvocationArgs(command: string): readonly string[] | null 
  * outside the workspace and is ignored.
  * uv and uvx: `--directory` only. uv's `-C` is `--config-setting`, and `--project`
  * does not change the child cwd.
- * Poetry: `-C` and `--directory` are the working directory. `--project` and `-P`
- * choose Poetry's project root and leave the child cwd where it was.
+ * Poetry: `-C`, the attached form `-Capp`, and `--directory` are the working directory.
+ * `--project` and `-P` choose Poetry's project root and leave the child cwd where it was.
  * pipenv has no directory flag. Flags after the program name belong to pytest.
  */
 export function pytestWorkingDirectory(command: string): string {
@@ -774,14 +801,26 @@ function wrapperDir(token: string): string | null {
 }
 
 /**
+ * Poetry's short `-C` accepts the directory attached: `-Capp` is `-C` plus `app`.
+ * Exact `-C` and `-C=app` stay with the other directory flags. A longer option
+ * name is not this flag, and uv's `-C` is `--config-setting`, including `-Capp`.
+ */
+function poetryAttachedDirectory(tool: 'uv' | 'poetry' | 'pipenv', word: string): string | undefined {
+  if (tool !== 'poetry' || !word.startsWith('-C') || word.length < 3 || word[2] === '=') return undefined
+  return word.slice(2)
+}
+
+/**
  * The next word is a wrapper directory, or undefined when this flag is not one.
- * uv: `--directory`. Poetry: `-C` and `--directory`. Not Poetry's `--project` / `-P`.
+ * uv: `--directory`. Poetry: `-C`, `-Capp`, and `--directory`. Not Poetry's `--project` / `-P`.
  */
 function wrapperDirectoryValue(
   tool: 'uv' | 'poetry' | 'pipenv',
   word: string,
   next: string | undefined,
 ): { value: string; consume: boolean } | undefined {
+  const attached = poetryAttachedDirectory(tool, word)
+  if (attached !== undefined) return { value: attached, consume: false }
   const eq = word.indexOf('=')
   const flag = eq === -1 ? word : word.slice(0, eq)
   const long = flag.toLowerCase()
@@ -917,8 +956,9 @@ export function isTestCommand(command: string, sources?: PytestLoopSources): boo
     case 'jest':
       return isDirectRunner(name, rest)
     case 'pytest':
-      // One finished run. `-f` / `--looponfail`, including via addopts, stays in a loop.
-      return !pytestLoopsOnFail(rest, sources)
+      // One finished run. Inspect options do not run tests. `-f` / `--looponfail`,
+      // including via addopts, stays in a loop.
+      return pytestIsOneRun(rest, sources)
     case 'node':
       // `--test` runs once. `--watch`, `--watch-path`, and `-w` do not finish.
       return rest.includes('--test') && !isWatchMode(rest, { short: true })

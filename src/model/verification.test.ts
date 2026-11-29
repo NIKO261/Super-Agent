@@ -204,6 +204,8 @@ describe('isTestCommand', () => {
       'pytest --lf',
       'pytest --ff',
       'pytest --failed-first',
+      'pytest --cache-clear',
+      'pytest --cache-clear tests',
       'pytest --looponfail=false',
       'pytest -o addopts=--lf',
       'pytest -o addopts=--ff',
@@ -280,6 +282,10 @@ describe('isTestCommand', () => {
       'poetry run --directory app pytest',
       'poetry run --project app pytest',
       'poetry run -C app pytest',
+      'poetry run -C=app pytest',
+      'poetry -C app run pytest',
+      'poetry -C=app run pytest',
+      'poetry -Capp run pytest',
       'poetry -P app run pytest',
       'poetry --directory app run pytest',
       'pipenv run --python 3.12 pytest',
@@ -586,6 +592,20 @@ describe('isTestCommand', () => {
       'jest --watchAll=true',
       'pytest --collect-only',
       'pytest --co',
+      'pytest --cache-show',
+      'pytest --cache-show tests',
+      'pytest --cache-show=*',
+      'pytest --fixtures',
+      'pytest --funcargs',
+      'pytest --fixtures-per-test',
+      'pytest --markers',
+      'python -m pytest --cache-show',
+      'uv run pytest --fixtures',
+      'uvx pytest --markers',
+      'poetry run pytest --cache-show',
+      'pipenv run pytest --markers',
+      'pytest.exe --cache-show',
+      'poetry.exe -Capp run pytest --cache-show',
       'pytest -f',
       'pytest --looponfail',
       'pytest -o addopts=--looponfail',
@@ -1195,6 +1215,62 @@ describe('verdicts', () => {
     expect(isTestCommand('pytest --lf', loop)).toBe(false)
     expect(isTestCommand('python -m unittest -f', loop)).toBe(true)
     expect(isTestCommand('mvn -f pom.xml test', loop)).toBe(true)
+  })
+
+  it('does not show 测试通过 for a pytest inspect option', () => {
+    const passed = after('pytest', 0, '3 passed')
+    expect(passed.lastTest).toMatchObject({ command: 'pytest', code: 0, fresh: true, disposition: 'ran' })
+    expect(formatVerificationLabel(passed)).toBe('测试通过 · exit 0')
+    expect(statusEvidence(passed)).toMatchObject({ label: '测试通过 · exit 0' })
+
+    const stale = noteWorkspaceEdit(passed, 'tests/test_app.py')
+    expect(stale.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(stale)).toBe('测试已过期 · 此前 exit 0')
+    expect(formatVerificationLabel(stale)).not.toContain('测试通过')
+
+    for (const command of [
+      'pytest --cache-show',
+      'pytest --cache-show tests',
+      'pytest --cache-show=*',
+      'pytest --fixtures',
+      'pytest --funcargs',
+      'pytest --fixtures-per-test',
+      'pytest --markers',
+      'python -m pytest --cache-show',
+      'uv run pytest --fixtures',
+      'uvx pytest --markers',
+      'poetry run pytest --cache-show',
+      'pipenv run pytest --markers',
+      'pytest.exe --cache-show',
+      'poetry.exe -Capp run pytest --cache-show',
+    ]) {
+      const shown = after(command, 0, 'cachedir: .pytest_cache')
+      expect(shown.lastTest, command).toBeNull()
+      expect(formatVerificationLabel(shown), command).toBe('命令成功 · exit 0')
+      expect(statusEvidence(shown)?.label, command).not.toContain('测试通过')
+      expect(verificationVerdict(command, 0).testsPassed, command).toBe(false)
+    }
+
+    for (const command of [
+      'pytest tests',
+      'pytest --lf',
+      'pytest --cache-clear',
+      'python -m pytest',
+      'uv run pytest',
+      'poetry run pytest',
+      'poetry -C app run pytest',
+      'poetry --directory app run pytest',
+      'poetry -C=app run pytest',
+      'python -m unittest -f',
+      'mvn -f pom.xml test',
+    ]) {
+      const once = after(command, 0, '3 passed')
+      expect(formatVerificationLabel(once), command).toBe('测试通过 · exit 0')
+      expect(statusEvidence(once)?.label, command).toContain('测试通过')
+      const edited = noteWorkspaceEdit(once, 'tests/test_app.py')
+      expect(edited.lastTest?.fresh, command).toBe(false)
+      expect(formatVerificationLabel(edited), command).toBe('测试已过期 · 此前 exit 0')
+    }
   })
 
   it('records rejected and aborted attempts without claiming tests ran', () => {
