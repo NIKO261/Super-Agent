@@ -8,7 +8,7 @@ import { supportsVision } from './catalog'
 import { userContentParts } from './images'
 import type { OaiMessage } from './openai'
 import { systemPrompt, wantsFrontend, type PromptMode } from './prompt'
-import { estimateMessages, fitMessages, formatTokens, promptBudget } from './usage'
+import { estimateMessages, fitMessages, formatTokens, overflowPromptBudget, promptBudget } from './usage'
 
 export type MentionFile = {
   path: string
@@ -64,6 +64,14 @@ const VERIFICATION_PREFIX = 'Current verification evidence'
  * Ax command caps.
  */
 export const TOOL_RESULT_KEEP_CHARS = 1_600
+
+/**
+ * Older tool-result cap for the one tighter retry after a context-overflow
+ * rejection. Half of `TOOL_RESULT_KEEP_CHARS`. The excerpt is still a head,
+ * `# +N`, and a tail, or the existing failure clip. The compose preview keeps
+ * the ordinary cap.
+ */
+export const OVERFLOW_TOOL_RESULT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS / 2
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -150,6 +158,8 @@ export function pendingTranscript(
  * When a request or token cap is active, a budget notice
  * says what remains. Notices are rebuilt for this request and are not written
  * into the session transcript. The stable system prompt stays the first message.
+ * `fit` replaces that budget for one request. The context-overflow retry passes
+ * `overflowPayloadFit`. The compose preview does not, so it stays the ordinary fit.
  */
 export function fittedPayload(
   transcript: readonly OaiMessage[],
@@ -159,8 +169,33 @@ export function fittedPayload(
   budget?: RequestBudget | null,
   toolRound?: ToolRoundBudget | null,
   unsavedPaths?: readonly string[] | null,
+  fit?: PayloadFit | null,
 ): OaiMessage[] {
-  return fitForRequest(transcript, mode, contextWindow, verification, budget, toolRound, unsavedPaths).messages
+  return fitForRequest(transcript, mode, contextWindow, verification, budget, toolRound, unsavedPaths, fit).messages
+}
+
+/** Token budget and tool-result cap for one fitted payload. */
+export type PayloadFit = {
+  /** History token budget. Omit to use `promptBudget`. */
+  budget?: number
+  /**
+   * Older tool-result keep cap, in characters. Omit to use `TOOL_RESULT_KEEP_CHARS`.
+   * The excerpt stays the existing head, `# +N`, and tail, or the failure clip.
+   */
+  toolKeepChars?: number
+}
+
+/**
+ * Fit for the single retry after the model rejects a send as over its context
+ * window. The reserve is about 45% of the window, and older tool results use a
+ * smaller keep cap. Omission and truncation notices are the ordinary ones,
+ * rebuilt for this tighter request.
+ */
+export function overflowPayloadFit(contextWindow?: number): PayloadFit {
+  return {
+    budget: overflowPromptBudget(contextWindow ?? 32_768),
+    toolKeepChars: OVERFLOW_TOOL_RESULT_KEEP_CHARS,
+  }
 }
 
 function fitForRequest(
@@ -171,8 +206,10 @@ function fitForRequest(
   budget: RequestBudget | null | undefined,
   toolRound: ToolRoundBudget | null | undefined,
   unsavedPaths: readonly string[] | null | undefined,
+  fit?: PayloadFit | null,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
-  const windowBudget = promptBudget(contextWindow ?? 32_768)
+  const windowBudget = historyBudget(contextWindow, fit)
+  const keepChars = toolKeepChars(fit)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
@@ -181,9 +218,9 @@ function fitForRequest(
   const rounds = roundNoticeMessage(toolRound)
   const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
-  const fit = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved)
+  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars)
 
-  let fitted = fit(0)
+  let fitted = tighten(0)
   if (!limits) return fitted
 
   // The notice names its own prompt size, so reserve that cost and correct once
@@ -191,15 +228,27 @@ function fitForRequest(
   let payload = attachBudgetNotice(fitted.messages, limits)
   let reserved = estimateMessages(payload) - estimateMessages(fitted.messages)
   if (reserved > 0 && estimateMessages(payload) > windowBudget) {
-    fitted = fit(reserved)
+    fitted = tighten(reserved)
     payload = attachBudgetNotice(fitted.messages, limits)
     const adjusted = estimateMessages(payload) - estimateMessages(fitted.messages)
     if (adjusted !== reserved && estimateMessages(payload) > windowBudget) {
-      fitted = fit(adjusted)
+      fitted = tighten(adjusted)
       payload = attachBudgetNotice(fitted.messages, limits)
     }
   }
   return { messages: payload, shortenedToolResults: fitted.shortenedToolResults }
+}
+
+function historyBudget(contextWindow: number | undefined, fit?: PayloadFit | null): number {
+  const override = fit?.budget
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) return override
+  return promptBudget(contextWindow ?? 32_768)
+}
+
+function toolKeepChars(fit?: PayloadFit | null): number {
+  const override = fit?.toolKeepChars
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) return Math.floor(override)
+  return TOOL_RESULT_KEEP_CHARS
 }
 
 function fitHistory(
@@ -209,6 +258,7 @@ function fitHistory(
   rounds: OaiMessage,
   budget: number,
   reservedNotices: number,
+  keepChars: number,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
   const room = Math.max(1, budget - reservedNotices)
@@ -218,7 +268,7 @@ function fitHistory(
     return { messages: seal(fitted), shortenedToolResults: 0 }
   }
 
-  const shrunk = shrinkOlderToolResults(full)
+  const shrunk = shrinkOlderToolResults(full, keepChars)
   if (shrunk.shortened === 0) {
     const history = withOmissionNotice(full, fitted, budget, reservedNotices)
     return { messages: seal(history), shortenedToolResults: 0 }
@@ -741,12 +791,12 @@ function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiM
  * a mid-turn resume whose last messages are the tool call and its results.
  * Older tool results are copied only when the excerpt is actually shorter.
  */
-function shrinkOlderToolResults(messages: readonly OaiMessage[]): { messages: OaiMessage[]; shortened: number } {
+function shrinkOlderToolResults(messages: readonly OaiMessage[], keepChars: number): { messages: OaiMessage[]; shortened: number } {
   const protectedTools = latestToolResults(messages)
   let shortened = 0
   const next = messages.map((message) => {
     if (message.role !== 'tool' || protectedTools.has(message)) return message
-    const shrunk = shrinkToolMessage(message)
+    const shrunk = shrinkToolMessage(message, keepChars)
     if (shrunk === message) return message
     shortened += 1
     return shrunk
@@ -779,10 +829,10 @@ function latestToolResults(messages: readonly OaiMessage[]): Set<OaiMessage> {
   return kept
 }
 
-function shrinkToolMessage(message: OaiMessage): OaiMessage {
+function shrinkToolMessage(message: OaiMessage, keepChars: number): OaiMessage {
   const content = message.content
   if (typeof content === 'string') {
-    const next = shrinkToolText(content)
+    const next = shrinkToolText(content, keepChars)
     if (next === content) return message
     return { ...message, content: next }
   }
@@ -790,7 +840,7 @@ function shrinkToolMessage(message: OaiMessage): OaiMessage {
   let changed = false
   const parts = content.map((part) => {
     if (part.type !== 'text') return part
-    const next = shrinkToolText(part.text)
+    const next = shrinkToolText(part.text, keepChars)
     if (next === part.text) return part
     changed = true
     return { ...part, text: next }
@@ -806,18 +856,19 @@ function shrinkToolMessage(message: OaiMessage): OaiMessage {
  * failure line in the omitted middle, the head, `# +N`, and tail stay on
  * the current character split. Only the failure excerpt folds newlines.
  */
-function shrinkToolText(text: string): string {
-  if (text.length <= TOOL_RESULT_KEEP_CHARS) return text
-  const failed = clipFailedWithin(text, TOOL_RESULT_KEEP_CHARS)
+function shrinkToolText(text: string, keepChars: number): string {
+  const keep = Math.max(1, Math.floor(keepChars))
+  if (text.length <= keep) return text
+  const failed = clipFailedWithin(text, keep)
   if (failed !== null) {
     if (failed.length < text.length) return failed
     return text
   }
-  const omitted = text.length - TOOL_RESULT_KEEP_CHARS
+  const omitted = text.length - keep
   const marker = `\n# +${omitted}\n`
-  if (TOOL_RESULT_KEEP_CHARS + marker.length >= text.length) return text
-  const headChars = Math.ceil(TOOL_RESULT_KEEP_CHARS / 2)
-  const tailChars = TOOL_RESULT_KEEP_CHARS - headChars
+  if (keep + marker.length >= text.length) return text
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
 }
 

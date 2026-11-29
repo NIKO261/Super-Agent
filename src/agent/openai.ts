@@ -60,7 +60,7 @@ export function applyToolDelta(calls: Map<number, OaiToolCall>, delta: ToolDelta
   calls.set(index, current)
 }
 
-/** Tuned down in tests. Only network errors and 429/5xx are retried, and never after text has streamed. */
+/** Tuned down in tests. Only network errors and 429/5xx are retried, and never after text has streamed. A context-overflow rejection is not posted again with the same messages. */
 export const retryPolicy = { retries: 2, baseMs: 700 }
 
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504])
@@ -80,7 +80,11 @@ export async function chat(
           onDelta(text)
         })
       } catch (error) {
-        if (error instanceof ModelError && error.retryPlain && !streamed) return await chatOnce(settings, messages, signal)
+        // Servers that reject streaming get one plain completion of the same messages.
+        // A context overflow is left for the caller, which refits a smaller prompt once.
+        if (error instanceof ModelError && error.retryPlain && !streamed && !isContextOverflowError(error)) {
+          return await chatOnce(settings, messages, signal)
+        }
         throw error
       }
     } catch (error) {
@@ -127,14 +131,39 @@ export function stripThink(text: string): string {
 }
 
 function errorDetail(body: string, status: number): string {
+  return readErrorBody(body, status).detail
+}
+
+function readErrorBody(body: string, status: number): { detail: string; usage: TokenUsage | null } {
   try {
     const parsed = JSON.parse(body) as { error?: { message?: string } | string; message?: string }
     const message = typeof parsed.error === 'string' ? parsed.error : (parsed.error?.message ?? parsed.message)
-    if (message) return `${message} (HTTP ${status})`
+    const usage = parseUsage(parsed)
+    if (message) return { detail: `${message} (HTTP ${status})`, usage }
+    return { detail: body.trim().slice(0, 300) || `HTTP ${status}`, usage }
   } catch {
-    /* plain text body */
+    return { detail: body.trim().slice(0, 300) || `HTTP ${status}`, usage: null }
   }
-  return body.trim().slice(0, 300) || `HTTP ${status}`
+}
+
+/**
+ * Phrases OpenAI-compatible servers, DeepSeek, and Ollama use when the prompt
+ * does not fit the context window. Close variants stay in this list so an
+ * unrelated 400 ("stream unsupported", invalid JSON, a missing model) does not.
+ */
+const CONTEXT_OVERFLOW_TEXT = /context[\s_-]?length|context[\s_-]?window|context[\s_-]?size|too many tokens|maximum context|prompt(?: is)? too long|exceeds? the context|exceeds? the model'?s context|token limit|max_tokens|requested too many tokens/i
+
+/**
+ * True when this failure is the prompt overflowing the model context.
+ * HTTP 413 always counts. HTTP 400 and a stream error with no status count
+ * only when the message says so. 401, 403, 404, 429, and other statuses do not,
+ * even if the wording matches.
+ */
+export function isContextOverflowError(error: unknown): error is ModelError {
+  if (!(error instanceof ModelError)) return false
+  if (error.status === 413) return true
+  if (error.status !== undefined && error.status !== 400) return false
+  return CONTEXT_OVERFLOW_TEXT.test(error.message)
 }
 
 export async function listModels(settings: Settings, signal: AbortSignal): Promise<RemoteModel[]> {
@@ -147,11 +176,14 @@ export class ModelError extends Error {
   retryPlain: boolean
   status?: number
   network: boolean
-  constructor(message: string, status?: number, retryPlain = false, network = false) {
+  /** Provider usage on a rejected completion, when the error body included it. */
+  usage?: TokenUsage
+  constructor(message: string, status?: number, retryPlain = false, network = false, usage?: TokenUsage | null) {
     super(message)
     this.status = status
     this.retryPlain = retryPlain
     this.network = network
+    if (usage) this.usage = usage
   }
 }
 
@@ -176,8 +208,8 @@ async function chatStream(
     signal,
   })
   if (!response.ok) {
-    const detail = errorDetail(await response.text(), response.status)
-    throw new ModelError(detail, response.status, response.status === 400)
+    const failure = readErrorBody(await response.text(), response.status)
+    throw new ModelError(failure.detail, response.status, response.status === 400, false, failure.usage)
   }
   if (!response.body) throw new ModelError('empty response', response.status, true)
   const calls = new Map<number, OaiToolCall>()
@@ -195,7 +227,7 @@ async function chatStream(
     }
     if (json.error) {
       const message = typeof json.error === 'string' ? json.error : (json.error.message ?? 'stream error')
-      throw new ModelError(message, undefined, !sawEvent)
+      throw new ModelError(message, undefined, !sawEvent, false, parseUsage(json) ?? reported)
     }
     sawEvent = true
     reported = parseUsage(json) ?? reported
@@ -223,7 +255,10 @@ async function chatOnce(settings: Settings, messages: OaiMessage[], signal: Abor
     body: JSON.stringify({ model: settings.model, messages, tools: [AX_TOOL], temperature: 0.2, stream: false }),
     signal,
   })
-  if (!response.ok) throw new ModelError(errorDetail(await response.text(), response.status), response.status)
+  if (!response.ok) {
+    const failure = readErrorBody(await response.text(), response.status)
+    throw new ModelError(failure.detail, response.status, false, false, failure.usage)
+  }
   const body = (await response.json()) as {
     choices?: { message?: { content?: string | null; tool_calls?: OaiToolCall[] } }[]
   }

@@ -78,6 +78,28 @@ export function promptBudget(contextWindow: number): number {
   return Math.max(1024, window - reserve)
 }
 
+/**
+ * Share of the context window held back when a send is rejected for overflowing
+ * the model context. Larger than the usual 20% (which is also capped at 4096).
+ */
+export const OVERFLOW_PROMPT_RESERVE = 0.45
+
+/**
+ * Prompt budget for the one tighter retry after a context-overflow rejection.
+ * About 45% of the window stays reserved, and the result stays under the usual
+ * `promptBudget`. A normal window still leaves at least 1024 tokens. A window
+ * so small that the 1024 floor would erase the difference keeps one token of
+ * slack under the usual budget.
+ */
+export function overflowPromptBudget(contextWindow: number): number {
+  const window = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 32_768
+  const ordinary = promptBudget(window)
+  const reserve = Math.round(window * OVERFLOW_PROMPT_RESERVE)
+  const tight = Math.max(1024, window - reserve)
+  if (tight < ordinary) return tight
+  return Math.max(1, ordinary - 1)
+}
+
 export function estimateText(text: string): number {
   let tokens = 0
   for (const char of text) {

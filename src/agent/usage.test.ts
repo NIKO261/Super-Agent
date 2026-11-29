@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { estimateMessages, estimateUsage, fitMessages, formatPercent, formatTokens, mergeUsage, parseUsage, promptBudget, readModels, emptyUsage } from './usage'
+import { estimateMessages, estimateUsage, fitMessages, formatPercent, formatTokens, mergeUsage, overflowPromptBudget, parseUsage, OVERFLOW_PROMPT_RESERVE, promptBudget, readModels, emptyUsage } from './usage'
 import type { OaiMessage } from './openai'
 
 describe('usage', () => {
@@ -63,6 +63,16 @@ describe('usage', () => {
   it('keeps a 1M window open and does not price an image as its base64', () => {
     expect(promptBudget(1_000_000)).toBe(995_904)
     expect(promptBudget(32_768)).toBe(28_672)
+    expect(OVERFLOW_PROMPT_RESERVE).toBeGreaterThanOrEqual(0.4)
+    expect(OVERFLOW_PROMPT_RESERVE).toBeLessThanOrEqual(0.5)
+    expect(overflowPromptBudget(32_768)).toBe(32_768 - Math.round(32_768 * OVERFLOW_PROMPT_RESERVE))
+    expect(overflowPromptBudget(1_000_000)).toBe(1_000_000 - Math.round(1_000_000 * OVERFLOW_PROMPT_RESERVE))
+    expect(overflowPromptBudget(32_768)).toBeLessThan(promptBudget(32_768))
+    expect(overflowPromptBudget(1_000_000)).toBeGreaterThanOrEqual(1024)
+    expect(overflowPromptBudget(8192)).toBeLessThan(promptBudget(8192))
+    expect(overflowPromptBudget(1024)).toBeLessThan(promptBudget(1024))
+    expect(overflowPromptBudget(1024)).toBeGreaterThanOrEqual(1)
+    expect(overflowPromptBudget(0)).toBe(overflowPromptBudget(32_768))
     const bulky = { role: 'user' as const, content: 'a'.repeat(200_000) }
     const picture = 'data:image/png;base64,' + 'a'.repeat(400_000)
     const image = {
