@@ -1,6 +1,6 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import type { VerificationState } from '../model/verification'
-import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget } from './budget'
+import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget, overflowBudgetStopMessage } from './budget'
 import { chat, isContextOverflowError, type AssistantDraft, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { fittedPayload, overflowPayloadFit, pendingTranscript, type PayloadFit } from './preview'
 import { wantsFrontend, type PromptMode } from './prompt'
@@ -173,8 +173,9 @@ export async function resumeTurn(options: {
         const liveRate = seconds > 0.2 ? estimateText(text) / seconds : 0
         options.onUpdate({ content, tools: tools.slice(), liveRate })
       }
-      // A failed call still uses up the turn's allowance. The overflow rejection
-      // does not: the tighter retry below occupies this same slot.
+      // A failed call still uses up the turn's allowance. An overflow rejection
+      // shares that slot with the one tighter retry, so the count stays put
+      // until the retry is sent or the token cap skips it.
       let draft: AssistantDraft
       try {
         try {
@@ -186,8 +187,27 @@ export async function resumeTurn(options: {
             const seconds = Math.max((performance.now() - mark) / 1000, 0.05)
             options.onUpdate({ content, tools: tools.slice(), settled: { usage: error.usage, seconds } })
           }
+          const tighter = payloadFor(overflowPayloadFit(options.settings.contextWindow))
+          const nextPromptTokens = estimateMessages(tighter)
+          // Same request slot as the rejected send. Incrementing here would
+          // make the request cap block a retry that is still allowed.
+          const retryDecision = checkBudget({
+            maxRequests: options.settings.maxRequests,
+            maxSessionTokens: options.settings.maxSessionTokens,
+            requestsSent,
+            sessionTokens,
+            nextPromptTokens,
+          })
+          if (!retryDecision.ok) {
+            requestsSent += 1
+            const note = overflowBudgetStopMessage(retryDecision, options.settings, sessionTokens, nextPromptTokens)
+            content = content ? `${content}\n\n${note}` : note
+            transcript.push({ role: 'assistant', content })
+            options.onUpdate({ content, tools: tools.slice() })
+            return result({ stopped: 'budget' })
+          }
           mark = performance.now()
-          draft = await chat(options.settings, payloadFor(overflowPayloadFit(options.settings.contextWindow)), options.signal, onDelta)
+          draft = await chat(options.settings, tighter, options.signal, onDelta)
         }
       } catch (error) {
         requestsSent += 1
