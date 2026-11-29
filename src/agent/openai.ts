@@ -305,6 +305,17 @@ function headers(settings: Settings): Headers {
   return result
 }
 
+/** The exact payload `rewrite` posts. Inline budget estimates this, and nothing else. */
+export function rewriteMessages(file: string, selection: string, instruction: string): OaiMessage[] {
+  return [
+    {
+      role: 'system',
+      content: rewriteSystem(file, instruction),
+    },
+    { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
+  ]
+}
+
 export async function rewrite(
   settings: Settings,
   file: string,
@@ -313,13 +324,7 @@ export async function rewrite(
   signal: AbortSignal,
 ): Promise<{ text: string; usage: TokenUsage; seconds: number }> {
   const started = performance.now()
-  const messages: OaiMessage[] = [
-    {
-      role: 'system',
-      content: rewriteSystem(file, instruction),
-    },
-    { role: 'user', content: `File: ${file}\nInstruction: ${instruction}\nSelection:\n${selection}` },
-  ]
+  const messages = rewriteMessages(file, selection, instruction)
   const response = await send(settings, 'chat/completions', {
     method: 'POST',
     headers: headers(settings),

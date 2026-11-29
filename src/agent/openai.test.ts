@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sse, streamResponse, textChunks } from '../test/helpers'
-import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, retryPolicy, rewrite, stripThink, type OaiToolCall, type Settings } from './openai'
+import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, retryPolicy, rewrite, rewriteMessages, stripThink, type OaiToolCall, type Settings } from './openai'
 import { readModels, suggestContext } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'm', apiKey: 'k' }
@@ -231,7 +231,8 @@ describe('rewrite', () => {
     vi.stubGlobal('fetch', fetchMock)
     const result = await rewrite(settings, 'a.ts', 'const a = 0', 'make it 1', signal())
     expect(result.text).toBe('const a = 1')
-    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { content: string }[] }
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { messages: { role: string; content: string }[] }
+    expect(body.messages).toEqual(rewriteMessages('a.ts', 'const a = 0', 'make it 1'))
     expect(body.messages[0]?.content).not.toContain('visible UI')
   })
 

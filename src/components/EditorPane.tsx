@@ -1,12 +1,13 @@
 import { diffLines } from 'diff'
 import { X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { rewrite } from '../agent/openai'
+import { planInlineRewrite } from '../agent/inline-rewrite'
 import { editorSurface } from '../editor/surface'
 import { ensureMonaco, monaco } from '../editor/setup'
 import { selectionForMatch } from '../search/open'
 import { languageOf } from '../lib/language'
 import { useIde } from '../model/store'
+import { snapshotUsage } from '../model/turn-recovery'
 import { isDesktop } from '../workspace/desktop'
 import { workspaceTitle } from '../workspace/project'
 import type { DirEntry } from '../workspace/types'
@@ -187,11 +188,27 @@ export function EditorPane() {
     const selection = editor?.getSelection()
     if (!editor || !path || !model || !selection || !inline?.value.trim()) return
     const selected = model.getValueInRange(selection)
+    const instruction = inline.value.trim()
+    const ide = useIde.getState()
+    const counted = snapshotUsage(ide.sessions.find((item) => item.id === ide.activeSessionId)?.usage)
+    // Same session total agent send uses. Checked before the box goes busy, so a block leaves the selection and the open prompt alone.
+    const planned = planInlineRewrite({
+      maxSessionTokens: ide.settings.maxSessionTokens,
+      maxRequests: ide.settings.maxRequests,
+      sessionTokens: counted.promptTokens + counted.completionTokens,
+      file: path,
+      selection: selected,
+      instruction,
+    })
+    if (!planned.ok) {
+      ide.setStatus(planned.status)
+      return
+    }
     setInline({ ...inline, busy: true })
     const controller = new AbortController()
     inlineAbort.current = controller
     try {
-      const result = await rewrite(useIde.getState().settings, path, selected, inline.value.trim(), controller.signal)
+      const result = await planned.run(useIde.getState().settings, controller.signal)
       if (controller.signal.aborted) return
       useIde.getState().recordUsage(result.usage, result.seconds, 'edit')
       let next = result.text
