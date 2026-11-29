@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { VerificationState } from '../model/verification'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
-import { runTurn } from './loop'
+import { BUDGET_STOP_SUFFIX } from './budget'
+import { runTurn, stripPauseNote, transcriptBeforePause } from './loop'
 import { isContextOverflowError, ModelError, type OaiMessage, type Settings } from './openai'
 import { buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
 import { MAX_ROUNDS } from './rounds'
@@ -246,6 +247,197 @@ describe('context overflow refit', () => {
     expect(JSON.stringify(result.transcript)).toContain('hi')
     expect(JSON.stringify(result.transcript)).not.toContain('Older tool results were truncated')
   })
+
+  it('skips the tighter retry when overflow usage plus that prompt would meet the token cap', async () => {
+    const history: OaiMessage[] = []
+    const user = '现在'
+    const usage = 4_000
+    const chosen = crossingCap(history, user, 0, usage)
+    const turnSettings: Settings = { ...settings, maxSessionTokens: chosen.cap }
+    const settled: TokenUsage[] = []
+    const fetchMock = vi.fn().mockResolvedValueOnce(overflowBody({ prompt_tokens: usage, completion_tokens: 0 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings: turnSettings,
+      transcript: history,
+      user,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(estimateMessages(sentMessages(fetchMock.mock.calls[0] ?? []))).toBe(chosen.ordinary)
+    expect(result.stopped).toBe('budget')
+    expect(result.error).toBeUndefined()
+    expect(result.requestsSent).toBe(1)
+    expect(settled.map((item) => item.promptTokens)).toEqual([usage])
+    expect(result.content).toContain('模型拒绝了这次发送，因为上下文超出窗口')
+    expect(result.content).toContain('更紧的重试没有发送')
+    expect(result.content).toContain(`本会话估计 token 已用 ${formatTokens(usage)}，这一条约 ${formatTokens(chosen.tight)}，会达到上限 ${formatTokens(chosen.cap)}`)
+    expect(result.content).not.toContain('到达上限')
+    expectOverflowBudgetNote(result.content)
+    expect(stripPauseNote(result.content)).toBe('')
+    expect(transcriptBeforePause(result.transcript).at(-1)).toMatchObject({ role: 'user', content: user })
+    expect(JSON.stringify(transcriptBeforePause(result.transcript))).not.toContain('不会自己再请求')
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const preview = buildRequestPreview({
+      transcript: history,
+      user,
+      model: 'test',
+      contextWindow,
+      maxRequests: turnSettings.maxRequests,
+      maxSessionTokens: chosen.cap,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    expect(preview.estimatedTokens).toBe(chosen.ordinary)
+  })
+
+  it('skips the tighter retry when the rejected call usage already reaches the token cap', async () => {
+    const history: OaiMessage[] = []
+    const user = '现在'
+    const cap = capAboveOrdinary(history, user, 0)
+    const usage = cap
+    const settled: TokenUsage[] = []
+    const fetchMock = vi.fn().mockResolvedValueOnce(overflowBody({ prompt_tokens: usage, completion_tokens: 0 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings: { ...settings, maxSessionTokens: cap },
+      transcript: history,
+      user,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result.stopped).toBe('budget')
+    expect(result.error).toBeUndefined()
+    expect(result.requestsSent).toBe(1)
+    expect(settled.map((item) => item.promptTokens)).toEqual([usage])
+    expect(result.content).toContain(`本会话估计 token 已用 ${formatTokens(usage)}，到达上限 ${formatTokens(cap)}`)
+    expect(result.content).not.toContain('会达到上限')
+    expect(result.content).toContain('更紧的重试没有发送')
+    expectOverflowBudgetNote(result.content)
+    expect(stripPauseNote(result.content)).toBe('')
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+  })
+
+  it('skips the tighter retry when there is no overflow usage and the tighter prompt alone would meet the cap', async () => {
+    const history: OaiMessage[] = [
+      { role: 'user', content: '旧' },
+      { role: 'assistant', content: '短' },
+    ]
+    const user = '新'.repeat(18_000)
+    const chosen = capBetweenFits(history, user)
+    const fetchMock = vi.fn().mockResolvedValueOnce(overflowBody())
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings: { ...settings, maxSessionTokens: chosen.cap },
+      transcript: history,
+      user,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(estimateMessages(sentMessages(fetchMock.mock.calls[0] ?? []))).toBe(chosen.ordinary)
+    expect(estimateMessages(sentMessages(fetchMock.mock.calls[0] ?? []))).toBeLessThan(chosen.tight)
+    expect(result.stopped).toBe('budget')
+    expect(result.error).toBeUndefined()
+    expect(result.requestsSent).toBe(1)
+    expect(result.content).toContain(`本会话估计 token 已用 ${formatTokens(0)}，这一条约 ${formatTokens(chosen.tight)}，会达到上限 ${formatTokens(chosen.cap)}`)
+    expect(result.content).not.toContain('到达上限')
+    expectOverflowBudgetNote(result.content)
+    expect(stripPauseNote(result.content)).toBe('')
+    expect(transcriptBeforePause(result.transcript).map((message) => message.role)).toEqual(['user', 'assistant', 'user'])
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const preview = buildRequestPreview({
+      transcript: history,
+      user,
+      model: 'test',
+      contextWindow,
+      maxRequests: settings.maxRequests,
+      maxSessionTokens: chosen.cap,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    expect(preview.estimatedTokens).toBe(chosen.ordinary)
+    expect(preview.estimatedTokens).toBeLessThan(chosen.tight)
+  })
+
+  it('still refits once when no session token cap is set', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 0 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const open: Settings = {
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      apiKey: '',
+      contextWindow,
+      maxRequests: 2,
+    }
+    const result = await runTurn({
+      settings: open,
+      transcript: prior(charsThatSplit()),
+      user: '现在',
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.content).toBe('好')
+    expect(result.error).toBeUndefined()
+    expect(result.stopped).toBeUndefined()
+    expect(result.requestsSent).toBe(1)
+    expect(notice(sentMessages(fetchMock.mock.calls[0] ?? []))).toContain('This is request 1 of 2')
+    expect(notice(sentMessages(fetchMock.mock.calls[1] ?? []))).toContain('This is request 1 of 2')
+  })
+
+  it('keeps an earlier write when overflow usage already meets the cap', async () => {
+    const workspace = new MemoryWorkspace({})
+    const script = 'write a.txt\nhi\n.'
+    const cap = 50_000
+    const settled: TokenUsage[] = []
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse([
+        sse({
+          choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'ax', arguments: JSON.stringify({ script }) } }] } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        }),
+        'data: [DONE]\n\n',
+      ]))
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 80_000, completion_tokens: 0 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: cap },
+      transcript: [],
+      user: 'go',
+      signal: new AbortController().signal,
+      io: ioFor(workspace),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.stopped).toBe('budget')
+    expect(result.error).toBeUndefined()
+    expect(result.requestsSent).toBe(2)
+    expect(result.edits.map((edit) => edit.path)).toEqual(['a.txt'])
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    expect(settled.map((item) => item.promptTokens)).toEqual([100, 80_000])
+    expect(result.content).toContain(`到达上限 ${formatTokens(cap)}`)
+    expect(result.content).toContain('上下文超出')
+    expectOverflowBudgetNote(result.content)
+    expect(stripPauseNote(result.content)).toBe('')
+    expect(transcriptBeforePause(result.transcript).at(-1)?.role).toBe('tool')
+    expect(JSON.stringify(result.transcript)).toContain('hi')
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+  })
 })
 
 function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number }): Response {
@@ -330,4 +522,79 @@ function streamFlag(call: unknown[]): boolean {
 function notice(messages: { role: string; content?: unknown }[]): string {
   const found = messages.find((message) => message.role === 'system' && String(message.content).startsWith('Current budget'))
   return String(found?.content ?? '')
+}
+
+function expectOverflowBudgetNote(content: string): void {
+  expect(content.endsWith(BUDGET_STOP_SUFFIX)).toBe(true)
+  expect(content).toContain('上下文超出')
+  expect(content).toContain('更紧的重试没有发送')
+  expect(content).toContain('这是估计，不会自己再请求')
+  expect(content).not.toContain('自动')
+  expect(content).not.toContain('\n')
+}
+
+function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
+  const stored = JSON.stringify(transcript)
+  return !stored.includes('Earlier conversation was omitted') && !stored.includes('Older tool results were truncated')
+}
+
+function promptTokens(
+  history: readonly OaiMessage[],
+  user: string,
+  cap: number,
+  sessionTokens: number,
+  tight: boolean,
+  maxRequests = settings.maxRequests,
+): number {
+  return estimateMessages(fittedPayload(
+    [...history, { role: 'user', content: user }],
+    'default',
+    contextWindow,
+    undefined,
+    { maxRequests, maxSessionTokens: cap, requestsSent: 0, sessionTokens },
+    { round: 0, maxRounds: MAX_ROUNDS },
+    undefined,
+    tight ? overflowPayloadFit(contextWindow) : null,
+  ))
+}
+
+/** Cap where the ordinary send still fits, and usage plus the tighter estimate meets it. */
+function crossingCap(history: readonly OaiMessage[], user: string, sessionTokens: number, usage: number): { cap: number; ordinary: number; tight: number } {
+  const after = sessionTokens + usage
+  let cap = after + 1
+  let ordinary = 0
+  let tight = 0
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    ordinary = promptTokens(history, user, cap, sessionTokens, false)
+    tight = promptTokens(history, user, cap, after, true)
+    const projected = after + tight
+    if (projected === cap && sessionTokens + ordinary < cap && after < cap) return { cap, ordinary, tight }
+    cap = projected
+  }
+  throw new Error(`no token cap blocks only the tighter retry (ordinary ${ordinary}, tight ${tight}, cap ${cap})`)
+}
+
+/** A cap the ordinary prompt still fits under, so a rejected call can report usage that lands on it. */
+function capAboveOrdinary(history: readonly OaiMessage[], user: string, sessionTokens: number): number {
+  let cap = 20_000
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const ordinary = promptTokens(history, user, cap, sessionTokens, false)
+    if (sessionTokens + ordinary < cap) return cap
+    cap = sessionTokens + ordinary + 1_000
+  }
+  throw new Error('ordinary prompt does not fit under a raised token cap')
+}
+
+/** Cap the ordinary fit still clears and the tighter fit meets, with no usage added. */
+function capBetweenFits(history: readonly OaiMessage[], user: string): { cap: number; ordinary: number; tight: number } {
+  let cap = 30_000
+  let ordinary = 0
+  let tight = 0
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    ordinary = promptTokens(history, user, cap, 0, false)
+    tight = promptTokens(history, user, cap, 0, true)
+    if (ordinary < cap && tight >= cap && tight > ordinary) return { cap, ordinary, tight }
+    cap = tight
+  }
+  throw new Error(`tighter fit is not above the ordinary fit (ordinary ${ordinary}, tight ${tight}, cap ${cap})`)
 }

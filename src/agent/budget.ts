@@ -62,6 +62,34 @@ export function budgetStopMessage(block: BudgetBlock, limits: BudgetLimits): str
   return `${why}${BUDGET_STOP_SUFFIX}`
 }
 
+const OVERFLOW_RETRY_SKIPPED = '模型拒绝了这次发送，因为上下文超出窗口。更紧的重试没有发送，因为'
+
+/**
+ * Pause when a context-overflow rejection will not be sent again on a tighter
+ * fit, because that send would meet or pass the session token cap.
+ * Continue strips a note that ends with `BUDGET_STOP_SUFFIX`. This stays one
+ * paragraph so that strip still finds the note.
+ */
+export function overflowBudgetStopMessage(
+  block: BudgetBlock,
+  limits: BudgetLimits,
+  sessionTokens: number,
+  nextPromptTokens: number,
+): string {
+  const tokenLimit = activeLimit(limits.maxSessionTokens)
+  if (block.tokens && tokenLimit != null) {
+    const used = formatTokens(Math.max(0, finite(sessionTokens)))
+    const cap = formatTokens(tokenLimit)
+    if (finite(sessionTokens) >= tokenLimit) {
+      return `${OVERFLOW_RETRY_SKIPPED}本会话估计 token 已用 ${used}，到达上限 ${cap}${BUDGET_STOP_SUFFIX}`
+    }
+    const next = formatTokens(Math.max(0, finite(nextPromptTokens)))
+    return `${OVERFLOW_RETRY_SKIPPED}本会话估计 token 已用 ${used}，这一条约 ${next}，会达到上限 ${cap}${BUDGET_STOP_SUFFIX}`
+  }
+  const reason = budgetStopMessage(block, limits).slice(0, -BUDGET_STOP_SUFFIX.length)
+  return `${OVERFLOW_RETRY_SKIPPED}${reason}${BUDGET_STOP_SUFFIX}`
+}
+
 export function budgetStartMessage(block: BudgetBlock, limits: BudgetLimits, sessionTokens: number, nextPromptTokens: number): string {
   const tokenLimit = activeLimit(limits.maxSessionTokens)
   if (block.tokens && tokenLimit != null) {
