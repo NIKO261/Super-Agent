@@ -206,6 +206,9 @@ describe('isTestCommand', () => {
       'pytest --failed-first',
       'pytest --cache-clear',
       'pytest --cache-clear tests',
+      'pytest --setup-show',
+      'pytest --setup-show tests',
+      'pytest --setup-only',
       'pytest --looponfail=false',
       'pytest -o addopts=--lf',
       'pytest -o addopts=--ff',
@@ -599,6 +602,12 @@ describe('isTestCommand', () => {
       'pytest --funcargs',
       'pytest --fixtures-per-test',
       'pytest --markers',
+      'pytest --setup-plan',
+      'pytest --setup-plan tests',
+      'python -m pytest --setup-plan',
+      'uv run pytest --setup-plan',
+      'poetry run pytest --setup-plan',
+      'pytest.exe --setup-plan',
       'python -m pytest --cache-show',
       'uv run pytest --fixtures',
       'uvx pytest --markers',
@@ -1236,6 +1245,12 @@ describe('verdicts', () => {
       'pytest --funcargs',
       'pytest --fixtures-per-test',
       'pytest --markers',
+      'pytest --setup-plan',
+      'pytest --setup-plan tests',
+      'python -m pytest --setup-plan',
+      'uv run pytest --setup-plan',
+      'poetry run pytest --setup-plan',
+      'pytest.exe --setup-plan',
       'python -m pytest --cache-show',
       'uv run pytest --fixtures',
       'uvx pytest --markers',
@@ -1255,6 +1270,7 @@ describe('verdicts', () => {
       'pytest tests',
       'pytest --lf',
       'pytest --cache-clear',
+      'pytest --setup-show',
       'python -m pytest',
       'uv run pytest',
       'poetry run pytest',
@@ -1271,6 +1287,116 @@ describe('verdicts', () => {
       expect(edited.lastTest?.fresh, command).toBe(false)
       expect(formatVerificationLabel(edited), command).toBe('测试已过期 · 此前 exit 0')
     }
+  })
+
+  it('does not record pytest inspect or collect-only flags that arrive through addopts', () => {
+    const commands = ['pytest', 'pytest tests', 'python -m pytest', 'uv run pytest', 'poetry run pytest', 'pipenv run pytest']
+    const flags = [
+      '--collect-only',
+      '--co',
+      '--cache-show',
+      '--fixtures',
+      '--funcargs',
+      '--fixtures-per-test',
+      '--markers',
+      '--setup-plan',
+    ]
+    for (const flag of flags) {
+      for (const command of commands) {
+        for (const sources of [{ configAddopts: flag }, { envAddopts: flag }]) {
+          const shown = recordExec(emptyVerification(), { command, code: 0, output: '3 passed', pytestSources: sources })
+          expect(shown.lastTest, `${command} ${flag}`).toBeNull()
+          expect(formatVerificationLabel(shown), `${command} ${flag}`).toBe('命令成功 · exit 0')
+          expect(formatVerificationLabel(shown), `${command} ${flag}`).not.toContain('测试通过')
+          expect(verificationVerdict(command, 0, 'ran', sources).testsPassed, `${command} ${flag}`).toBe(false)
+        }
+        for (const commandWithFlag of [`${command} -o addopts=${flag}`, `${command} --override-ini addopts=${flag}`]) {
+          const shown = after(commandWithFlag, 0, '3 passed')
+          expect(shown.lastTest, commandWithFlag).toBeNull()
+          expect(formatVerificationLabel(shown), commandWithFlag).toBe('命令成功 · exit 0')
+          expect(verificationVerdict(commandWithFlag, 0).testsPassed, commandWithFlag).toBe(false)
+        }
+      }
+    }
+
+    for (const sources of [
+      { configAddopts: '--setup-plan tests' },
+      { configAddopts: '--collect-only tests' },
+      { envAddopts: '--setup-plan tests/test_app.py' },
+      { envAddopts: '--co tests' },
+    ]) {
+      const shown = recordExec(emptyVerification(), { command: 'pytest', code: 0, output: 'collected', pytestSources: sources })
+      expect(shown.lastTest, JSON.stringify(sources)).toBeNull()
+      expect(verificationVerdict('pytest', 0, 'ran', sources).testsPassed).toBe(false)
+    }
+    expect(isTestCommand('pytest --setup-plan tests')).toBe(false)
+    expect(isTestCommand('pytest --override-ini addopts="--setup-plan tests"')).toBe(false)
+    expect(isTestCommand('pytest -o addopts="--collect-only tests"')).toBe(false)
+    expect(isTestCommand('pytest -o=addopts=--setup-plan')).toBe(false)
+    expect(isTestCommand('pytest -oaddopts=--markers')).toBe(false)
+    expect(isTestCommand('pytest --override-ini=addopts=--co')).toBe(false)
+    expect(isTestCommand('python -m pytest --override-ini=addopts=--fixtures')).toBe(false)
+    expect(isTestCommand('uv run pytest -o addopts=--cache-show')).toBe(false)
+
+    const replaced = recordExec(emptyVerification(), {
+      command: 'pytest -o addopts=-q',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { configAddopts: '--collect-only' },
+    })
+    expect(replaced.lastTest).toMatchObject({ command: 'pytest -o addopts=-q', code: 0, fresh: true })
+    expect(formatVerificationLabel(replaced)).toBe('测试通过 · exit 0')
+    const edited = noteWorkspaceEdit(replaced, 'tests/test_app.py')
+    expect(edited.lastTest?.fresh).toBe(false)
+    expect(formatVerificationLabel(edited)).toBe('测试已过期 · 此前 exit 0')
+
+    const envRemains = recordExec(emptyVerification(), {
+      command: 'pytest -o addopts=-q',
+      code: 0,
+      pytestSources: { envAddopts: '--collect-only' },
+    })
+    expect(envRemains.lastTest).toBeNull()
+    expect(formatVerificationLabel(envRemains)).toBe('命令成功 · exit 0')
+
+    const envClearsConfig = recordExec(emptyVerification(), {
+      command: 'pytest',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { configAddopts: '--collect-only', envAddopts: '-o addopts=-q' },
+    })
+    expect(envClearsConfig.lastTest).toMatchObject({ command: 'pytest', code: 0, fresh: true })
+    expect(formatVerificationLabel(envClearsConfig)).toBe('测试通过 · exit 0')
+
+    const laterOverride = after('pytest -o addopts=--collect-only -o addopts=-q', 0, '3 passed')
+    expect(formatVerificationLabel(laterOverride)).toBe('测试通过 · exit 0')
+    expect(isTestCommand('pytest -o addopts=-q -o addopts=--setup-plan')).toBe(false)
+
+    const setupShow = recordExec(emptyVerification(), {
+      command: 'pytest',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { configAddopts: '--setup-show' },
+    })
+    expect(setupShow.lastTest).toMatchObject({ command: 'pytest', code: 0, fresh: true })
+    expect(formatVerificationLabel(setupShow)).toBe('测试通过 · exit 0')
+    expect(noteWorkspaceEdit(setupShow, 'tests/test_app.py').lastTest?.fresh).toBe(false)
+
+    const cacheClear = recordExec(emptyVerification(), {
+      command: 'pytest tests',
+      code: 0,
+      output: '3 passed',
+      pytestSources: { envAddopts: '--cache-clear' },
+    })
+    expect(formatVerificationLabel(cacheClear)).toBe('测试通过 · exit 0')
+    expect(noteWorkspaceEdit(cacheClear, 'tests/test_app.py').lastTest?.fresh).toBe(false)
+
+    expect(isTestCommand('pytest', { configAddopts: '--setup-only' })).toBe(true)
+    expect(isTestCommand('pytest --setup-show')).toBe(true)
+    expect(isTestCommand('pytest --setup-only')).toBe(true)
+    expect(isTestCommand('python -m unittest -f', { configAddopts: '--collect-only', envAddopts: '--setup-plan' })).toBe(true)
+    expect(isTestCommand('mvn -f pom.xml test', { configAddopts: '--collect-only' })).toBe(true)
+    expect(isTestCommand('npm test | tee out.txt')).toBe(false)
+    expect(isTestCommand('pytest && echo done')).toBe(false)
   })
 
   it('records rejected and aborted attempts without claiming tests ran', () => {
