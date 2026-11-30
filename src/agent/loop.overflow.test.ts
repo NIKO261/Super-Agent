@@ -556,6 +556,138 @@ describe('context overflow refit', () => {
     expect(estimateMessages(retry)).toBeLessThan(estimateMessages(first))
   })
 
+  it('drops an earlier picture on the overflow retry and leaves the transcript whole', async () => {
+    const earlierPicture = `data:image/png;base64,${'A'.repeat(80)}`
+    const latestPicture = `data:image/png;base64,${'B'.repeat(80)}`
+    const earlier = pictureMessage('旧图', earlierPicture)
+    const latest = pictureMessage('新图', latestPicture)
+    const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
+    const transcript: OaiMessage[] = [
+      earlier,
+      { role: 'user', content: '中'.repeat(30_000) },
+      latest,
+      toolCall('c1', 'pwd'),
+      { role: 'tool', tool_call_id: 'c1', content: 'd src' },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'pwd', output: 'd src', status: 'ok', edits: [edit] }]
+    const workspace = new MemoryWorkspace({ 'a.txt': 'hi\n' })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 0 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      unsavedPaths,
+      signal: new AbortController().signal,
+      io: ioFor(workspace),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.requestsSent).toBe(1)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(JSON.stringify(first)).toContain(earlierPicture)
+    expect(JSON.stringify(first)).toContain(latestPicture)
+    expect(JSON.stringify(first)).not.toContain('Earlier attached pictures were omitted')
+    expect(JSON.stringify(retry)).not.toContain(earlierPicture)
+    expect(JSON.stringify(retry)).toContain(latestPicture)
+    expect(retry.find((message) => JSON.stringify(message.content).includes(latestPicture))?.content).toEqual(latest.content)
+    const pictureNotice = systemText(retry, 'Earlier attached pictures were omitted')
+    expect(pictureNotice).toContain('Earlier attached pictures were omitted')
+    expect(pictureNotice).toContain('Do not assume you can still see them')
+    expect(pictureNotice).not.toContain('base64')
+    expect(pictureNotice).not.toContain('data:image')
+    expect(pictureNotice).not.toContain(earlierPicture)
+    expect(notice(retry)).toContain('This is request 1 of 2')
+    expect(notice(retry)).toContain(`Session tokens already used are about ${formatTokens(2500)}`)
+    expect(JSON.stringify(retry)).toContain('Unsaved editor buffers')
+    expect(JSON.stringify(retry)).toContain('src/app.ts')
+    expect(result.transcript).toContain(earlier)
+    expect(result.transcript).toContain(latest)
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const ordinary = fittedPayload(
+      transcript,
+      'default',
+      contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(ordinary).toContain(earlier)
+    expect(estimateMessages(first)).toBe(estimateMessages(ordinary))
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow,
+      unsavedPaths,
+      maxRequests: settings.maxRequests,
+      maxSessionTokens: settings.maxSessionTokens,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    expect(preview.kept.some((line) => line.label.includes('图片'))).toBe(true)
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(JSON.stringify(preview)).not.toContain('Earlier attached pictures were omitted')
+  })
+
+  it('does not send a third time when dropping earlier pictures still overflows', async () => {
+    const earlierPicture = `data:image/png;base64,${'C'.repeat(80)}`
+    const latestPicture = `data:image/png;base64,${'D'.repeat(80)}`
+    const earlier = pictureMessage('旧图', earlierPicture)
+    const latest = pictureMessage('新图', latestPicture)
+    const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
+    const transcript: OaiMessage[] = [
+      earlier,
+      { role: 'user', content: '中'.repeat(30_000) },
+      latest,
+      toolCall('c1', 'pwd'),
+      { role: 'tool', tool_call_id: 'c1', content: 'd src' },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'pwd', output: 'd src', status: 'ok', edits: [edit] }]
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody())
+      .mockResolvedValueOnce(overflowBody())
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      unsavedPaths,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({ 'a.txt': 'hi\n' })),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(isContextOverflowError(result.error)).toBe(true)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(JSON.stringify(retry)).not.toContain(earlierPicture)
+    expect(JSON.stringify(retry)).toContain(latestPicture)
+    const pictureNotice = systemText(retry, 'Earlier attached pictures were omitted')
+    expect(pictureNotice).toContain('Do not assume you can still see them')
+    expect(pictureNotice).not.toContain('base64')
+    expect(pictureNotice).not.toContain(earlierPicture)
+    expect(result.transcript).toContain(earlier)
+    expect(result.transcript).toContain(latest)
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    expect(JSON.stringify(result.transcript)).not.toContain('Unsaved editor buffers')
+    expect(JSON.stringify(result.transcript)).not.toContain('src/app.ts')
+  })
+
   it('does not send a third time when the shortened latest result still overflows', async () => {
     const huge = hugeLatestLog()
     const transcript: OaiMessage[] = [
@@ -686,8 +818,24 @@ function expectOverflowBudgetNote(content: string): void {
 function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
   const stored = JSON.stringify(transcript)
   return !stored.includes('Earlier conversation was omitted')
+    && !stored.includes('Earlier attached pictures were omitted')
     && !stored.includes('Older tool results were truncated')
     && !stored.includes('Tool results were truncated')
+}
+
+function pictureMessage(text: string, url: string): OaiMessage {
+  return {
+    role: 'user',
+    content: [
+      { type: 'text', text },
+      { type: 'image_url', image_url: { url } },
+    ],
+  }
+}
+
+function systemText(messages: { role: string; content?: unknown }[], prefix: string): string {
+  const found = messages.find((message) => message.role === 'system' && String(message.content).startsWith(prefix))
+  return String(found?.content ?? '')
 }
 
 function hugeLatestLog(): string {
