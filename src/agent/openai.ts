@@ -65,35 +65,6 @@ export const retryPolicy = { retries: 2, baseMs: 700 }
 
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504])
 
-export async function chat(
-  settings: Settings,
-  messages: OaiMessage[],
-  signal: AbortSignal,
-  onDelta: (text: string) => void,
-): Promise<AssistantDraft> {
-  for (let attempt = 0; ; attempt += 1) {
-    let streamed = false
-    try {
-      try {
-        return await chatStream(settings, messages, signal, (text) => {
-          streamed = true
-          onDelta(text)
-        })
-      } catch (error) {
-        // Servers that reject streaming get one plain completion of the same messages.
-        // A context overflow is left for the caller, which refits a smaller prompt once.
-        if (error instanceof ModelError && error.retryPlain && !streamed && !isContextOverflowError(error)) {
-          return await chatOnce(settings, messages, signal)
-        }
-        throw error
-      }
-    } catch (error) {
-      if (streamed || signal.aborted || attempt >= retryPolicy.retries || !isTransient(error)) throw error
-      await pause(retryPolicy.baseMs * (attempt + 1), signal)
-    }
-  }
-}
-
 function isTransient(error: unknown): boolean {
   if (!(error instanceof ModelError)) return false
   return error.status === undefined ? error.network : RETRYABLE.has(error.status)
@@ -110,6 +81,61 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done)
   })
+}
+
+/**
+ * One completion. Streaming is tried first; a 400 that only rejects streaming
+ * falls back to one plain request of the same messages. That pair is one attempt.
+ * Transient failures retry the whole attempt. Text that already streamed, an abort,
+ * and a context overflow do not. A 500 that only mentions context length still retries.
+ * Provider usage from each reported attempt is summed. A failed attempt with none is
+ * not estimated. A successful body that omits usage is estimated, as a single success is.
+ */
+export async function chat(
+  settings: Settings,
+  messages: OaiMessage[],
+  signal: AbortSignal,
+  onDelta: (text: string) => void,
+): Promise<AssistantDraft> {
+  let spent: TokenUsage | null = null
+  let spentSeconds = 0
+  const counted = new WeakSet<object>()
+  const remember = (error: unknown, started: number) => {
+    if (!(error instanceof ModelError) || !error.usage || counted.has(error)) return
+    counted.add(error)
+    spent = addUsage(spent, error.usage)
+    spentSeconds += elapsed(started, 0)
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    let streamed = false
+    let started = performance.now()
+    try {
+      try {
+        const draft = await chatStream(settings, messages, signal, (text) => {
+          streamed = true
+          onDelta(text)
+        })
+        return includeSpent(draft, spent, spentSeconds)
+      } catch (error) {
+        // Servers that reject streaming get one plain completion of the same messages.
+        // A context overflow is left for the caller, which refits a smaller prompt once.
+        if (error instanceof ModelError && error.retryPlain && !streamed && !isContextOverflowError(error)) {
+          remember(error, started)
+          started = performance.now()
+          const draft = await chatOnce(settings, messages, signal)
+          return includeSpent(draft, spent, spentSeconds)
+        }
+        throw error
+      }
+    } catch (error) {
+      remember(error, started)
+      if (streamed || signal.aborted || attempt >= retryPolicy.retries || !isTransient(error)) {
+        throw chargeError(error, spent, spentSeconds)
+      }
+      await pause(retryPolicy.baseMs * (attempt + 1), signal)
+      if (signal.aborted) throw chargeError(error, spent, spentSeconds)
+    }
+  }
 }
 
 /** fetch, with connection failures turned into a ModelError the UI can explain. Aborts pass through. */
@@ -176,9 +202,9 @@ export class ModelError extends Error {
   retryPlain: boolean
   status?: number
   network: boolean
-  /** Provider usage on a rejected completion, when the error body included it. */
+  /** Provider usage on a rejected completion. Chat and rewrite replace this with the sum of reported attempts. */
   usage?: TokenUsage
-  /** Seconds covering the attempts included in `usage`, when rewrite summed them. */
+  /** Seconds covering the attempts included in `usage`. */
   seconds?: number
   constructor(message: string, status?: number, retryPlain = false, network = false, usage?: TokenUsage | null) {
     super(message)
@@ -357,14 +383,28 @@ function chargeError(error: unknown, spent: TokenUsage | null, seconds: number):
   return error
 }
 
-/** Provider usage a rewrite already spent, including attempts before an abort. */
-export function reportedRewriteUsage(error: unknown): SpentUsage | null {
+function includeSpent(draft: AssistantDraft, spent: TokenUsage | null, spentSeconds: number): AssistantDraft {
+  if (!spent) return draft
+  return {
+    ...draft,
+    usage: addUsage(spent, draft.usage),
+    seconds: spentSeconds + draft.seconds,
+  }
+}
+
+/** Provider usage a chat or rewrite already spent, including attempts before an abort. */
+export function reportedSpentUsage(error: unknown): SpentUsage | null {
   if (error instanceof ModelError) {
     if (!error.usage) return null
     return { usage: error.usage, seconds: error.seconds && error.seconds > 0 ? error.seconds : 0.05 }
   }
   if (typeof error === 'object' && error) return spentOnError.get(error) ?? null
   return null
+}
+
+/** Rewrite name for `reportedSpentUsage`. */
+export function reportedRewriteUsage(error: unknown): SpentUsage | null {
+  return reportedSpentUsage(error)
 }
 
 function stopRewrite(error: unknown, attempt: number, signal: AbortSignal): boolean {

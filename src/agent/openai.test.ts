@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sse, streamResponse, textChunks } from '../test/helpers'
-import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, reportedRewriteUsage, retryPolicy, rewrite, rewriteMessages, stripThink, type OaiToolCall, type Settings } from './openai'
-import { readModels, suggestContext } from './usage'
+import { applyToolDelta, chat, isContextOverflowError, listModels, ModelError, reportedRewriteUsage, reportedSpentUsage, retryPolicy, rewrite, rewriteMessages, stripThink, type OaiToolCall, type Settings } from './openai'
+import { estimateUsage, readModels, suggestContext } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'm', apiKey: 'k' }
 const signal = () => new AbortController().signal
@@ -173,6 +173,154 @@ describe('errors and retries', () => {
     const error = await chat(settings, [], controller.signal, () => undefined).catch((caught: unknown) => caught)
     expect((error as Error).name).toBe('AbortError')
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('chat usage across retries', () => {
+  it('retries a 429 and then returns the sum of both reported usages', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(429, 'rate limit', { prompt: 10, completion: 1, cached: 4 }))
+      .mockResolvedValueOnce(streamResponse([
+        sse({
+          choices: [{ delta: { content: 'ok' } }],
+          usage: { prompt_tokens: 8, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 3 } },
+        }),
+        'data: [DONE]\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const draft = await chat(settings, [{ role: 'user', content: 'hi' }], signal(), () => undefined)
+    expect(draft.content).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(draft.usage).toEqual({ promptTokens: 18, completionTokens: 6, cachedTokens: 7, cacheKnown: true, estimated: false })
+    for (const index of [0, 1]) {
+      const body = posted(fetchMock, index)
+      expect(body.temperature).toBe(0.2)
+      expect(body.stream).toBe(true)
+      expect(body.tools).toBeDefined()
+      expect(body.messages).toEqual([{ role: 'user', content: 'hi' }])
+    }
+  })
+
+  it('sums only the attempts that reported usage', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(500, 'a', { prompt: 10, completion: 1, cached: 2 }))
+      .mockResolvedValueOnce(new Response('down', { status: 500 }))
+      .mockResolvedValueOnce(errorResponse(500, 'c', { prompt: 7, completion: 3, cached: 1 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await chat(settings, [{ role: 'user', content: 'hi' }], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+    expect(error).toBeInstanceOf(ModelError)
+    expect(error.status).toBe(500)
+    expect(error.usage).toEqual({ promptTokens: 17, completionTokens: 4, cachedTokens: 3, cacheKnown: true, estimated: false })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('adds an estimate only for a successful body that omitted usage', async () => {
+    const messages = [{ role: 'user' as const, content: 'hi' }]
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(429, 'rate limit', { prompt: 10, completion: 1, cached: 2 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('ok')))
+    vi.stubGlobal('fetch', fetchMock)
+    const draft = await chat(settings, messages, signal(), () => undefined)
+    const estimate = estimateUsage(messages, 'ok')
+    expect(draft.content).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(draft.usage).toEqual({
+      promptTokens: 10 + estimate.promptTokens,
+      completionTokens: 1 + estimate.completionTokens,
+      cachedTokens: 2,
+      cacheKnown: false,
+      estimated: true,
+    })
+  })
+
+  it('does not estimate three 500s that omit usage', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => new Response('down', { status: 500 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const error = (await chat(settings, [], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+    expect(error).toBeInstanceOf(ModelError)
+    expect(error.status).toBe(500)
+    expect(error.usage).toBeUndefined()
+    expect(reportedSpentUsage(error)).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(retryPolicy.retries + 1)
+  })
+
+  it('does not retry auth, payment, or missing routes, and keeps reported usage', async () => {
+    for (const status of [401, 402, 403, 404]) {
+      const fetchMock = vi.fn().mockResolvedValue(errorResponse(status, `nope ${status}`, { prompt: 4, completion: 0 }))
+      vi.stubGlobal('fetch', fetchMock)
+      const error = (await chat(settings, [], signal(), () => undefined).catch((caught: unknown) => caught)) as ModelError
+      expect(error.status, String(status)).toBe(status)
+      expect(error.message, String(status)).toContain(`nope ${status}`)
+      expect(error.usage, String(status)).toMatchObject({ promptTokens: 4, completionTokens: 0, estimated: false })
+      expect(reportedSpentUsage(error)?.usage, String(status)).toEqual(error.usage)
+      expect(fetchMock, String(status)).toHaveBeenCalledTimes(1)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps usage from a billed stream rejection when the plain fallback succeeds', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errorResponse(400, 'stream unsupported', { prompt: 6, completion: 0 }))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: 'plain ok' } }],
+        usage: { prompt_tokens: 6, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 1 } },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const draft = await chat(settings, [{ role: 'user', content: 'hi' }], signal(), () => undefined)
+    expect(draft.content).toBe('plain ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(posted(fetchMock, 0).stream).toBe(true)
+    expect(posted(fetchMock, 1).stream).toBe(false)
+    expect(posted(fetchMock, 1).messages).toEqual(posted(fetchMock, 0).messages)
+    expect(draft.usage).toEqual({ promptTokens: 12, completionTokens: 2, cachedTokens: 1, cacheKnown: true, estimated: false })
+  })
+
+  it('exposes usage from a billed attempt when a later attempt is aborted', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) {
+        return errorResponse(429, 'rate limit', { prompt: 6, completion: 2, cached: 1 })
+      }
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await chat(settings, [{ role: 'user', content: 'hi' }], controller.signal, () => undefined).catch((caught: unknown) => caught)
+    expect((error as Error).name).toBe('AbortError')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const spent = reportedSpentUsage(error)
+    expect(spent?.usage).toEqual({
+      promptTokens: 6,
+      completionTokens: 2,
+      cachedTokens: 1,
+      cacheKnown: true,
+      estimated: false,
+    })
+    expect(reportedRewriteUsage(error)).toEqual(spent)
+    expect(spent?.seconds).toBeGreaterThan(0)
+  })
+
+  it('does not send again when the retry wait is aborted, and keeps the billed usage', async () => {
+    retryPolicy.baseMs = 300
+    const controller = new AbortController()
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      if (fetchMock.mock.calls.length === 1) {
+        setTimeout(() => controller.abort(), 20)
+        return errorResponse(500, 'unavailable', { prompt: 4, completion: 1 })
+      }
+      return streamResponse(textChunks('should-not'))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await chat(settings, [], controller.signal, () => undefined).catch((caught: unknown) => caught)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(controller.signal.aborted).toBe(true)
+    expect(error).toBeInstanceOf(ModelError)
+    expect((error as ModelError).status).toBe(500)
+    expect(reportedSpentUsage(error)?.usage).toMatchObject({ promptTokens: 4, completionTokens: 1, estimated: false })
   })
 })
 
