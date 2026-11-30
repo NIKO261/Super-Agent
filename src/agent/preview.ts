@@ -52,6 +52,13 @@ export const OMISSION_TASK_CHARS = 80
 export const OMISSION_DIGEST_ITEMS = 12
 
 const TRUNCATION_PREFIX = 'Older tool results were truncated to fit the context window'
+
+/**
+ * Same notice once the overflow fit has shortened a latest tool result.
+ * It does not say only older results were cut. Ordinary fits keep
+ * `TRUNCATION_PREFIX`.
+ */
+const TRUNCATION_WITH_LATEST_PREFIX = 'Tool results were truncated to fit the context window'
 const VERIFICATION_PREFIX = 'Current verification evidence'
 
 /**
@@ -66,10 +73,11 @@ const VERIFICATION_PREFIX = 'Current verification evidence'
 export const TOOL_RESULT_KEEP_CHARS = 1_600
 
 /**
- * Older tool-result cap for the one tighter retry after a context-overflow
+ * Tool-result cap for the one tighter retry after a context-overflow
  * rejection. Half of `TOOL_RESULT_KEEP_CHARS`. The excerpt is still a head,
- * `# +N`, and a tail, or the existing failure clip. The compose preview keeps
- * the ordinary cap.
+ * `# +N`, and a tail, or the existing failure clip. On this retry the same
+ * cap also applies to the latest tool result. The compose preview keeps the
+ * ordinary cap and still leaves that latest result whole.
  */
 export const OVERFLOW_TOOL_RESULT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS / 2
 
@@ -144,11 +152,14 @@ export function pendingTranscript(
  * When that fit would drop earlier turns, older tool results are shortened
  * first (head, `# +N`, tail; a mid-log failure line stays in that excerpt)
  * so more of the conversation can stay. Shortened text is a copy for this
- * request only. When turns are still dropped, a system
- * notice says how many, and names a short digest of those omitted turns
- * (clipped user tasks and workspace paths). The digest is rebuilt for this
- * request only. When any older tool result was shortened, a system notice
- * says those results are incomplete. When this session has last-test or
+ * request only. The overflow retry also shortens a latest tool result that
+ * is over its keep cap, with that same excerpt, and only for the request.
+ * When turns are still dropped, a system notice says how many, and names a
+ * short digest of those omitted turns (clipped user tasks and workspace paths).
+ * The digest is rebuilt for this request only. When a tool result was shortened,
+ * a system notice says those results are incomplete. An ordinary fit only
+ * shortens older results and says so. The overflow retry does not say "older"
+ * once a latest result was shortened too. When this session has last-test or
  * last-command evidence, a separate system notice describes it. A fresh failed
  * test, and a finished non-test command that exited non-zero, may include a
  * short redacted output clip in that notice. A later failed non-test command
@@ -179,22 +190,33 @@ export type PayloadFit = {
   /** History token budget. Omit to use `promptBudget`. */
   budget?: number
   /**
-   * Older tool-result keep cap, in characters. Omit to use `TOOL_RESULT_KEEP_CHARS`.
+   * Tool-result keep cap, in characters. Omit to use `TOOL_RESULT_KEEP_CHARS`.
    * The excerpt stays the existing head, `# +N`, and tail, or the failure clip.
+   * Ordinary fits apply it to older results. The overflow retry also applies
+   * it to the latest result.
    */
   toolKeepChars?: number
+  /**
+   * Shorten the latest tool results with the same excerpt as older ones.
+   * Set only by the context-overflow retry. Ordinary fits and the compose
+   * preview leave the results a mid-turn resume just produced whole.
+   */
+  shrinkLatestToolResults?: boolean
 }
 
 /**
  * Fit for the single retry after the model rejects a send as over its context
- * window. The reserve is about 45% of the window, and older tool results use a
- * smaller keep cap. Omission and truncation notices are the ordinary ones,
- * rebuilt for this tighter request.
+ * window. The reserve is about 45% of the window, and tool results use a
+ * smaller keep cap. A latest tool result longer than that cap is shortened
+ * with the same excerpt as an older one. Notices are rebuilt for this tighter
+ * request. When a latest result was shortened, the truncation notice does not
+ * say that only older results were cut.
  */
 export function overflowPayloadFit(contextWindow?: number): PayloadFit {
   return {
     budget: overflowPromptBudget(contextWindow ?? 32_768),
     toolKeepChars: OVERFLOW_TOOL_RESULT_KEEP_CHARS,
+    shrinkLatestToolResults: true,
   }
 }
 
@@ -210,6 +232,7 @@ function fitForRequest(
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   const windowBudget = historyBudget(contextWindow, fit)
   const keepChars = toolKeepChars(fit)
+  const shrinkLatest = fit?.shrinkLatestToolResults === true
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
@@ -218,7 +241,7 @@ function fitForRequest(
   const rounds = roundNoticeMessage(toolRound)
   const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
-  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars)
+  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest)
 
   let fitted = tighten(0)
   if (!limits) return fitted
@@ -259,22 +282,30 @@ function fitHistory(
   budget: number,
   reservedNotices: number,
   keepChars: number,
+  shrinkLatest: boolean,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
   const room = Math.max(1, budget - reservedNotices)
   const fitted = fitMessages(full, room)
   const dropped = droppedCounts(full, fitted)
-  if (dropped.messages <= 0 && dropped.turns <= 0) {
+  const dropping = dropped.messages > 0 || dropped.turns > 0
+  // Ordinary fits shrink older results only after a drop. The overflow retry
+  // also shrinks a latest result that is over the keep cap, even when the
+  // newest group was kept whole and nothing else was dropped.
+  if (!dropping && !shrinkLatest) {
     return { messages: seal(fitted), shortenedToolResults: 0 }
   }
 
-  const shrunk = shrinkOlderToolResults(full, keepChars)
+  let scope: 'older' | 'latest' | 'all' = 'older'
+  if (shrinkLatest) scope = dropping ? 'all' : 'latest'
+  const shrunk = shrinkOlderToolResults(full, keepChars, scope)
   if (shrunk.shortened === 0) {
+    if (!dropping) return { messages: seal(fitted), shortenedToolResults: 0 }
     const history = withOmissionNotice(full, fitted, budget, reservedNotices)
     return { messages: seal(history), shortenedToolResults: 0 }
   }
 
-  const truncation = truncationNotice()
+  const truncation = truncationNotice(shrunk.shortenedLatest > 0)
   const reserved = reservedNotices + estimateMessages([truncation])
   const shrunkFitted = fitMessages(shrunk.messages, Math.max(1, budget - reserved))
   const shrunkDropped = droppedCounts(shrunk.messages, shrunkFitted)
@@ -295,7 +326,7 @@ export function messageLabel(message: OaiMessage): string {
   if (message.role === 'system') {
     const text = textOf(message.content)
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
-    if (text.startsWith(TRUNCATION_PREFIX)) return '工具节选'
+    if (text.startsWith(TRUNCATION_PREFIX) || text.startsWith(TRUNCATION_WITH_LATEST_PREFIX)) return '工具节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     if (text.startsWith(UNSAVED_NOTICE_PREFIX)) return '未保存'
     if (text.startsWith(TOOL_ROUND_NOTICE_PREFIX)) return '轮次'
@@ -389,7 +420,7 @@ export function previewSummary(preview: RequestPreview): string {
 /**
  * The omission notice has to fit in the same prompt budget. `reserved` is the
  * token cost of notices already set aside (verification, the unsaved-buffer notice,
- * the tool-round notice, and truncation when older tool results were shortened).
+ * the tool-round notice, and truncation when tool results were shortened).
  * The digest is part of that notice, so its cost is reserved the same way.
  * If the first fit left too little slack, fit again with that cost reserved.
  * A longer digest can name more dropped turns, so the notice is rebuilt from
@@ -787,21 +818,35 @@ function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiM
 }
 
 /**
- * The most recent group that includes a tool result stays complete, including
- * a mid-turn resume whose last messages are the tool call and its results.
- * Older tool results are copied only when the excerpt is actually shorter.
+ * Copies a tool result only when `shrinkToolText` returns a shorter excerpt.
+ * `older` leaves the latest tool group whole, including a mid-turn resume.
+ * `latest` shortens only that group. `all` shortens both. Ordinary fits pass
+ * `older`. The overflow retry passes `latest` when nothing else would be
+ * dropped, and `all` when earlier turns would be dropped.
+ * `shortened` counts every shortened tool result. `shortenedLatest` counts
+ * only those in the latest tool group, so the notice can stay accurate.
  */
-function shrinkOlderToolResults(messages: readonly OaiMessage[], keepChars: number): { messages: OaiMessage[]; shortened: number } {
-  const protectedTools = latestToolResults(messages)
+function shrinkOlderToolResults(
+  messages: readonly OaiMessage[],
+  keepChars: number,
+  scope: 'older' | 'latest' | 'all',
+): { messages: OaiMessage[]; shortened: number; shortenedLatest: number } {
+  const latest = latestToolResults(messages)
   let shortened = 0
+  let shortenedLatest = 0
   const next = messages.map((message) => {
-    if (message.role !== 'tool' || protectedTools.has(message)) return message
+    if (message.role !== 'tool') return message
+    const isLatest = latest.has(message)
+    if (scope === 'older' && isLatest) return message
+    if (scope === 'latest' && !isLatest) return message
     const shrunk = shrinkToolMessage(message, keepChars)
     if (shrunk === message) return message
     shortened += 1
+    if (isLatest) shortenedLatest += 1
     return shrunk
   })
-  return shortened === 0 ? { messages: messages as OaiMessage[], shortened: 0 } : { messages: next, shortened }
+  if (shortened === 0) return { messages: messages as OaiMessage[], shortened: 0, shortenedLatest: 0 }
+  return { messages: next, shortened, shortenedLatest }
 }
 
 function latestToolResults(messages: readonly OaiMessage[]): Set<OaiMessage> {
@@ -872,10 +917,11 @@ function shrinkToolText(text: string, keepChars: number): string {
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
 }
 
-function truncationNotice(): OaiMessage {
+function truncationNotice(includeLatest: boolean): OaiMessage {
+  const prefix = includeLatest ? TRUNCATION_WITH_LATEST_PREFIX : TRUNCATION_PREFIX
   return {
     role: 'system',
-    content: `${TRUNCATION_PREFIX}. They are incomplete. Do not treat them as the full output. Re-run the tool if you need the missing part.`,
+    content: `${prefix}. They are incomplete. Do not treat them as the full output. Re-run the tool if you need the missing part.`,
   }
 }
 
