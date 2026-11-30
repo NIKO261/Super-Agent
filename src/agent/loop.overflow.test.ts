@@ -3,9 +3,9 @@ import type { VerificationState } from '../model/verification'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
 import { BUDGET_STOP_SUFFIX } from './budget'
-import { runTurn, stripPauseNote, transcriptBeforePause } from './loop'
+import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause, type ToolView } from './loop'
 import { isContextOverflowError, ModelError, type OaiMessage, type Settings } from './openai'
-import { buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
+import { OVERFLOW_TOOL_RESULT_KEEP_CHARS, buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
 import { MAX_ROUNDS } from './rounds'
 import { estimateMessages, formatTokens, type TokenUsage } from './usage'
 
@@ -461,6 +461,133 @@ describe('context overflow refit', () => {
     expect(JSON.stringify(result.transcript)).toContain('hi')
     expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
   })
+
+  it('shortens a huge latest tool result on the overflow retry and leaves the transcript whole', async () => {
+    const huge = hugeLatestLog()
+    const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'go' },
+      toolCall('c1', 'cat big.log'),
+      { role: 'tool', tool_call_id: 'c1', content: huge },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'cat big.log', output: huge, status: 'ok', edits: [edit] }]
+    const workspace = new MemoryWorkspace({ 'a.txt': 'hi\n' })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 0 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const seen: string[] = []
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      unsavedPaths,
+      signal: new AbortController().signal,
+      io: ioFor(workspace),
+      onUpdate: (update) => {
+        const output = update.tools.find((tool) => tool.id === 'c1')?.output
+        if (output != null) seen.push(output)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.requestsSent).toBe(1)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(streamFlag(fetchMock.mock.calls[1] ?? [])).toBe(true)
+    expect(JSON.stringify(first)).toContain(huge)
+    expect(JSON.stringify(first)).not.toContain('truncated')
+    expect(toolContent(retry, 'c1')).toBe(overflowExcerpt(huge))
+    expect(JSON.stringify(retry)).toContain('TAILMARK')
+    expect(JSON.stringify(retry)).not.toContain('m'.repeat(2_000))
+    expect(JSON.stringify(retry)).toContain('Tool results were truncated to fit the context window')
+    expect(JSON.stringify(retry)).not.toContain('Older tool results were truncated')
+    expect(JSON.stringify(retry)).toContain('Unsaved editor buffers')
+    expect(JSON.stringify(retry)).toContain('src/app.ts')
+    expect(notice(first)).toContain('This is request 1 of 2')
+    expect(notice(retry)).toContain('This is request 1 of 2')
+    expect(notice(retry)).toContain(`Session tokens already used are about ${formatTokens(2500)}`)
+    expect(result.transcript.find((message) => message.tool_call_id === 'c1')?.content).toBe(huge)
+    expect(result.tools[0]?.output).toBe(huge)
+    expect(result.tools[0]?.edits).toEqual([edit])
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((output) => output === huge)).toBe(true)
+    expect(JSON.stringify(result.transcript)).not.toContain('Tool results were truncated')
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const sentOrdinary = fittedPayload(
+      transcript,
+      'default',
+      contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(estimateMessages(first)).toBe(estimateMessages(sentOrdinary))
+    expect(sentOrdinary.find((message) => message.tool_call_id === 'c1')?.content).toBe(huge)
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow,
+      unsavedPaths,
+      maxRequests: settings.maxRequests,
+      maxSessionTokens: settings.maxSessionTokens,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    const ordinary = fittedPayload(
+      [...transcript, { role: 'user', content: '现在' }],
+      'default',
+      contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(preview.estimatedTokens).toBe(estimateMessages(ordinary))
+    expect(preview.shortenedToolResults).toBe(0)
+    expect(ordinary.find((message) => message.tool_call_id === 'c1')?.content).toBe(huge)
+    expect(estimateMessages(retry)).toBeLessThan(estimateMessages(first))
+  })
+
+  it('does not send a third time when the shortened latest result still overflows', async () => {
+    const huge = hugeLatestLog()
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'go' },
+      toolCall('c1', 'cat big.log'),
+      { role: 'tool', tool_call_id: 'c1', content: huge },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'cat big.log', output: huge, status: 'ok' }]
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody())
+      .mockResolvedValueOnce(overflowBody())
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(isContextOverflowError(result.error)).toBe(true)
+    expect(toolContent(sentMessages(fetchMock.mock.calls[1] ?? []), 'c1')).toBe(overflowExcerpt(huge))
+    expect(JSON.stringify(sentMessages(fetchMock.mock.calls[0] ?? []))).toContain(huge)
+    expect(result.transcript.find((message) => message.tool_call_id === 'c1')?.content).toBe(huge)
+    expect(result.tools[0]?.output).toBe(huge)
+    expect(result.edits).toEqual([])
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+  })
 })
 
 function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number }): Response {
@@ -530,9 +657,9 @@ function fitAt(chars: number, tight = false): OaiMessage[] {
   )
 }
 
-function sentMessages(call: unknown[]): { role: string; content?: unknown }[] {
+function sentMessages(call: unknown[]): { role: string; content?: unknown; tool_call_id?: string }[] {
   const init = call[1] as { body?: string } | undefined
-  const body = JSON.parse(String(init?.body)) as { messages: { role: string; content?: unknown }[] }
+  const body = JSON.parse(String(init?.body)) as { messages: { role: string; content?: unknown; tool_call_id?: string }[] }
   return body.messages
 }
 
@@ -558,7 +685,24 @@ function expectOverflowBudgetNote(content: string): void {
 
 function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
   const stored = JSON.stringify(transcript)
-  return !stored.includes('Earlier conversation was omitted') && !stored.includes('Older tool results were truncated')
+  return !stored.includes('Earlier conversation was omitted')
+    && !stored.includes('Older tool results were truncated')
+    && !stored.includes('Tool results were truncated')
+}
+
+function hugeLatestLog(): string {
+  return `${'H'.repeat(500)}${'m'.repeat(2_000)}TAILMARK${'T'.repeat(200)}`
+}
+
+function overflowExcerpt(text: string): string {
+  const keep = OVERFLOW_TOOL_RESULT_KEEP_CHARS
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
+  return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function toolContent(messages: { role: string; content?: unknown; tool_call_id?: string }[], id: string): unknown {
+  return messages.find((message) => message.tool_call_id === id)?.content
 }
 
 function promptTokens(
