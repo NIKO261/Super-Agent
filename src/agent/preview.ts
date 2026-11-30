@@ -99,22 +99,36 @@ export const OVERFLOW_TOOL_RESULT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS / 2
 export const OVERFLOW_USER_TEXT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS * 2
 
 /**
- * Characters of each latest tool-call `function.arguments` string kept on the
- * one tighter retry after a context-overflow rejection. Equal to
+ * Characters of each tool-call `function.arguments` string kept on the one
+ * tighter retry after a context-overflow rejection. Equal to
  * `TOOL_RESULT_KEEP_CHARS`, so it stays above `OVERFLOW_TOOL_RESULT_KEEP_CHARS`.
  * The excerpt is `shrinkToolText`: a mid-log failure clip via `clipFailedWithin`
  * when that excerpt is shorter, otherwise a head, `# +N`, and a tail. `# +N`
  * is the `string.length` of the omitted span and does not count toward this
  * cap. Arguments are plain text after an excerpt; they are not repaired into
- * JSON. Only the latest tool group is excerpted. Ordinary fits and the compose
- * preview do not use this cap and leave every arguments string whole. A string
- * at or under this cap stays whole on the retry. The copy is rebuilt for the
- * request only and is not written into the transcript.
+ * JSON. The latest tool group and every earlier tool group use this cap.
+ * Ordinary fits and the compose preview do not use this cap and leave every
+ * arguments string whole. A string at or under this cap stays whole on the
+ * retry. The copy is rebuilt for the request only and is not written into
+ * the transcript.
  */
 export const OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS
 
 const USER_EXCERPT_PREFIX = 'The latest user message was excerpted to fit the context window'
 const TOOL_CALL_ARGS_EXCERPT_PREFIX = 'The latest tool-call arguments were excerpted to fit the context window'
+
+/**
+ * Same notice when the overflow fit excerpted earlier tool-call arguments and
+ * left the latest group's arguments whole. It does not say the latest group
+ * was cut.
+ */
+const EARLIER_TOOL_CALL_ARGS_EXCERPT_PREFIX = 'Earlier tool-call arguments were excerpted to fit the context window'
+
+/**
+ * Same notice once both an earlier group and the latest group were excerpted.
+ * It does not say only the latest group, or only earlier groups, were cut.
+ */
+const TOOL_CALL_ARGS_EXCERPT_WITH_EARLIER_PREFIX = 'Tool-call arguments were excerpted to fit the context window'
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -197,17 +211,20 @@ export function pendingTranscript(
  * The notice has no image bytes. A latest user text at or under the cap
  * stays whole, and then the notice is absent. Ordinary fits do not use
  * this cap.
- * On that same retry, a latest tool-call arguments string over
+ * On that same retry, a tool-call arguments string over
  * `OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS` is shortened with that same excerpt,
- * before the fit, so the newest group that is always kept is already the
- * shorter copy. That cap equals `TOOL_RESULT_KEEP_CHARS`. `id`, `type`, and
- * `function.name` stay. That assistant message's content stays, and pictures
- * in the latest tool group stay. Earlier groups' arguments stay whole.
- * When an arguments string was actually shortened, a separate system notice
- * says those arguments were excerpted to fit the context window, are
- * incomplete, and must not be treated as the full arguments. The notice has
- * no argument text. A string at or under the cap stays whole, and then that
- * notice is absent. Ordinary fits do not use this cap.
+ * before the fit, in the latest tool group and in every earlier tool group.
+ * The newest group is always kept, so that keep already sees the shorter
+ * copy, and a long earlier write can still fit. That cap equals
+ * `TOOL_RESULT_KEEP_CHARS`. `id`, `type`, and `function.name` stay. Assistant
+ * message content stays, and pictures in every tool group stay. When an
+ * arguments string was actually shortened, one separate system notice says
+ * so. It names the latest group only when only that group was excerpted,
+ * earlier groups only when only those were excerpted, and tool-call arguments
+ * when both were. The arguments are incomplete and must not be treated as the
+ * full arguments. The notice has no argument text. A string at or under the
+ * cap stays whole. When nothing was shortened, that notice is absent. Ordinary
+ * fits do not use this cap and leave every arguments string whole.
  * When turns are still dropped, a system notice says how many, and names a
  * short digest of those omitted turns (clipped user tasks and workspace paths).
  * The digest is rebuilt for this request only. The overflow retry may also drop
@@ -284,19 +301,20 @@ export type PayloadFit = {
    */
   userKeepChars?: number
   /**
-   * Shorten latest tool-call `function.arguments` when a string is over
+   * Shorten tool-call `function.arguments` when a string is over
    * `toolCallArgsKeepChars`, using the same excerpt as a tool result.
-   * `id`, `type`, and `function.name` stay. The assistant message content
-   * stays, and pictures in that tool group stay. Earlier groups are left
-   * whole. Set only by the context-overflow retry. Ordinary fits and the
-   * compose preview leave every arguments string whole.
+   * The latest tool group and every earlier tool group are excerpted.
+   * `id`, `type`, and `function.name` stay. Assistant message content stays,
+   * and pictures in those tool groups stay. Set only by the context-overflow
+   * retry. Ordinary fits and the compose preview leave every arguments
+   * string whole.
    */
   shrinkLatestToolCallArgs?: boolean
   /**
-   * Latest tool-call arguments keep cap, in characters. Used only when
-   * `shrinkLatestToolCallArgs` is set. Omit to use
-   * `OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS`. A string at or under the cap stays
-   * whole.
+   * Tool-call arguments keep cap, in characters. Used only when
+   * `shrinkLatestToolCallArgs` is set, for the latest group and for earlier
+   * groups. Omit to use `OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS`. A string at or
+   * under the cap stays whole.
    */
   toolCallArgsKeepChars?: number
 }
@@ -312,14 +330,17 @@ export type PayloadFit = {
  * is excerpted with the same `shrinkToolText` path before that keep. That cap
  * is only used here. Pictures in that message stay. When the text was actually
  * shortened, a user-text notice says the latest user message is incomplete.
- * It does not replace the tool-truncation notice. A latest tool-call arguments
+ * It does not replace the tool-truncation notice. A tool-call arguments
  * string over `OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS` is excerpted with that same
- * path before the keep. `id`, `type`, and `function.name` stay, the assistant
- * message content stays, and pictures in that group stay. Earlier groups are
- * not excerpted. When an arguments string was actually shortened, a separate
- * arguments notice says the latest tool-call arguments are incomplete. It does
- * not replace the tool-result or user-text notices. Notices are rebuilt for this
- * tighter request. When a latest result was shortened, the truncation notice
+ * path before the keep, in the latest tool group and in every earlier tool
+ * group. `id`, `type`, and `function.name` stay, assistant message content
+ * stays, and pictures in every tool group stay. When an arguments string was
+ * actually shortened, one arguments notice says those arguments are incomplete.
+ * The notice names the latest group only when only that group was excerpted,
+ * earlier groups only when only those were excerpted, and tool-call arguments
+ * when both were. It does not replace the tool-result, user-text, or earlier
+ * picture notices. Notices are rebuilt for this tighter request. When a latest
+ * result was shortened, the truncation notice
  * does not say that only older results were cut. When an earlier picture was
  * actually omitted, a picture notice says so and does not include the image.
  */
@@ -423,12 +444,15 @@ function fitHistory(
   argsKeep: number,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   // Excerpt before the fit so the newest group, which is always kept, is the
-  // shorter copy. Ordinary fits skip this. The transcript array is not mutated.
+  // shorter copy, and earlier groups are already the shorter copy the fit can
+  // still hold. Ordinary fits skip this. The transcript array is not mutated.
   const userShrunk = shrinkLatestUser ? shrinkLatestUserMessage(full, userKeep) : { messages: full, shortened: false }
-  const argsShrunk = shrinkLatestArgs ? shrinkLatestToolCallArgs(userShrunk.messages, argsKeep) : { messages: userShrunk.messages, shortened: false }
+  const argsShrunk = shrinkLatestArgs
+    ? shrinkOverflowToolCallArgs(userShrunk.messages, argsKeep)
+    : { messages: userShrunk.messages, shortenedLatest: false, shortenedEarlier: false }
   const source = argsShrunk.messages
   const userNotice = userShrunk.shortened ? userExcerptNotice() : null
-  const argsNotice = argsShrunk.shortened ? toolCallArgsNotice() : null
+  const argsNotice = toolCallArgsNotice(argsShrunk.shortenedLatest, argsShrunk.shortenedEarlier)
   const userNoticeCost = userNotice ? estimateMessages([userNotice]) : 0
   const argsNoticeCost = argsNotice ? estimateMessages([argsNotice]) : 0
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
@@ -507,7 +531,11 @@ export function messageLabel(message: OaiMessage): string {
     if (text.startsWith(IMAGE_OMISSION_PREFIX)) return '图片说明'
     if (text.startsWith(TRUNCATION_PREFIX) || text.startsWith(TRUNCATION_WITH_LATEST_PREFIX)) return '工具节选'
     if (text.startsWith(USER_EXCERPT_PREFIX)) return '用户节选'
-    if (text.startsWith(TOOL_CALL_ARGS_EXCERPT_PREFIX)) return '参数节选'
+    if (
+      text.startsWith(TOOL_CALL_ARGS_EXCERPT_PREFIX)
+      || text.startsWith(EARLIER_TOOL_CALL_ARGS_EXCERPT_PREFIX)
+      || text.startsWith(TOOL_CALL_ARGS_EXCERPT_WITH_EARLIER_PREFIX)
+    ) return '参数节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     if (text.startsWith(UNSAVED_NOTICE_PREFIX)) return '未保存'
     if (text.startsWith(TOOL_ROUND_NOTICE_PREFIX)) return '轮次'
@@ -603,7 +631,7 @@ export function previewSummary(preview: RequestPreview): string {
  * token cost of notices already set aside (verification, the unsaved-buffer notice,
  * the tool-round notice, truncation when tool results were shortened, the
  * latest-user excerpt notice when that text was shortened, and the tool-call
- * arguments notice when those arguments were shortened).
+ * arguments notice when latest, earlier, or both groups' arguments were shortened).
  * The digest is part of that notice, so its cost is reserved the same way.
  * If the first fit left too little slack, fit again with that cost reserved.
  * A longer digest can name more dropped turns, so the notice is rebuilt from
@@ -1051,13 +1079,14 @@ function shrinkOlderToolResults(
 }
 
 /**
- * The latest assistant message that has `tool_calls`, plus the tool results
- * that follow it. A lone tool message with no assistant call is just that
- * message. System notices are not part of the group.
+ * Each assistant `tool_calls` message that has at least one following tool
+ * result, plus those results. A lone tool message with no assistant call is
+ * its own group. System notices are not part of a group. The last group is
+ * the latest one.
  */
-function latestToolGroup(messages: readonly OaiMessage[]): readonly OaiMessage[] | null {
+function toolGroups(messages: readonly OaiMessage[]): OaiMessage[][] {
   const nonSystem = messages.filter((message) => message.role !== 'system')
-  let current: OaiMessage[] | null = null
+  const groups: OaiMessage[][] = []
   for (let index = 0; index < nonSystem.length; index += 1) {
     const message = nonSystem[index]
     if (!message) continue
@@ -1068,12 +1097,22 @@ function latestToolGroup(messages: readonly OaiMessage[]): readonly OaiMessage[]
         const tool = nonSystem[index]
         if (tool) group.push(tool)
       }
-      if (group.some((item) => item.role === 'tool')) current = group
+      if (group.some((item) => item.role === 'tool')) groups.push(group)
       continue
     }
-    if (message.role === 'tool') current = [message]
+    if (message.role === 'tool') groups.push([message])
   }
-  return current
+  return groups
+}
+
+/**
+ * The latest assistant message that has `tool_calls`, plus the tool results
+ * that follow it. A lone tool message with no assistant call is just that
+ * message. System notices are not part of the group.
+ */
+function latestToolGroup(messages: readonly OaiMessage[]): readonly OaiMessage[] | null {
+  const groups = toolGroups(messages)
+  return groups[groups.length - 1] ?? null
 }
 
 function latestToolResults(messages: readonly OaiMessage[]): Set<OaiMessage> {
@@ -1082,6 +1121,53 @@ function latestToolResults(messages: readonly OaiMessage[]): Set<OaiMessage> {
     if (message.role === 'tool') kept.add(message)
   }
   return kept
+}
+
+/**
+ * Copies tool-call arguments on the overflow retry. The latest group and every
+ * earlier group use `shrinkToolText`. `id`, `type`, `function.name`, and the
+ * assistant message content stay. A call whose arguments are not shortened
+ * stays the same object. The input array is not mutated.
+ */
+function shrinkOverflowToolCallArgs(
+  messages: readonly OaiMessage[],
+  keepChars: number,
+): { messages: OaiMessage[]; shortenedLatest: boolean; shortenedEarlier: boolean } {
+  const earlier = shrinkEarlierToolCallArgs(messages, keepChars)
+  const latest = shrinkLatestToolCallArgs(earlier.messages, keepChars)
+  return {
+    messages: latest.messages,
+    shortenedLatest: latest.shortened,
+    shortenedEarlier: earlier.shortened,
+  }
+}
+
+/**
+ * Copies each earlier tool group's assistant message only when `shrinkToolText`
+ * returns a shorter arguments string. The latest group is left for
+ * `shrinkLatestToolCallArgs`. The input array is not mutated.
+ */
+function shrinkEarlierToolCallArgs(
+  messages: readonly OaiMessage[],
+  keepChars: number,
+): { messages: OaiMessage[]; shortened: boolean } {
+  const groups = toolGroups(messages)
+  if (groups.length <= 1) return { messages: messages as OaiMessage[], shortened: false }
+  const replacements = new Map<OaiMessage, OaiMessage>()
+  let shortened = false
+  for (const group of groups.slice(0, -1)) {
+    const assistant = group.find((message) => message.role === 'assistant' && message.tool_calls?.length)
+    if (!assistant) continue
+    const shrunk = shrinkAssistantToolCallArgs(assistant, keepChars)
+    if (!shrunk.shortened) continue
+    shortened = true
+    replacements.set(assistant, shrunk.message)
+  }
+  if (!shortened) return { messages: messages as OaiMessage[], shortened: false }
+  return {
+    messages: messages.map((message) => replacements.get(message) ?? message),
+    shortened: true,
+  }
 }
 
 /**
@@ -1096,8 +1182,27 @@ function shrinkLatestToolCallArgs(
   keepChars: number,
 ): { messages: OaiMessage[]; shortened: boolean } {
   const assistant = latestToolGroup(messages)?.find((message) => message.role === 'assistant' && message.tool_calls?.length)
-  const calls = assistant?.tool_calls
-  if (!assistant || !calls) return { messages: messages as OaiMessage[], shortened: false }
+  if (!assistant) return { messages: messages as OaiMessage[], shortened: false }
+  const shrunk = shrinkAssistantToolCallArgs(assistant, keepChars)
+  if (!shrunk.shortened) return { messages: messages as OaiMessage[], shortened: false }
+  const index = messages.indexOf(assistant)
+  if (index < 0) return { messages: messages as OaiMessage[], shortened: false }
+  const next = messages.slice()
+  next[index] = shrunk.message
+  return { messages: next, shortened: true }
+}
+
+/**
+ * One assistant message. A call stays the same object when `shrinkToolText`
+ * does not return a shorter arguments string. Content, `id`, `type`, and
+ * `function.name` stay.
+ */
+function shrinkAssistantToolCallArgs(
+  assistant: OaiMessage,
+  keepChars: number,
+): { message: OaiMessage; shortened: boolean } {
+  const calls = assistant.tool_calls
+  if (!calls?.length) return { message: assistant, shortened: false }
   let shortened = false
   const nextCalls = calls.map((call) => {
     const next = shrinkToolText(call.function.arguments, keepChars)
@@ -1105,12 +1210,8 @@ function shrinkLatestToolCallArgs(
     shortened = true
     return { ...call, function: { ...call.function, arguments: next } }
   })
-  if (!shortened) return { messages: messages as OaiMessage[], shortened: false }
-  const index = messages.indexOf(assistant)
-  if (index < 0) return { messages: messages as OaiMessage[], shortened: false }
-  const next = messages.slice()
-  next[index] = { ...assistant, tool_calls: nextCalls }
-  return { messages: next, shortened: true }
+  if (!shortened) return { message: assistant, shortened: false }
+  return { message: { ...assistant, tool_calls: nextCalls }, shortened: true }
 }
 
 function shrinkToolMessage(message: OaiMessage, keepChars: number): OaiMessage {
@@ -1180,10 +1281,16 @@ function userExcerptNotice(): OaiMessage {
   }
 }
 
-function toolCallArgsNotice(): OaiMessage {
+function toolCallArgsNotice(latest: boolean, earlier: boolean): OaiMessage | null {
+  if (!latest && !earlier) return null
+  const prefix = latest && earlier
+    ? TOOL_CALL_ARGS_EXCERPT_WITH_EARLIER_PREFIX
+    : latest
+      ? TOOL_CALL_ARGS_EXCERPT_PREFIX
+      : EARLIER_TOOL_CALL_ARGS_EXCERPT_PREFIX
   return {
     role: 'system',
-    content: `${TOOL_CALL_ARGS_EXCERPT_PREFIX}. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.`,
+    content: `${prefix}. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.`,
   }
 }
 

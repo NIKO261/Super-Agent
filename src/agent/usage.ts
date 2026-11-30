@@ -153,7 +153,8 @@ export function fitMessages<T extends CountedMessage>(messages: T[], budget: num
   // The overflow retry leaves earlier image groups unpinned. The latest user turn's
   // pictures stay pinned, and this newest-group rule still keeps that group's images.
   // A too-long latest user text is excerpted by the overflow payload before this fit.
-  // Oversized latest tool-call arguments are excerpted the same way, before this fit.
+  // Oversized tool-call arguments, in the latest group and in earlier groups,
+  // are excerpted the same way, before this fit.
   let held = false
   for (let index = groups.length - 1; index >= 0; index -= 1) {
     if (kept[index]) {
