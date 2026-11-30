@@ -220,8 +220,9 @@ export function pendingTranscript(
  * once a latest result was shortened too. When this session has last-test or
  * last-command evidence, a separate system notice describes it. A fresh failed
  * test, and a finished non-test command that exited non-zero, may include a
- * short redacted output clip in that notice. A later failed non-test command
- * is mentioned after the test notice. When editor buffers are dirty, a
+ * short redacted output clip in that notice. A later failed non-test command,
+ * or a later non-test command that timed out or did not finish, is mentioned
+ * after the test notice. When editor buffers are dirty, a
  * separate system notice lists those paths. A tool-round notice always names
  * this round in the current stretch and how many tool rounds may follow.
  * When a request or token cap is active, a budget notice
@@ -1211,7 +1212,10 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
 /**
  * The last real test run, when there is one, otherwise the last command.
  * A later non-test command that actually ran and failed is mentioned after
- * the test notice. No evidence means no notice. A fresh failed test, and a
+ * the test notice. A later non-test command that timed out or otherwise threw
+ * is appended there too, with the same unfinished clip and without an exit
+ * code or a second evidence prefix. A later edit does not turn that follow-up
+ * into a stale exit. No evidence means no notice. A fresh failed test, and a
  * finished non-test command that exited non-zero and still covers the current
  * files, may add a short redacted output clip. That clip may keep a mid-log
  * error line, same as a failed `ps` log. A command that timed out or otherwise
@@ -1297,18 +1301,33 @@ function commandEvidenceNotice(last: CommandEvidence): string {
   return withRanFailureClip(verdict, last)
 }
 
-/** A later ran non-test failure. Rejected, aborted, exit 0, and the test's own record stay out. */
+/**
+ * A later non-test after the recorded test. A ran failure, a timeout, or a
+ * throw. Rejected, aborted, exit 0, and the test's own record stay out.
+ * An unfinished follow-up is not a stale exit: there is no process exit code.
+ */
 function laterFailedNonTest(test: TestEvidence, last: CommandEvidence | null): string | null {
-  if (!last || last.disposition !== 'ran' || last.code === 0) return null
-  if (!(last.at > test.at)) return null
+  if (!last || !(last.at > test.at)) return null
   if (isTestCommand(last.command, last.pytestSources)) return null
   const command = shownCommand(last.command)
+  if (last.disposition === 'timedOut' || last.disposition === 'incomplete') {
+    return laterUnfinishedNonTest(command, last)
+  }
+  if (last.disposition !== 'ran' || last.code === 0) return null
   if (last.fresh === false) {
     const lead = `The command "${command}" previously exited ${shownExit(last.code)}. That does not prove the current files, because files changed or unsaved buffers came after that run.`
     return staleCommandNotice(lead, last)
   }
   const verdict = `The command "${command}" exited ${shownExit(last.code)}. ${NOT_TEST_EVIDENCE}`
   return withRanFailureClip(verdict, last)
+}
+
+/** Same clip as `unfinishedNotice`, without a second evidence prefix or an exit code. */
+function laterUnfinishedNonTest(command: string, record: CommandEvidence): string | null {
+  const how = unfinishedHow(record)
+  if (!how) return null
+  const verdict = `The command "${command}" ${how}. ${NOT_TEST_EVIDENCE}`
+  return withUnfinishedClip(verdict, record)
 }
 
 /**
@@ -1341,14 +1360,24 @@ function withRanFailureClip(verdict: string, record: CommandEvidence): string {
   return `${verdict} ${FAILURE_CLIP_LABEL} ${clip}`
 }
 
+function unfinishedHow(record: CommandEvidence): string | null {
+  if (record.disposition === 'timedOut') return 'timed out and did not complete'
+  if (record.disposition === 'incomplete') return 'did not complete'
+  return null
+}
+
 /**
  * A safety-cap timeout, or any other exec throw. Not an abort, and not an exit code.
  * The clip is the captured output only, redacted and shortened the same way as a failure.
  */
 function unfinishedNotice(command: string, record: CommandEvidence): string | null {
-  if (record.disposition !== 'timedOut' && record.disposition !== 'incomplete') return null
-  const how = record.disposition === 'timedOut' ? 'timed out and did not complete' : 'did not complete'
+  const how = unfinishedHow(record)
+  if (!how) return null
   const verdict = `${VERIFICATION_PREFIX}: the command "${command}" ${how}. This is not evidence the tests passed.`
+  return withUnfinishedClip(verdict, record)
+}
+
+function withUnfinishedClip(verdict: string, record: CommandEvidence): string {
   const clip = failedOutputClip(record.outputExcerpt)
   if (!clip) return verdict
   return `${verdict} ${UNFINISHED_CLIP_LABEL} ${clip}`

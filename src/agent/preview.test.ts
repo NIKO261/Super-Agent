@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptyVerification, recordExec, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
+import { emptyVerification, noteWorkspaceEdit, recordExec, type CommandDisposition, type CommandEvidence, type VerificationState } from '../model/verification'
 import { UNSAVED_PATH_LIMIT } from './unsaved'
 import type { OaiMessage } from './openai'
 import { AX_LIMITS, clipFailedWithin, clipLine, splitLines } from '../ax/text'
@@ -445,8 +445,16 @@ describe('request preview', () => {
 
     const besidePass = noticeOf(recordExec(passed, { command: 'cargo build', code: 1, disposition: 'timedOut', output: 'Error: boom', now: 4 }))
     expect(besidePass).toContain('the test command "npm test" passed with exit 0')
-    expect(besidePass).not.toContain('cargo build')
-    expect(besidePass).not.toContain('timed out')
+    expect(besidePass).toContain('This is current evidence that this test command passed.')
+    expect(besidePass).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(besidePass).toContain('Incomplete output clip, not the full log: Error: boom')
+    expect(besidePass.indexOf('the test command "npm test"')).toBeLessThan(besidePass.indexOf('The command "cargo build"'))
+    expect(besidePass.match(/Current verification evidence/g)).toHaveLength(1)
+    expect(besidePass).not.toContain('the test command "cargo build"')
+    expect(besidePass).not.toContain('failed with exit')
+    expect(besidePass).not.toContain('exit 1')
+    expect(besidePass).not.toContain('exit code is the only verdict')
+    expect(besidePass).not.toContain('This is not evidence the tests passed.')
 
     const build = noticeOf(recordExec(emptyVerification(), { command: 'cargo build', code: 1, disposition: 'timedOut', output: '' }))
     expect(build).toContain('the command "cargo build" timed out and did not complete')
@@ -467,6 +475,337 @@ describe('request preview', () => {
     expect(spawned).not.toContain('aborted')
     expect(spawned).not.toContain('failed with exit')
     expect(spawned).not.toContain('passed with exit 0')
+  })
+
+  it('mentions a later unfinished command beside an earlier test, and still reserves its room', () => {
+    const incomplete = noticeOf(evidence('npx tsc -b', 1, {
+      disposition: 'incomplete',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 6,
+      outputExcerpt: 'ok',
+      commandExcerpt: 'not a directory',
+    }))
+    expect(incomplete).toContain('the test command "npm test" passed with exit 0')
+    expect(incomplete).toContain('The command "npx tsc -b" did not complete. This is not a test command and is not test evidence.')
+    expect(incomplete).toContain('Incomplete output clip, not the full log: not a directory')
+    expect(incomplete.indexOf('the test command "npm test"')).toBeLessThan(incomplete.indexOf('The command "npx tsc -b"'))
+    expect(incomplete.match(/Current verification evidence/g)).toHaveLength(1)
+    const incompleteFollow = incomplete.slice(incomplete.indexOf('The command "npx tsc -b"'))
+    expect(incompleteFollow).not.toContain('timed out')
+    expect(incompleteFollow).not.toContain('failed with exit')
+    expect(incompleteFollow).not.toContain('exit 1')
+    expect(incompleteFollow).not.toContain('the test command')
+    expect(incompleteFollow).not.toContain('Current verification evidence')
+
+    for (const commandExcerpt of ['', ' \n\t ', 'api_key=supersecretvalue']) {
+      const quiet = noticeOf(evidence('cargo build', 1, {
+        disposition: 'timedOut',
+        fresh: true,
+        testCommand: 'npm test',
+        testCode: 0,
+        testAt: 1,
+        commandAt: 4,
+        outputExcerpt: 'unused test output',
+        commandExcerpt,
+      }))
+      expect(quiet).toContain('the test command "npm test" passed with exit 0')
+      expect(quiet).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+      expect(quiet).not.toContain('failed with exit')
+      expect(quiet).not.toContain('exit 1')
+      expect(quiet).not.toContain('unused test output')
+      expect(quiet).not.toContain('supersecretvalue')
+      expect(quiet).not.toContain('exit code is the only verdict')
+      if (commandExcerpt.trim()) {
+        expect(quiet).toContain('Incomplete output clip, not the full log: [secret]')
+      } else {
+        expect(quiet).not.toContain('Incomplete output clip')
+      }
+    }
+
+    const codedZero = noticeOf(evidence('cargo build', 0, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 5,
+      commandExcerpt: '',
+    }))
+    expect(codedZero).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(codedZero).not.toContain('exited 0')
+    expect(codedZero).not.toContain('Incomplete output clip')
+
+    const hidden = noticeOf(evidence(`cargo build data:image/png;base64,${'B'.repeat(24)}`, 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 4,
+      commandExcerpt: 'Error: boom',
+    }))
+    expect(hidden).toContain('The command "cargo build [data]" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(hidden).toContain('Incomplete output clip, not the full log: Error: boom')
+    expect(hidden).not.toContain('base64')
+    expect(hidden).not.toContain('B'.repeat(24))
+
+    const log = noticeFailureLog('Error: boom api_key=supersecretvalue')
+    const long = noticeOf(evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 4,
+      commandExcerpt: log,
+    }))
+    expect(long).toContain('Error: boom [secret]')
+    expect(long).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(long).not.toContain('supersecretvalue')
+    expect(long).not.toContain('exit code is the only verdict')
+    expect(long).not.toContain('failed with exit')
+
+    const failedThen = noticeOf(evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 2,
+      testAt: 1,
+      commandAt: 6,
+      outputExcerpt: 'FAIL src/a.test.ts expected 1',
+      commandExcerpt: 'Error: boom',
+    }))
+    expect(failedThen).toContain('the test command "npm test" failed with exit 2')
+    expect(failedThen).toContain('This is current evidence that this test command failed.')
+    expect(failedThen).toContain('Incomplete output clip, not the full log (exit code is the only verdict): FAIL src/a.test.ts expected 1')
+    expect(failedThen).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(failedThen).toContain('Incomplete output clip, not the full log: Error: boom')
+    expect(failedThen.match(/Incomplete output clip/g)).toHaveLength(2)
+    expect(failedThen.indexOf('FAIL src/a.test.ts')).toBeLessThan(failedThen.indexOf('The command "cargo build"'))
+    const failedFollow = failedThen.slice(failedThen.indexOf('The command "cargo build"'))
+    expect(failedFollow).not.toContain('failed with exit')
+    expect(failedFollow).not.toContain('exit 1')
+    expect(failedFollow).not.toContain('Current verification evidence')
+
+    for (const disposition of ['rejected', 'aborted'] as const) {
+      const skipped = noticeOf(evidence('cargo build', 1, {
+        disposition,
+        fresh: true,
+        testCommand: 'npm test',
+        testCode: 0,
+        testAt: 2,
+        commandAt: 9,
+        commandExcerpt: LEAK,
+      }))
+      expect(skipped).toContain('the test command "npm test" passed with exit 0')
+      expect(skipped).not.toContain('cargo build')
+      expect(skipped).not.toContain(disposition)
+      expect(skipped).not.toContain('timed out')
+      expect(skipped).not.toContain('Incomplete output clip')
+      expect(skipped).not.toContain('LEAK')
+      expect(skipped).not.toContain('base64')
+    }
+
+    const sameTime = noticeOf(evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 4,
+      commandAt: 4,
+      commandExcerpt: 'Error: boom',
+    }))
+    expect(sameTime).toContain('the test command "npm test" passed with exit 0')
+    expect(sameTime).not.toContain('cargo build')
+    expect(sameTime).not.toContain('timed out')
+
+    const staleThen = noticeOf(evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: false,
+      stalePaths: ['src/b.ts', 'src/a.ts'],
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 8,
+      commandFresh: true,
+      outputExcerpt: 'old passed FILE BODY',
+      commandExcerpt: 'Error: boom api_key=supersecretvalue',
+    }))
+    expect(staleThen).toContain('the test command "npm test" previously exited 0')
+    expect(staleThen).toContain('does not prove the current files, because files changed or unsaved buffers came after that run.')
+    expect(staleThen).toContain('src/a.ts\nsrc/b.ts')
+    expect(staleThen.indexOf('src/a.ts')).toBeLessThan(staleThen.indexOf('The command "cargo build"'))
+    expect(staleThen).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(staleThen).toContain('Incomplete output clip, not the full log: Error: boom [secret]')
+    expect(staleThen).not.toContain('previously exited 1')
+    expect(staleThen).not.toContain('The command "cargo build" previously exited')
+    expect(staleThen).not.toContain('failed with exit')
+    expect(staleThen).not.toContain('exit 1')
+    expect(staleThen).not.toContain('current evidence that this test command passed')
+    expect(staleThen).not.toContain('old passed')
+    expect(staleThen).not.toContain('FILE BODY')
+    expect(staleThen).not.toContain('supersecretvalue')
+    expect(staleThen).not.toContain('exit code is the only verdict')
+    expect(staleThen.match(/Current verification evidence/g)).toHaveLength(1)
+    const staleFollow = staleThen.slice(staleThen.indexOf('The command "cargo build"'))
+    expect(staleFollow).not.toContain('does not prove the current files')
+    expect(staleFollow).not.toContain('previously exited')
+    expect(staleFollow).not.toContain('passed')
+    expect(staleFollow).not.toContain('failed')
+
+    const editedCommand = noticeOf(evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 8,
+      commandFresh: false,
+      commandStalePaths: ['src/main.rs'],
+      outputExcerpt: 'ok',
+      commandExcerpt: 'Error: still there',
+    }))
+    expect(editedCommand).toContain('the test command "npm test" passed with exit 0')
+    expect(editedCommand).toContain('This is current evidence that this test command passed.')
+    expect(editedCommand).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(editedCommand).toContain('Incomplete output clip, not the full log: Error: still there')
+    expect(editedCommand).not.toContain('previously exited')
+    expect(editedCommand).not.toContain('src/main.rs')
+    expect(editedCommand).not.toContain('does not prove the current files')
+    expect(editedCommand).not.toContain('failed with exit')
+    expect(editedCommand).not.toContain('exit 1')
+
+    const passed = recordExec(emptyVerification(), { command: 'npm test', code: 0, output: 'ok', now: 1 })
+    const afterEdit = noteWorkspaceEdit(
+      recordExec(passed, { command: 'cargo build', code: 1, disposition: 'timedOut', output: 'Error: boom', now: 4 }),
+      'src/main.rs',
+    )
+    const afterEditNotice = noticeOf(afterEdit)
+    expect(afterEdit.lastTest?.command).toBe('npm test')
+    expect(afterEdit.lastTest?.fresh).toBe(false)
+    expect(afterEdit.lastCommand?.disposition).toBe('timedOut')
+    expect(afterEdit.lastCommand?.fresh).toBe(false)
+    expect(afterEditNotice).toContain('the test command "npm test" previously exited 0')
+    expect(afterEditNotice).toContain('src/main.rs')
+    expect(afterEditNotice.indexOf('previously exited 0')).toBeLessThan(afterEditNotice.indexOf('The command "cargo build"'))
+    expect(afterEditNotice).toContain('The command "cargo build" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(afterEditNotice).toContain('Incomplete output clip, not the full log: Error: boom')
+    expect(afterEditNotice).not.toContain('The command "cargo build" previously exited')
+    expect(afterEditNotice).not.toContain('failed with exit')
+    expect(afterEditNotice).not.toContain('exit 1')
+    expect(afterEditNotice).not.toContain('current evidence that this test command passed')
+
+    const laterTest = noticeOf(evidence('cargo test', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 8,
+      commandExcerpt: 'should stay off this sentence',
+    }))
+    expect(laterTest).toContain('the test command "npm test" passed with exit 0')
+    expect(laterTest).not.toContain('cargo test')
+    expect(laterTest).not.toContain('timed out')
+    expect(laterTest).not.toContain('should stay off this sentence')
+    expect(laterTest).not.toContain('not a test command')
+
+    const replaced = recordExec(passed, { command: 'cargo test', code: 1, disposition: 'timedOut', output: 'Error: boom', now: 4 })
+    expect(replaced.lastTest?.command).toBe('cargo test')
+    expect(replaced.lastTest).not.toBe(passed.lastTest)
+    const replacedNotice = noticeOf(replaced)
+    expect(replacedNotice).toContain('the command "cargo test" timed out and did not complete. This is not evidence the tests passed.')
+    expect(replacedNotice).not.toContain('passed with exit 0')
+    expect(replacedNotice).not.toContain('not a test command')
+    expect(replacedNotice.match(/timed out/g)).toHaveLength(1)
+    expect(replacedNotice.match(/Current verification evidence/g)).toHaveLength(1)
+
+    const loop = noticeOf({
+      editEpoch: 1,
+      lastTest: {
+        command: 'npm test',
+        code: 0,
+        outputExcerpt: 'ok',
+        at: 1,
+        disposition: 'ran',
+        fresh: true,
+      },
+      lastCommand: {
+        command: 'pytest',
+        code: 1,
+        outputExcerpt: 'stopped',
+        at: 4,
+        disposition: 'timedOut',
+        fresh: true,
+        pytestSources: { configAddopts: '--looponfail' },
+      },
+    })
+    expect(loop).toContain('the test command "npm test" passed with exit 0')
+    expect(loop).toContain('The command "pytest" timed out and did not complete. This is not a test command and is not test evidence.')
+    expect(loop).toContain('Incomplete output clip, not the full log: stopped')
+    expect(loop).not.toContain('the test command "pytest"')
+    expect(loop).not.toContain('--looponfail')
+
+    const contextWindow = 32_768
+    const budget = promptBudget(contextWindow)
+    const verification = evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 9,
+      outputExcerpt: 'ok',
+      commandExcerpt: LEAK,
+    })
+    const probe = fittedPayload([], 'default', contextWindow, verification)
+    const evidenceMessage = probe[1]
+    expect(evidenceMessage?.role).toBe('system')
+    expect(String(evidenceMessage?.content)).toContain('timed out and did not complete')
+    expect(String(evidenceMessage?.content)).toContain('Incomplete output clip')
+    const evidenceCost = estimateMessages([evidenceMessage ?? { role: 'system', content: '' }])
+    const quietVerification = evidence('cargo build', 1, {
+      disposition: 'timedOut',
+      fresh: true,
+      testCommand: 'npm test',
+      testCode: 0,
+      testAt: 1,
+      commandAt: 9,
+      outputExcerpt: 'ok',
+      commandExcerpt: '',
+    })
+    const quietCost = estimateMessages([fittedPayload([], 'default', contextWindow, quietVerification)[1] ?? { role: 'system', content: '' }])
+    expect(evidenceCost).toBeGreaterThan(quietCost)
+    const systemCost = estimateMessages([{ role: 'system', content: systemPrompt() }])
+    const roundsCost = estimateMessages([{ role: 'system', content: toolRoundNotice() }])
+    const newest: OaiMessage = { role: 'user', content: '现在' }
+    const oldCost = budget - systemCost - roundsCost - estimateMessages([newest])
+    expect(oldCost).toBeGreaterThan(evidenceCost)
+    const old = userCosting(oldCost)
+    const bare = fittedPayload([old, newest], 'default', contextWindow)
+    expect(bare.some((message) => message.content === old.content)).toBe(true)
+    const source = [{ role: 'user' as const, content: '现在' }]
+    const snapshot = source.map((message) => ({ ...message }))
+    const payload = fittedPayload([old, newest], 'default', contextWindow, verification)
+    fittedPayload(source, 'default', contextWindow, verification)
+    expect(source).toEqual(snapshot)
+    expect(JSON.stringify(source)).not.toContain('Current verification evidence')
+    expect(JSON.stringify(source)).not.toContain('cargo build')
+    expect(String(payload[2]?.content)).toContain('the test command "npm test" passed with exit 0')
+    expect(String(payload[2]?.content)).toContain('The command "cargo build" timed out and did not complete')
+    expect(String(payload[2]?.content)).toContain('This is not a test command and is not test evidence.')
+    expect(String(payload[2]?.content)).toContain('LEAK [data] secret-output')
+    expect(String(payload[2]?.content)).not.toContain('failed with exit')
+    expect(String(payload[2]?.content)).not.toContain('exit 1')
+    expect(payload.at(-1)).toEqual(newest)
+    expect(payload.some((message) => message.content === old.content)).toBe(false)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(budget)
+    expect(JSON.stringify(payload)).not.toContain(LEAK)
+    expect(JSON.stringify(payload)).not.toContain('base64')
+    expect(JSON.stringify(payload)).not.toContain('AAAA')
   })
 
   it('names the paths that staled a test, caps the list at 12, and leaves the transcript alone', () => {
