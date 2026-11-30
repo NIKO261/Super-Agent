@@ -7,6 +7,12 @@
  * exit may keep a mid-log failure line in that clip. A later content edit marks the last
  * command stale the same way as the last test, and records those paths. Nothing here is persisted.
  *
+ * A command that throws instead of exiting is not a finished run. `timedOut` is the desktop
+ * safety cap (`timeout` or `timeout` plus captured output). `incomplete` is any other throw,
+ * such as a spawn failure. Neither has an exit code, so neither is a pass or a fail. A
+ * recognized test command still replaces the previous test slot. A rejected or aborted
+ * command does not.
+ *
  * Commands run through Windows PowerShell (`powershell.exe -Command`), not bash. A compound
  * statement, a pipeline, or a wrapper can exit 0 while the tests failed, so those strings are
  * not test commands.
@@ -29,7 +35,7 @@ import { pytestArgsLoop, pytestEffectiveArgs, type PytestLoopSources } from './p
 
 export type { PytestLoopSources }
 
-export type CommandDisposition = 'ran' | 'rejected' | 'aborted'
+export type CommandDisposition = 'ran' | 'rejected' | 'aborted' | 'timedOut' | 'incomplete'
 
 export type CommandEvidence = {
   command: string
@@ -75,7 +81,10 @@ export type ExecEvidenceInput = {
   code: number
   output?: string
   now?: number
-  /** Defaults to a command that actually ran. Rejected and aborted runs must say so. */
+  /**
+   * Defaults to a command that actually ran. Rejected and aborted runs must say so.
+   * `timedOut` and `incomplete` threw and have no process exit code.
+   */
   disposition?: CommandDisposition
   /**
    * Whether this run still describes the editor. The store passes false when a buffer is
@@ -1069,7 +1078,7 @@ export function recordExec(
     command: evidence.command,
     code: evidence.code,
     outputExcerpt: clipOutput(evidence.output ?? '', EXCERPT_LIMIT, {
-      keepFailures: disposition === 'ran' && evidence.code !== 0,
+      keepFailures: isUnfinished(disposition) || (disposition === 'ran' && evidence.code !== 0),
     }),
     at,
     disposition,
@@ -1077,10 +1086,10 @@ export function recordExec(
     stalePaths: [],
     ...(pytestSources ? { pytestSources } : {}),
   }
-  const ranTest = disposition === 'ran' && isTestCommand(evidence.command, pytestSources)
+  const replacesTest = disposition !== 'rejected' && disposition !== 'aborted' && isTestCommand(evidence.command, pytestSources)
   return {
     lastCommand: record,
-    lastTest: ranTest ? { ...record, fresh, stalePaths: [] } : state.lastTest,
+    lastTest: replacesTest ? { ...record, fresh, stalePaths: [] } : state.lastTest,
     editEpoch: state.editEpoch,
   }
 }
@@ -1147,24 +1156,41 @@ function withStalePaths<T extends CommandEvidence>(record: T, added: readonly st
   return record
 }
 
+/** A throw. There is no process exit code to show. */
+function isUnfinished(disposition: CommandDisposition): boolean {
+  return disposition === 'timedOut' || disposition === 'incomplete'
+}
+
 /** Chinese status-bar label. Null means there is nothing to show yet. */
 export function formatVerificationLabel(state: VerificationState): string | null {
   if (state.lastTest) {
+    const unfinished = unfinishedLabel(state.lastTest.disposition)
+    if (unfinished) return unfinished
     if (!state.lastTest.fresh) return `测试已过期 · 此前 exit ${state.lastTest.code}`
     return state.lastTest.code === 0 ? '测试通过 · exit 0' : `测试失败 · exit ${state.lastTest.code}`
   }
   if (!state.lastCommand) return null
+  const unfinished = unfinishedLabel(state.lastCommand.disposition)
+  if (unfinished) return unfinished
   if (state.lastCommand.disposition === 'rejected') return '未执行 · 已拒绝'
   if (state.lastCommand.disposition === 'aborted') return '未执行 · 已中止'
   if (state.lastCommand.fresh === false) return `命令已过期 · 此前 exit ${state.lastCommand.code}`
   return state.lastCommand.code === 0 ? '命令成功 · exit 0' : `命令失败 · exit ${state.lastCommand.code}`
 }
 
+function unfinishedLabel(disposition: CommandDisposition): string | null {
+  if (disposition === 'timedOut') return '未完成 · 已超时'
+  if (disposition === 'incomplete') return '未完成 · 未返回'
+  return null
+}
+
 export type VerificationTone = 'fail' | 'stale' | 'neutral'
 
 export function verificationTone(state: VerificationState): VerificationTone {
+  if (state.lastTest && isUnfinished(state.lastTest.disposition)) return 'neutral'
   if (state.lastTest && !state.lastTest.fresh) return 'stale'
   if (state.lastTest?.fresh && state.lastTest.code !== 0) return 'fail'
+  if (!state.lastTest && state.lastCommand && isUnfinished(state.lastCommand.disposition)) return 'neutral'
   if (!state.lastTest && state.lastCommand?.disposition === 'ran' && state.lastCommand.fresh === false) return 'stale'
   return 'neutral'
 }
@@ -1181,11 +1207,17 @@ export function statusEvidence(state: VerificationState): { label: string; title
   }
 }
 
-/** Tooltip: command, exit code, and why this is or is not test evidence. */
+/** Tooltip: command, exit code, and why this is or is not test evidence. A throw has no exit code. */
 export function formatVerificationTitle(state: VerificationState): string | null {
   const record = state.lastTest ?? state.lastCommand
   if (!record) return null
   const command = record.command.replace(/\s+/g, ' ').trim() || '(空命令)'
+  if (isUnfinished(record.disposition)) {
+    const lines = [command, unfinishedTitle(record.disposition)]
+    const excerpt = redactSecrets(record.outputExcerpt).trim()
+    if (excerpt) lines.push(excerpt)
+    return lines.join('\n')
+  }
   const lines = [`${command} · exit ${record.code}`]
   if (record.disposition === 'rejected') lines.push('命令被拒绝，没有运行，不能说明测试结果')
   else if (record.disposition === 'aborted') lines.push('命令已中止，没有完整运行，不能说明测试结果')
@@ -1201,6 +1233,29 @@ export function formatVerificationTitle(state: VerificationState): string | null
   } else lines.push('未识别为测试命令，不能说明测试通过')
   if (record.outputExcerpt) lines.push(record.outputExcerpt)
   return lines.join('\n')
+}
+
+function unfinishedTitle(disposition: CommandDisposition): string {
+  if (disposition === 'timedOut') return '命令已超时，没有完成，不能说明测试通过'
+  return '命令没有返回退出码，没有完成，不能说明测试通过'
+}
+
+/** Same `data:` redaction as command text in the verification notice. */
+export function redactEmbeddedData(text: string): string {
+  return text.replace(/data:[^\s]+/gi, '[data]')
+}
+
+/** Short evidence text. The same replacements the request notice uses. */
+export function redactSecrets(text: string): string {
+  return redactEmbeddedData(text)
+    .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}\b/g, '[secret]')
+    .replace(/\bsk_[A-Za-z0-9_-]{8,}\b/g, '[secret]')
+    .replace(/\bghp_[A-Za-z0-9]{8,}\b/g, '[secret]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}\b/g, '[secret]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[secret]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[secret]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, '[secret]')
+    .replace(/\b(?:api[_-]?key|secret|token|password)\b\s*[:=]\s*\S+/gi, '[secret]')
 }
 
 function pushStalePaths(lines: string[], paths: readonly string[] | undefined) {

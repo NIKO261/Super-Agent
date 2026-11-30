@@ -397,6 +397,78 @@ describe('request preview', () => {
     expect(freshFail.startsWith('Current verification evidence')).toBe(true)
   })
 
+  it('describes a timeout or other throw without an exit code, and clips only captured output', () => {
+    const passed = recordExec(emptyVerification(), { command: 'npm test', code: 0, output: 'ok', now: 1 })
+    const timed = recordExec(passed, {
+      command: 'npm test',
+      code: 1,
+      output: noticeFailureLog('Error: boom api_key=supersecretvalue data:image/png;base64,AAAA'),
+      disposition: 'timedOut',
+      now: 2,
+    })
+    const source = [{ role: 'user' as const, content: '现在' }]
+    const snapshot = source.map((message) => ({ ...message }))
+    const notice = noticeOf(timed)
+    expect(source).toEqual(snapshot)
+    expect(JSON.stringify(source)).not.toContain('Current verification evidence')
+    expect(notice.startsWith('Current verification evidence')).toBe(true)
+    expect(notice).toContain('the command "npm test" timed out and did not complete')
+    expect(notice).toContain('This is not evidence the tests passed.')
+    expect(notice).toContain('Incomplete output clip, not the full log:')
+    expect(notice).toContain('Error: boom [secret] [data]')
+    expect(notice).not.toContain('exit code is the only verdict')
+    expect(notice).not.toContain('failed with exit')
+    expect(notice).not.toContain('exit 1')
+    expect(notice).not.toContain('passed with exit 0')
+    expect(notice).not.toContain('was aborted')
+    expect(notice).not.toContain('supersecretvalue')
+    expect(notice).not.toContain('base64')
+    expect(notice).not.toContain('data:image')
+    expect(notice).not.toContain('ONLY-IN-THE-MIDDLE')
+
+    const bare = noticeOf(recordExec(emptyVerification(), { command: 'npm test', code: 1, disposition: 'timedOut', output: '' }))
+    expect(bare).toContain('the command "npm test" timed out and did not complete')
+    expect(bare).toContain('This is not evidence the tests passed.')
+    expect(bare).not.toContain('Incomplete output clip')
+    expect(bare).not.toContain('exit')
+
+    const secretOnly = noticeOf(recordExec(emptyVerification(), {
+      command: 'npm test',
+      code: 1,
+      disposition: 'timedOut',
+      output: 'api_key=supersecretvalue',
+    }))
+    expect(secretOnly).toContain('Incomplete output clip, not the full log: [secret]')
+    expect(secretOnly).not.toContain('supersecretvalue')
+    expect(secretOnly).not.toContain('exit code is the only verdict')
+    expect(secretOnly).not.toContain('exit 1')
+
+    const besidePass = noticeOf(recordExec(passed, { command: 'cargo build', code: 1, disposition: 'timedOut', output: 'Error: boom', now: 4 }))
+    expect(besidePass).toContain('the test command "npm test" passed with exit 0')
+    expect(besidePass).not.toContain('cargo build')
+    expect(besidePass).not.toContain('timed out')
+
+    const build = noticeOf(recordExec(emptyVerification(), { command: 'cargo build', code: 1, disposition: 'timedOut', output: '' }))
+    expect(build).toContain('the command "cargo build" timed out and did not complete')
+    expect(build).toContain('This is not evidence the tests passed.')
+    expect(build).not.toContain('the test command')
+    expect(build).not.toContain('Incomplete output clip')
+
+    const spawned = noticeOf(recordExec(passed, {
+      command: 'npm test',
+      code: 1,
+      disposition: 'incomplete',
+      output: 'not a directory',
+      now: 3,
+    }))
+    expect(spawned).toContain('the command "npm test" did not complete. This is not evidence the tests passed.')
+    expect(spawned).toContain('Incomplete output clip, not the full log: not a directory')
+    expect(spawned).not.toContain('timed out')
+    expect(spawned).not.toContain('aborted')
+    expect(spawned).not.toContain('failed with exit')
+    expect(spawned).not.toContain('passed with exit 0')
+  })
+
   it('names the paths that staled a test, caps the list at 12, and leaves the transcript alone', () => {
     const named = noticeOf(evidence('npm test', 0, {
       fresh: false,

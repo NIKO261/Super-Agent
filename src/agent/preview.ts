@@ -1,6 +1,6 @@
 import { parseAx, tokenize, type Statement } from '../ax/parse'
 import { clipFailedWithin, clipLine, splitLines } from '../ax/text'
-import { isTestCommand, type CommandEvidence, type TestEvidence, type VerificationState } from '../model/verification'
+import { isTestCommand, redactEmbeddedData, redactSecrets, type CommandEvidence, type TestEvidence, type VerificationState } from '../model/verification'
 import { activeLimit, budgetNotice, BUDGET_NOTICE_PREFIX, type RequestBudget } from './budget'
 import { TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice, type ToolRoundBudget } from './rounds'
 import { UNSAVED_NOTICE_PREFIX, UNSAVED_PATH_LIMIT, formatPathList, unsavedNotice } from './unsaved'
@@ -782,23 +782,6 @@ function clipTask(text: string): string {
   return `${flat.slice(0, OMISSION_TASK_CHARS)}…`
 }
 
-/** Same `data:` redaction as command text in the verification notice. */
-function redactEmbeddedData(text: string): string {
-  return text.replace(/data:[^\s]+/gi, '[data]')
-}
-
-function redactSecrets(text: string): string {
-  return redactEmbeddedData(text)
-    .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}\b/g, '[secret]')
-    .replace(/\bsk_[A-Za-z0-9_-]{8,}\b/g, '[secret]')
-    .replace(/\bghp_[A-Za-z0-9]{8,}\b/g, '[secret]')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}\b/g, '[secret]')
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[secret]')
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[secret]')
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, '[secret]')
-    .replace(/\b(?:api[_-]?key|secret|token|password)\b\s*[:=]\s*\S+/gi, '[secret]')
-}
-
 function mentionPaths(text: string): string[] {
   const found: string[] = []
   for (const match of text.matchAll(/(^|\s)@([^\s@]+)/g)) {
@@ -1231,7 +1214,9 @@ function placeAfterLeadingSystems(fitted: readonly OaiMessage[], notice: OaiMess
  * the test notice. No evidence means no notice. A fresh failed test, and a
  * finished non-test command that exited non-zero and still covers the current
  * files, may add a short redacted output clip. That clip may keep a mid-log
- * error line, same as a failed `ps` log. A command that no longer covers the
+ * error line, same as a failed `ps` log. A command that timed out or otherwise
+ * threw has no exit code. It says so, and may add the same kind of clip from
+ * output captured before the throw. A command that no longer covers the
  * current files names the paths instead and omits that clip. The clip is
  * rebuilt for this request and is not a verdict.
  */
@@ -1252,6 +1237,9 @@ const FAILURE_CLIP_MARKER_SLACK = FAILURE_CLIP_CHARS
 
 const FAILURE_CLIP_LABEL = 'Incomplete output clip, not the full log (exit code is the only verdict):'
 
+/** Same clip, without calling a missing exit code the verdict. */
+const UNFINISHED_CLIP_LABEL = 'Incomplete output clip, not the full log:'
+
 function verificationNotice(state: VerificationState | null | undefined): string | null {
   if (!state?.lastTest && !state?.lastCommand) return null
   const test = state.lastTest
@@ -1267,6 +1255,8 @@ function verificationNotice(state: VerificationState | null | undefined): string
 
 function testEvidenceNotice(test: TestEvidence): string {
   const command = shownCommand(test.command)
+  const unfinished = unfinishedNotice(command, test)
+  if (unfinished) return unfinished
   if (!test.fresh) return staleTestNotice(command, test)
   if (test.code === 0) {
     return `${VERIFICATION_PREFIX}: the test command "${command}" passed with exit 0. This is current evidence that this test command passed.`
@@ -1293,6 +1283,8 @@ const NOT_TEST_EVIDENCE = 'This is not a test command and is not test evidence.'
 
 function commandEvidenceNotice(last: CommandEvidence): string {
   const command = shownCommand(last.command)
+  const unfinished = unfinishedNotice(command, last)
+  if (unfinished) return unfinished
   if (last.disposition === 'rejected' || last.disposition === 'aborted') {
     const how = last.disposition === 'rejected' ? 'rejected' : 'aborted'
     return `${VERIFICATION_PREFIX}: the command "${command}" was ${how} and did not complete. This is not test evidence.`
@@ -1347,6 +1339,19 @@ function withRanFailureClip(verdict: string, record: CommandEvidence): string {
   const clip = failedOutputClip(record.outputExcerpt)
   if (!clip) return verdict
   return `${verdict} ${FAILURE_CLIP_LABEL} ${clip}`
+}
+
+/**
+ * A safety-cap timeout, or any other exec throw. Not an abort, and not an exit code.
+ * The clip is the captured output only, redacted and shortened the same way as a failure.
+ */
+function unfinishedNotice(command: string, record: CommandEvidence): string | null {
+  if (record.disposition !== 'timedOut' && record.disposition !== 'incomplete') return null
+  const how = record.disposition === 'timedOut' ? 'timed out and did not complete' : 'did not complete'
+  const verdict = `${VERIFICATION_PREFIX}: the command "${command}" ${how}. This is not evidence the tests passed.`
+  const clip = failedOutputClip(record.outputExcerpt)
+  if (!clip) return verdict
+  return `${verdict} ${UNFINISHED_CLIP_LABEL} ${clip}`
 }
 
 /**

@@ -3,7 +3,7 @@ import { replaceWithSample, setWorkspace } from '../workspace/active'
 import { MemoryWorkspace } from '../workspace/memory'
 import { flushPersistedState, resetDiskSyncForTests, syncWorkspaceFromDisk, useIde, workspaceIo } from './store'
 import type { BufferState } from './types'
-import { emptyVerification, formatVerificationLabel } from './verification'
+import { emptyVerification, formatVerificationLabel, formatVerificationTitle } from './verification'
 
 function arm(workspace: MemoryWorkspace, buffers: Record<string, BufferState>, tabs = Object.keys(buffers)) {
   setWorkspace(workspace)
@@ -261,7 +261,7 @@ describe('command evidence through the workspace hook', () => {
     expect(useIde.getState().verification.lastTest?.stalePaths).toEqual(['a.js'])
   })
 
-  it('syncs a thrown command and does not invent a passing test', async () => {
+  it('syncs a thrown command and replaces a passing test', async () => {
     const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
     workspace.exec = async () => ({ code: 0, output: 'ok' })
     await workspaceIo(signal()).exec('npm test', signal())
@@ -271,8 +271,95 @@ describe('command evidence through the workspace hook', () => {
     }
     await expect(workspaceIo(signal()).exec('npm test', signal())).rejects.toThrow('boom')
     expect(useIde.getState().buffers['a.js']).toEqual({ content: 'x', saved: 'x' })
-    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 0, fresh: false, stalePaths: ['a.js'] })
+    expect(useIde.getState().verification.lastTest).toMatchObject({
+      command: 'npm test',
+      disposition: 'incomplete',
+      fresh: true,
+      stalePaths: [],
+    })
+    expect(useIde.getState().verification.lastTest?.outputExcerpt).toContain('boom')
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('未完成 · 未返回')
     expect(formatVerificationLabel(useIde.getState().verification)).not.toContain('测试通过')
+    expect(formatVerificationTitle(useIde.getState().verification)).not.toContain('exit')
+  })
+
+  it('replaces a passing test when the safety cap times out', async () => {
+    const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
+    workspace.exec = async () => ({ code: 0, output: 'ok' })
+    await workspaceIo(signal()).exec('npm test', signal())
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+    const output = 'Error: boom\napi_key=supersecretvalue'
+    workspace.exec = async () => {
+      throw `timeout\n${output}`
+    }
+    await expect(workspaceIo(signal()).exec('npm test', signal())).rejects.toBe(`timeout\n${output}`)
+    const evidence = useIde.getState().verification
+    expect(evidence.lastTest).toMatchObject({ command: 'npm test', disposition: 'timedOut', fresh: true })
+    expect(evidence.lastCommand).toMatchObject({ command: 'npm test', disposition: 'timedOut' })
+    expect(evidence.lastTest?.outputExcerpt).toContain('Error: boom')
+    expect(evidence.lastTest?.outputExcerpt).toContain('api_key=supersecretvalue')
+    expect(formatVerificationLabel(evidence)).toBe('未完成 · 已超时')
+    expect(formatVerificationLabel(evidence)).not.toContain('测试通过')
+    expect(formatVerificationLabel(evidence)).not.toContain('测试失败')
+    const title = formatVerificationTitle(evidence) ?? ''
+    expect(title).toContain('命令已超时，没有完成，不能说明测试通过')
+    expect(title).toContain('Error: boom')
+    expect(title).toContain('[secret]')
+    expect(title).not.toContain('supersecretvalue')
+    expect(title).not.toContain('exit')
+    expect(title).not.toContain('中止')
+  })
+
+  it('records a timed-out non-test without treating it as test evidence', async () => {
+    const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
+    workspace.exec = async () => ({ code: 0, output: 'ok' })
+    await workspaceIo(signal()).exec('npm test', signal())
+    workspace.exec = async () => {
+      throw new Error('timeout')
+    }
+    await expect(workspaceIo(signal()).exec('cargo build', signal())).rejects.toThrow('timeout')
+    expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'npm test', code: 0, disposition: 'ran', fresh: true })
+    expect(useIde.getState().verification.lastCommand).toMatchObject({ command: 'cargo build', disposition: 'timedOut' })
+    expect(useIde.getState().verification.lastCommand?.outputExcerpt).toBe('')
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+  })
+
+  it('does not treat an error that merely starts with timeout as the safety cap', async () => {
+    const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
+    workspace.exec = async () => ({ code: 0, output: 'ok' })
+    await workspaceIo(signal()).exec('npm test', signal())
+    workspace.exec = async () => {
+      throw new Error('timeout waiting for lock')
+    }
+    await expect(workspaceIo(signal()).exec('npm test', signal())).rejects.toThrow('timeout waiting for lock')
+    expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'npm test', disposition: 'incomplete' })
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('未完成 · 未返回')
+    expect(formatVerificationTitle(useIde.getState().verification)).toContain('timeout waiting for lock')
+    expect(formatVerificationTitle(useIde.getState().verification)).not.toContain('已超时')
+  })
+
+  it('still records a finished exit, a rejection, and an abort', async () => {
+    const workspace = arm(new MemoryWorkspace({ 'a.js': 'a0' }), { 'a.js': { content: 'a0', saved: 'a0' } })
+    workspace.exec = async () => ({ code: 0, output: 'ok' })
+    expect(await workspaceIo(signal()).exec('npm test', signal())).toEqual({ code: 0, output: 'ok' })
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试通过 · exit 0')
+    workspace.exec = async () => ({ code: 2, output: 'nope' })
+    expect(await workspaceIo(signal()).exec('npm test', signal())).toEqual({ code: 2, output: 'nope' })
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试失败 · exit 2')
+    useIde.setState({ settings: { ...useIde.getState().settings, confirmTerminal: true } })
+    const pending = workspaceIo(signal()).exec('npm test', signal())
+    await vi.waitFor(() => expect(useIde.getState().pendingPs?.command).toBe('npm test'))
+    useIde.getState().pendingPs?.resolve(false)
+    expect(await pending).toEqual({ code: 1, output: 'rejected' })
+    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 2, disposition: 'ran', fresh: true })
+    expect(useIde.getState().verification.lastCommand?.disposition).toBe('rejected')
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试失败 · exit 2')
+    const controller = new AbortController()
+    controller.abort()
+    expect(await workspaceIo(controller.signal).exec('echo hi', controller.signal)).toEqual({ code: 1, output: 'aborted' })
+    expect(useIde.getState().verification.lastCommand).toMatchObject({ command: 'echo hi', disposition: 'aborted' })
+    expect(useIde.getState().verification.lastTest).toMatchObject({ code: 2, disposition: 'ran' })
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('测试失败 · exit 2')
   })
 
   it('drops evidence when the workspace switches while a command is still running', async () => {

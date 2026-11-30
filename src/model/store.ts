@@ -650,6 +650,7 @@ async function executeCommand(command: string, signal: AbortSignal): Promise<{ c
   const editEpoch = useIde.getState().verification.editEpoch
   let result: { code: number; output: string } | undefined
   let disposition: 'ran' | 'aborted' = 'ran'
+  let thrown: unknown
   try {
     result = await currentWorkspace().exec(command, signal)
     if (signal.aborted) {
@@ -657,18 +658,26 @@ async function executeCommand(command: string, signal: AbortSignal): Promise<{ c
       result = { code: 1, output: 'aborted' }
     }
     return result
+  } catch (error) {
+    thrown = error
+    throw error
   } finally {
-    await finishCommandEvidence(command, result, signal.aborted ? 'aborted' : disposition, epoch, editEpoch)
+    await finishCommandEvidence(command, result, signal.aborted ? 'aborted' : disposition, epoch, editEpoch, thrown)
   }
 }
 
-/** Sync first, then record, so files this command wrote are not a later edit. Errors stay in the command path. */
+/**
+ * Sync first, then record, so files this command wrote are not a later edit.
+ * A throw still records that the command did not finish, then propagates.
+ * Rejected and aborted commands are recorded before this, or as aborted here.
+ */
 async function finishCommandEvidence(
   command: string,
   result: { code: number; output: string } | undefined,
   disposition: 'ran' | 'aborted',
   epoch: number,
   editEpoch: number,
+  thrown?: unknown,
 ) {
   attributeDiskToCommand += 1
   try {
@@ -681,7 +690,25 @@ async function finishCommandEvidence(
     recordEvidence(command, { code: 1, output: 'aborted' }, 'aborted', epoch, editEpoch)
     return
   }
-  if (result) recordEvidence(command, result, 'ran', epoch, editEpoch, await pytestSourcesFor(command))
+  if (result) {
+    recordEvidence(command, result, 'ran', epoch, editEpoch, await pytestSourcesFor(command))
+    return
+  }
+  const unfinished = classifyUnfinishedExec(thrown)
+  recordEvidence(command, { code: 1, output: unfinished.output }, unfinished.disposition, epoch, editEpoch, await pytestSourcesFor(command))
+}
+
+/**
+ * Desktop exec rejects with "timeout", or that word, a newline, and captured output, when the safety cap fires.
+ * Tauri passes that string through. Any other throw also has no exit code.
+ */
+function classifyUnfinishedExec(error: unknown): { disposition: 'timedOut' | 'incomplete'; output: string } {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const normalized = message.replace(/\r\n/g, '\n')
+  if (normalized === 'timeout' || normalized.startsWith('timeout\n')) {
+    return { disposition: 'timedOut', output: normalized.slice('timeout\n'.length) }
+  }
+  return { disposition: 'incomplete', output: message }
 }
 
 /**
