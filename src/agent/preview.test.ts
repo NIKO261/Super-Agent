@@ -7,7 +7,7 @@ import { systemPrompt, userContent } from './prompt'
 import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
 import { MAX_ROUNDS, TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice } from './rounds'
 import { estimateMessages, fitMessages, formatTokens, overflowPromptBudget, promptBudget } from './usage'
-import { MENTION_INLINE_LINES, OMISSION_DIGEST_ITEMS, OMISSION_TASK_CHARS, OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, overflowPayloadFit, pendingTranscript, previewSummary } from './preview'
+import { MENTION_INLINE_LINES, OMISSION_DIGEST_ITEMS, OMISSION_TASK_CHARS, OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS, OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, overflowPayloadFit, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
 
@@ -2086,6 +2086,236 @@ describe('request preview', () => {
     expect(JSON.stringify(transcript)).not.toContain('truncated')
     expect(JSON.stringify(transcript)).not.toContain(USER_EXCERPT_NOTICE)
   })
+
+  it('leaves a huge latest tool-call arguments string whole on the ordinary fit and preview', () => {
+    expect(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS).toBe(TOOL_RESULT_KEEP_CHARS)
+    expect(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS).toBeGreaterThan(OVERFLOW_TOOL_RESULT_KEEP_CHARS)
+    const longArgs = toolCallArgsBlob()
+    const earlierArgs = `${'E'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 400)}`
+    const picture = `data:image/png;base64,${'P'.repeat(40)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const earlier = assistantCall('old', 'write', earlierArgs, 'old write')
+    const earlierTool = toolResult('old', 'wrote old')
+    const latest = assistantCall('big', 'ax', longArgs, 'C'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 40))
+    const latestTool = toolResult('big', [{ type: 'text', text: 'ok' }, imagePart])
+    const transcript = [earlier, earlierTool, latest, latestTool]
+    const ordinary = fittedPayload(transcript, 'default', 1_000_000)
+    expect(ordinary).toContain(latest)
+    expect(ordinary).toContain(earlier)
+    expect(ordinary.find((message) => message.tool_calls?.[0]?.id === 'big')?.tool_calls?.[0]?.function.arguments).toBe(longArgs)
+    expect(ordinary.find((message) => message.tool_calls?.[0]?.id === 'old')?.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
+    expect(JSON.stringify(ordinary)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    expect(longArgs).not.toContain('# +')
+    expect(earlierArgs).not.toContain('# +')
+
+    const tight = fittedPayload(transcript, 'default', 4_096)
+    expect(tight).toContain(latest)
+    expect(tight.find((message) => message.tool_calls?.[0]?.id === 'big')?.tool_calls?.[0]?.function.arguments).toBe(longArgs)
+    expect(JSON.stringify(tight)).toContain(picture)
+    expect(JSON.stringify(tight)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow: 1_000_000,
+    })
+    const ordinaryPending = fittedPayload(pendingTranscript(transcript, '现在', [], 'test'), 'default', 1_000_000)
+    expect(ordinaryPending.at(-1)?.content).toBe('现在')
+    expect(ordinaryPending.find((message) => message.tool_calls?.[0]?.id === 'big')?.tool_calls?.[0]?.function.arguments).toBe(longArgs)
+    expect(preview.estimatedTokens).toBe(estimateMessages(ordinaryPending))
+    expect(preview.droppedMessages).toBe(0)
+    expect(preview.shortenedToolResults).toBe(0)
+    expect(JSON.stringify(preview)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(preview.kept.find((line) => line.label === 'ax')?.tokens).toBe(estimateMessages([latest]))
+  })
+
+  it('excerpts over-cap latest tool-call arguments on the overflow fit and leaves short ones whole', () => {
+    const longArgs = toolCallArgsBlob()
+    const exactArgs = 'E'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    const shortArgs = '{"script":"pwd"}'
+    const earlierArgs = `${'W'.repeat(900)}EARLIERARGS${'V'.repeat(900)}`
+    const barely = 'b'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 1)
+    expect(longArgs.length).toBeGreaterThan(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    expect(earlierArgs.length).toBeGreaterThan(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    expect(toolCallArgsExcerpt(longArgs)).not.toContain('ARGSECRET')
+    expect(toolCallArgsExcerpt(longArgs)).not.toContain('base64')
+
+    const assistantText = 'C'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 80)
+    const assistantPicture = `data:image/png;base64,${'Q'.repeat(24)}`
+    const assistantContent = [
+      { type: 'text' as const, text: assistantText },
+      { type: 'image_url' as const, image_url: { url: assistantPicture } },
+    ]
+    const picture = `data:image/png;base64,${'P'.repeat(40)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const earlier: OaiMessage = {
+      role: 'assistant',
+      content: 'old write',
+      tool_calls: [{ id: 'old', type: 'function', function: { name: 'write', arguments: earlierArgs } }],
+    }
+    const earlierTool = toolResult('old', 'wrote old')
+    const exactCall = { id: 'exact', type: 'function' as const, function: { name: 'read', arguments: exactArgs } }
+    const shortCall = { id: 'short', type: 'function' as const, function: { name: 'ax', arguments: shortArgs } }
+    const barelyCall = { id: 'barely', type: 'function' as const, function: { name: 'ax', arguments: barely } }
+    const bigCall = { id: 'big', type: 'function' as const, function: { name: 'ax', arguments: longArgs } }
+    const latest: OaiMessage = {
+      role: 'assistant',
+      content: assistantContent,
+      tool_calls: [bigCall, exactCall, shortCall, barelyCall],
+    }
+    const exactTool = toolResult('exact', 'exact')
+    const shortTool = toolResult('short', [{ type: 'text', text: 'ok' }, imagePart])
+    const barelyTool = toolResult('barely', 'barely')
+    const bigTool = toolResult('big', 'wrote')
+    const transcript = [earlier, earlierTool, latest, bigTool, exactTool, shortTool, barelyTool]
+    const snapshot = structuredClone(transcript)
+    const contextWindow = 1_000_000
+
+    const ordinary = fittedPayload(transcript, 'default', contextWindow)
+    expect(ordinary).toContain(latest)
+    expect(ordinary).toContain(earlier)
+    expect(JSON.stringify(ordinary)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+
+    const payload = overflowFitted(transcript, contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(latest.tool_calls?.[0]?.function.arguments).toBe(longArgs)
+    expect(earlier.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
+    expect(payload).toContain(earlier)
+    expect(payload.find((message) => message.tool_calls?.[0]?.id === 'old')).toBe(earlier)
+    const sent = payload.find((message) => message.tool_calls?.some((call) => call.id === 'big'))
+    expect(sent?.content).toBe(assistantContent)
+    expect(sent?.tool_calls?.[0]).toMatchObject({ id: 'big', type: 'function', function: { name: 'ax', arguments: toolCallArgsExcerpt(longArgs) } })
+    expect(sent?.tool_calls?.[1]).toBe(exactCall)
+    expect(sent?.tool_calls?.[2]).toBe(shortCall)
+    expect(sent?.tool_calls?.[3]).toBe(barelyCall)
+    expect(payload.find((message) => message.tool_call_id === 'short')).toBe(shortTool)
+    expect(payload.find((message) => message.tool_call_id === 'big')).toBe(bigTool)
+    expect(JSON.stringify(payload)).toContain(picture)
+    expect(JSON.stringify(payload)).toContain(assistantPicture)
+    expect(JSON.stringify(payload)).not.toContain('Earlier attached pictures were omitted')
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload[1]).toMatchObject({ role: 'system', content: TOOL_CALL_ARGS_NOTICE })
+    expect(messageLabel(payload[1] ?? { role: 'system', content: '' })).toBe('参数节选')
+    expect(String(payload[1]?.content)).not.toContain('base64')
+    expect(String(payload[1]?.content)).not.toContain('data:image')
+    expect(String(payload[1]?.content)).not.toContain('ARGSECRET')
+    expect(String(payload[1]?.content)).not.toContain('EARLIERARGS')
+    expect(String(payload[1]?.content)).not.toContain('Tool results')
+    expect(String(payload[1]?.content)).not.toContain('latest user message')
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(false)
+    expect(JSON.stringify(transcript)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(contextWindow))
+    expect(estimateMessages(payload)).toBeLessThan(estimateMessages(ordinary))
+
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow,
+    })
+    const pending = pendingTranscript(transcript, '现在', [], 'test')
+    expect(fittedPayload(pending, 'default', contextWindow).find((message) => message.tool_calls?.some((call) => call.id === 'big'))?.tool_calls?.[0]?.function.arguments).toBe(longArgs)
+    expect(preview.estimatedTokens).toBe(estimateMessages(fittedPayload(pending, 'default', contextWindow)))
+    expect(preview.shortenedToolResults).toBe(0)
+    expect(JSON.stringify(preview)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    expect(JSON.stringify(preview)).not.toContain('base64')
+  })
+
+  it('adds the arguments notice only when a latest tool-call arguments string was shortened', () => {
+    const exact = 'E'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    const short = '{"script":"pwd"}'
+    for (const args of [exact, short]) {
+      const call = assistantCall('c', 'ax', args, null)
+      const tool = toolResult('c', 'ok')
+      const sent = overflowFitted([call, tool], 1_000_000)
+      expect(sent.find((message) => message.tool_calls?.[0]?.id === 'c')).toBe(call)
+      expect(sent.find((message) => message.tool_calls)?.tool_calls?.[0]?.function.arguments).toBe(args)
+      expect(JSON.stringify(sent)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    }
+  })
+
+  it('keeps a mid-log failure line when the overflow fit excerpts latest tool-call arguments', () => {
+    const args = failedToolLog()
+    const failed = clipFailedWithin(args, OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    expect(args.length).toBeGreaterThan(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    if (failed == null) throw new Error('clipFailedWithin returned null')
+    expect(failed.length).toBeLessThan(args.length)
+    expect(failed).toContain('AssertionError: expected true to be false')
+    expect(failed).toContain('ERROR: later boom')
+    expect(failed).not.toContain('ONLY-IN-THE-MIDDLE')
+    const call = assistantCall('big', 'ax', args, 'wrote')
+    const tool = toolResult('big', 'ok')
+    const transcript = [call, tool]
+    const snapshot = structuredClone(transcript)
+    const payload = overflowFitted(transcript, 1_000_000)
+    expect(transcript).toEqual(snapshot)
+    expect(payload.find((message) => message.tool_calls)?.tool_calls?.[0]?.function.arguments).toBe(failed)
+    expect(payload.find((message) => message.tool_calls)?.content).toBe('wrote')
+    expect(payload[1]).toMatchObject({ role: 'system', content: TOOL_CALL_ARGS_NOTICE })
+    expect(String(payload[1]?.content)).not.toContain('base64')
+    expect(String(payload[1]?.content)).not.toContain('AssertionError')
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(JSON.stringify(transcript)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+    expect(fittedPayload(transcript, 'default', 1_000_000).find((message) => message.tool_calls)?.tool_calls?.[0]?.function.arguments).toBe(args)
+  })
+
+  it('leaves latest tool-call arguments whole when the overflow failure excerpt is not shorter', () => {
+    const args = logWhoseFailureExcerptIsNotShorter(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    const failed = clipFailedWithin(args, OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS)
+    expect(failed).not.toBeNull()
+    expect((failed ?? '').length).toBeGreaterThanOrEqual(args.length)
+    const headTail = toolCallArgsExcerpt(args)
+    expect(headTail.length).toBeLessThan(args.length)
+    const call = assistantCall('big', 'ax', args, null)
+    const tool = toolResult('big', 'ok')
+    const transcript = [call, tool]
+    const payload = overflowFitted(transcript, 1_000_000)
+    expect(payload).toContain(call)
+    expect(call.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(args).not.toContain('# +')
+    expect(JSON.stringify(payload)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+  })
+
+  it('keeps a separate arguments notice when the overflow fit also excerpts the latest tool result and user text', () => {
+    const args = toolCallArgsBlob()
+    const toolBody = `${'A'.repeat(4_000)}${'q'.repeat(4_000)}${'B'.repeat(4_000)}`
+    const userBody = `${'C'.repeat(4_000)}${'r'.repeat(4_000)}${'D'.repeat(4_000)}`
+    const call = assistantCall('new', 'ax', args, null)
+    const tool = toolResult('new', toolBody)
+    const user: OaiMessage = { role: 'user', content: userBody }
+    const transcript = [call, tool, user]
+    const snapshot = structuredClone(transcript)
+    const payload = overflowFitted(transcript, 1_000_000)
+    expect(transcript).toEqual(snapshot)
+    expect(call.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(tool.content).toBe(toolBody)
+    expect(user.content).toBe(userBody)
+    expect(payload.find((message) => message.tool_calls)?.tool_calls?.[0]?.function.arguments).toBe(toolCallArgsExcerpt(args))
+    expect(payload.find((message) => message.tool_call_id === 'new')?.content).toBe(overflowExcerpt(toolBody))
+    expect(payload.at(-1)?.content).toBe(userTextExcerpt(userBody))
+    expect(payload[0]?.content).toBe(systemPrompt())
+    expect(payload[1]).toMatchObject({ role: 'system', content: LATEST_TRUNCATION_NOTICE })
+    expect(payload[2]).toMatchObject({ role: 'system', content: USER_EXCERPT_NOTICE })
+    expect(payload[3]).toMatchObject({ role: 'system', content: TOOL_CALL_ARGS_NOTICE })
+    expect(String(payload[1]?.content)).not.toContain('tool-call arguments')
+    expect(String(payload[1]?.content)).not.toContain('latest user message')
+    expect(String(payload[2]?.content)).not.toContain('tool-call arguments')
+    expect(String(payload[2]?.content)).not.toContain('Tool results')
+    expect(String(payload[3]?.content)).not.toContain('Tool results')
+    expect(String(payload[3]?.content)).not.toContain('latest user message')
+    expect(String(payload[3]?.content)).not.toContain('base64')
+    expect(String(payload[3]?.content)).not.toContain('ARGSECRET')
+    expect(messageLabel(payload[1] ?? { role: 'system', content: '' })).toBe('工具节选')
+    expect(messageLabel(payload[2] ?? { role: 'system', content: '' })).toBe('用户节选')
+    expect(messageLabel(payload[3] ?? { role: 'system', content: '' })).toBe('参数节选')
+    expect(String(payload[4]?.content)).toBe(toolRoundNotice())
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(JSON.stringify(transcript)).not.toContain(TOOL_CALL_ARGS_NOTICE)
+  })
 })
 
 describe('budget notice on the request', () => {
@@ -2754,6 +2984,8 @@ const LATEST_TRUNCATION_NOTICE = 'Tool results were truncated to fit the context
 
 const USER_EXCERPT_NOTICE = 'The latest user message was excerpted to fit the context window. It is incomplete. Do not treat it as the full text.'
 
+const TOOL_CALL_ARGS_NOTICE = 'The latest tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.'
+
 function contextWindowCovering(minBudget: number): number {
   let contextWindow = Math.max(1_280, Math.ceil(minBudget / 0.8))
   while (promptBudget(contextWindow) < minBudget) contextWindow += 1
@@ -2782,6 +3014,27 @@ function userTextExcerpt(text: string): string {
   const headChars = Math.ceil(keep / 2)
   const tailChars = keep - headChars
   return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function toolCallArgsExcerpt(text: string): string {
+  const keep = OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
+  return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+/** Plain arguments with a secret in the omitted middle, long enough that the marker is a shorter excerpt. */
+function toolCallArgsBlob(): string {
+  const secret = `data:image/png;base64,${'M'.repeat(200)}ARGSECRET`
+  return `${'H'.repeat(900)}${secret}${'T'.repeat(900)}`
+}
+
+function assistantCall(id: string, name: string, args: string, content: OaiMessage['content']): OaiMessage {
+  return {
+    role: 'assistant',
+    content,
+    tool_calls: [{ id, type: 'function', function: { name, arguments: args } }],
+  }
 }
 
 /** A log just over the overflow cap whose failure clip is not a shorter excerpt. */

@@ -5,7 +5,7 @@ import { MemoryWorkspace } from '../workspace/memory'
 import { BUDGET_STOP_SUFFIX } from './budget'
 import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause, type ToolView } from './loop'
 import { isContextOverflowError, ModelError, type OaiMessage, type Settings } from './openai'
-import { OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
+import { OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS, OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
 import { MAX_ROUNDS } from './rounds'
 import { estimateMessages, formatTokens, type TokenUsage } from './usage'
 
@@ -869,6 +869,183 @@ describe('context overflow refit', () => {
     expect(result.transcript.at(-1)?.content).toBe(huge)
     expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
   })
+
+  it('excerpts huge latest tool-call arguments on the overflow retry and leaves the transcript whole', async () => {
+    const args = toolCallArgsBlob()
+    const shortArgs = '{"script":"pwd"}'
+    const earlierArgs = `${'E'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 400)}`
+    const picture = `data:image/png;base64,${'P'.repeat(40)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const earlier: OaiMessage = {
+      role: 'assistant',
+      content: 'old write',
+      tool_calls: [{ id: 'old', type: 'function', function: { name: 'write', arguments: earlierArgs } }],
+    }
+    const latest: OaiMessage = {
+      role: 'assistant',
+      content: 'wrote a.txt',
+      tool_calls: [
+        { id: 'c1', type: 'function', function: { name: 'ax', arguments: args } },
+        { id: 'c2', type: 'function', function: { name: 'ax', arguments: shortArgs } },
+      ],
+    }
+    const edit = { path: 'a.txt', before: '', after: 'kept\n', created: true }
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'keep-early' },
+      earlier,
+      { role: 'tool', tool_call_id: 'old', content: 'wrote old' },
+      latest,
+      { role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: 'wrote a.txt' }, imagePart] },
+      { role: 'tool', tool_call_id: 'c2', content: 'd src' },
+    ]
+    const tools: ToolView[] = [
+      { id: 'old', script: 'write old', output: 'wrote old', status: 'ok' },
+      { id: 'c1', script: 'write a.txt', output: 'wrote a.txt', status: 'ok', edits: [edit] },
+      { id: 'c2', script: 'pwd', output: 'd src', status: 'ok' },
+    ]
+    const workspace = new MemoryWorkspace({ 'a.txt': 'kept\n' })
+    const wide = { ...settings, contextWindow: 1_000_000 }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 0 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings: wide,
+      transcript,
+      tools,
+      mode: 'default',
+      unsavedPaths,
+      signal: new AbortController().signal,
+      io: ioFor(workspace),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.requestsSent).toBe(1)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    expect(await workspace.read('a.txt')).toBe('kept\n')
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(streamFlag(fetchMock.mock.calls[1] ?? [])).toBe(true)
+    expect(callArguments(first, 'c1')).toBe(args)
+    expect(callArguments(first, 'c2')).toBe(shortArgs)
+    expect(callArguments(first, 'old')).toBe(earlierArgs)
+    expect(JSON.stringify(first)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(callArguments(retry, 'c1')).toBe(toolCallArgsExcerpt(args))
+    expect(callArguments(retry, 'c2')).toBe(shortArgs)
+    expect(callArguments(retry, 'old')).toBe(earlierArgs)
+    expect(retry.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.content).toBe('wrote a.txt')
+    const sentTool = retry.find((message) => message.tool_call_id === 'c1')
+    expect(sentTool?.content).toEqual([{ type: 'text', text: 'wrote a.txt' }, imagePart])
+    expect(JSON.stringify(retry)).toContain(picture)
+    expect(JSON.stringify(retry)).not.toContain('ARGSECRET')
+    expect(JSON.stringify(retry)).not.toContain('Earlier attached pictures were omitted')
+    const argsNotice = systemText(retry, 'The latest tool-call arguments were excerpted')
+    expect(argsNotice).toBe('The latest tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.')
+    expect(argsNotice).not.toContain('base64')
+    expect(argsNotice).not.toContain('data:image')
+    expect(argsNotice).not.toContain(args)
+    expect(argsNotice).not.toContain('ARGSECRET')
+    expect(JSON.stringify(retry)).not.toContain('Tool results were truncated')
+    expect(JSON.stringify(retry)).not.toContain('The latest user message was excerpted')
+    expect(notice(retry)).toContain('This is request 1 of 2')
+    expect(notice(retry)).toContain(`Session tokens already used are about ${formatTokens(2500)}`)
+    expect(JSON.stringify(retry)).toContain('Unsaved editor buffers')
+    expect(JSON.stringify(retry)).toContain('src/app.ts')
+    expect(result.transcript).toContain(latest)
+    expect(latest.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(result.tools[1]?.output).toBe('wrote a.txt')
+    expect(result.tools[1]?.edits).toEqual([edit])
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const sentOrdinary = fittedPayload(
+      transcript,
+      'default',
+      wide.contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(estimateMessages(first)).toBe(estimateMessages(sentOrdinary))
+    expect(sentOrdinary.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(JSON.stringify(sentOrdinary)).not.toContain('The latest tool-call arguments were excerpted')
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow: wide.contextWindow,
+      unsavedPaths,
+      maxRequests: settings.maxRequests,
+      maxSessionTokens: settings.maxSessionTokens,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    const ordinary = fittedPayload(
+      [...transcript, { role: 'user', content: '现在' }],
+      'default',
+      wide.contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(preview.estimatedTokens).toBe(estimateMessages(ordinary))
+    expect(ordinary.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(JSON.stringify(ordinary)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(JSON.stringify(preview)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(estimateMessages(retry)).toBeLessThan(estimateMessages(first))
+  })
+
+  it('does not send a third time when the excerpted tool-call arguments still overflow', async () => {
+    const args = toolCallArgsBlob()
+    const latest: OaiMessage = {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ax', arguments: args } }],
+    }
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'go' },
+      latest,
+      { role: 'tool', tool_call_id: 'c1', content: 'wrote a.txt' },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'write a.txt', output: 'wrote a.txt', status: 'ok' }]
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody())
+      .mockResolvedValueOnce(overflowBody())
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({ 'a.txt': 'kept\n' })),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(isContextOverflowError(result.error)).toBe(true)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(callArguments(first, 'c1')).toBe(args)
+    expect(JSON.stringify(first)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(callArguments(retry, 'c1')).toBe(toolCallArgsExcerpt(args))
+    const argsNotice = systemText(retry, 'The latest tool-call arguments were excerpted')
+    expect(argsNotice).toContain('They are incomplete')
+    expect(argsNotice).toContain('Do not treat them as the full arguments')
+    expect(argsNotice).toContain('Re-read the file or re-run the tool')
+    expect(argsNotice).not.toContain('base64')
+    expect(argsNotice).not.toContain(args)
+    expect(result.transcript).toContain(latest)
+    expect(latest.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+  })
 })
 
 function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number }): Response {
@@ -938,9 +1115,21 @@ function fitAt(chars: number, tight = false): OaiMessage[] {
   )
 }
 
-function sentMessages(call: unknown[]): { role: string; content?: unknown; tool_call_id?: string }[] {
+function sentMessages(call: unknown[]): {
+  role: string
+  content?: unknown
+  tool_call_id?: string
+  tool_calls?: { id: string; type: string; function: { name: string; arguments: string } }[]
+}[] {
   const init = call[1] as { body?: string } | undefined
-  const body = JSON.parse(String(init?.body)) as { messages: { role: string; content?: unknown; tool_call_id?: string }[] }
+  const body = JSON.parse(String(init?.body)) as {
+    messages: {
+      role: string
+      content?: unknown
+      tool_call_id?: string
+      tool_calls?: { id: string; type: string; function: { name: string; arguments: string } }[]
+    }[]
+  }
   return body.messages
 }
 
@@ -971,6 +1160,7 @@ function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
     && !stored.includes('Older tool results were truncated')
     && !stored.includes('Tool results were truncated')
     && !stored.includes('The latest user message was excerpted')
+    && !stored.includes('The latest tool-call arguments were excerpted')
 }
 
 function pictureMessage(text: string, url: string): OaiMessage {
@@ -1004,6 +1194,26 @@ function userTextExcerpt(text: string): string {
   const headChars = Math.ceil(keep / 2)
   const tailChars = keep - headChars
   return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function toolCallArgsExcerpt(text: string): string {
+  const keep = OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
+  return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function toolCallArgsBlob(): string {
+  const secret = `data:image/png;base64,${'M'.repeat(200)}ARGSECRET`
+  return `${'H'.repeat(900)}${secret}${'T'.repeat(900)}`
+}
+
+function callArguments(messages: { tool_calls?: { id: string; function: { arguments: string } }[] }[], id: string): string | undefined {
+  for (const message of messages) {
+    const call = message.tool_calls?.find((item) => item.id === id)
+    if (call) return call.function.arguments
+  }
+  return undefined
 }
 
 function toolContent(messages: { role: string; content?: unknown; tool_call_id?: string }[], id: string): unknown {
