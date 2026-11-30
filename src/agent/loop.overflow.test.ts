@@ -870,7 +870,7 @@ describe('context overflow refit', () => {
     expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
   })
 
-  it('excerpts huge latest tool-call arguments on the overflow retry and leaves the transcript whole', async () => {
+  it('excerpts huge earlier and latest tool-call arguments on the overflow retry and leaves the transcript whole', async () => {
     const args = toolCallArgsBlob()
     const shortArgs = '{"script":"pwd"}'
     const earlierArgs = `${'E'.repeat(OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS + 400)}`
@@ -933,20 +933,30 @@ describe('context overflow refit', () => {
     expect(callArguments(first, 'c2')).toBe(shortArgs)
     expect(callArguments(first, 'old')).toBe(earlierArgs)
     expect(JSON.stringify(first)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(first)).not.toContain('Earlier tool-call arguments were excerpted')
+    expect(JSON.stringify(first)).not.toContain('Tool-call arguments were excerpted')
     expect(callArguments(retry, 'c1')).toBe(toolCallArgsExcerpt(args))
     expect(callArguments(retry, 'c2')).toBe(shortArgs)
-    expect(callArguments(retry, 'old')).toBe(earlierArgs)
+    expect(callArguments(retry, 'old')).toBe(toolCallArgsExcerpt(earlierArgs))
+    expect(retry.find((message) => message.tool_calls?.some((call) => call.id === 'old'))?.content).toBe('old write')
+    expect(retry.find((message) => message.tool_calls?.some((call) => call.id === 'old'))?.tool_calls?.[0]).toMatchObject({ id: 'old', type: 'function', function: { name: 'write' } })
     expect(retry.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.content).toBe('wrote a.txt')
     const sentTool = retry.find((message) => message.tool_call_id === 'c1')
     expect(sentTool?.content).toEqual([{ type: 'text', text: 'wrote a.txt' }, imagePart])
     expect(JSON.stringify(retry)).toContain(picture)
     expect(JSON.stringify(retry)).not.toContain('ARGSECRET')
     expect(JSON.stringify(retry)).not.toContain('Earlier attached pictures were omitted')
-    const argsNotice = systemText(retry, 'The latest tool-call arguments were excerpted')
-    expect(argsNotice).toBe('The latest tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.')
+    const argsNotice = systemText(retry, 'Tool-call arguments were excerpted')
+    expect(argsNotice).toBe('Tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.')
+    expect(argsNotice).not.toMatch(/\blatest\b/)
+    expect(argsNotice).not.toMatch(/\bearlier\b/i)
+    expect(retry.filter((message) => message.role === 'system' && String(message.content).includes('arguments were excerpted'))).toHaveLength(1)
+    expect(JSON.stringify(retry)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(retry)).not.toContain('Earlier tool-call arguments were excerpted')
     expect(argsNotice).not.toContain('base64')
     expect(argsNotice).not.toContain('data:image')
     expect(argsNotice).not.toContain(args)
+    expect(argsNotice).not.toContain(earlierArgs)
     expect(argsNotice).not.toContain('ARGSECRET')
     expect(JSON.stringify(retry)).not.toContain('Tool results were truncated')
     expect(JSON.stringify(retry)).not.toContain('The latest user message was excerpted')
@@ -955,7 +965,9 @@ describe('context overflow refit', () => {
     expect(JSON.stringify(retry)).toContain('Unsaved editor buffers')
     expect(JSON.stringify(retry)).toContain('src/app.ts')
     expect(result.transcript).toContain(latest)
+    expect(result.transcript).toContain(earlier)
     expect(latest.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(earlier.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
     expect(result.tools[1]?.output).toBe('wrote a.txt')
     expect(result.tools[1]?.edits).toEqual([edit])
     expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
@@ -970,7 +982,10 @@ describe('context overflow refit', () => {
     )
     expect(estimateMessages(first)).toBe(estimateMessages(sentOrdinary))
     expect(sentOrdinary.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(sentOrdinary.find((message) => message.tool_calls?.some((call) => call.id === 'old'))?.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
     expect(JSON.stringify(sentOrdinary)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(sentOrdinary)).not.toContain('Earlier tool-call arguments were excerpted')
+    expect(JSON.stringify(sentOrdinary)).not.toContain('Tool-call arguments were excerpted')
     const preview = buildRequestPreview({
       transcript,
       user: '现在',
@@ -993,9 +1008,14 @@ describe('context overflow refit', () => {
     )
     expect(preview.estimatedTokens).toBe(estimateMessages(ordinary))
     expect(ordinary.find((message) => message.tool_calls?.some((call) => call.id === 'c1'))?.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(ordinary.find((message) => message.tool_calls?.some((call) => call.id === 'old'))?.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
     expect(JSON.stringify(ordinary)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(ordinary)).not.toContain('Earlier tool-call arguments were excerpted')
+    expect(JSON.stringify(ordinary)).not.toContain('Tool-call arguments were excerpted')
     expect(JSON.stringify(preview)).not.toContain('base64')
     expect(JSON.stringify(preview)).not.toContain('The latest tool-call arguments were excerpted')
+    expect(JSON.stringify(preview)).not.toContain('Earlier tool-call arguments were excerpted')
+    expect(JSON.stringify(preview)).not.toContain('Tool-call arguments were excerpted')
     expect(estimateMessages(retry)).toBeLessThan(estimateMessages(first))
   })
 
@@ -1161,6 +1181,8 @@ function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
     && !stored.includes('Tool results were truncated')
     && !stored.includes('The latest user message was excerpted')
     && !stored.includes('The latest tool-call arguments were excerpted')
+    && !stored.includes('Earlier tool-call arguments were excerpted')
+    && !stored.includes('Tool-call arguments were excerpted')
 }
 
 function pictureMessage(text: string, url: string): OaiMessage {

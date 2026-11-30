@@ -188,8 +188,9 @@ export async function resumeTurn(options: {
             options.onUpdate({ content, tools: tools.slice(), settled: { usage: error.usage, seconds } })
           }
           // Tighter budget, shorter tool results, earlier pictures unpinned, a
-          // too-long latest user message excerpted, and oversized latest tool-call
-          // arguments excerpted. The transcript keeps the full arguments.
+          // too-long latest user message excerpted, and oversized tool-call
+          // arguments excerpted in the latest group and in earlier groups.
+          // The transcript keeps the full arguments.
           const tighter = payloadFor(overflowPayloadFit(options.settings.contextWindow))
           const nextPromptTokens = estimateMessages(tighter)
           // Same request slot as the rejected send. Incrementing here would
