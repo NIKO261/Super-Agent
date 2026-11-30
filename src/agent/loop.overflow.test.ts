@@ -219,6 +219,29 @@ describe('context overflow refit', () => {
     expect(JSON.stringify(result.transcript)).not.toContain('Older tool results were truncated')
   })
 
+  it('settles a failed tighter retry separately from the overflow rejection', async () => {
+    const settled: TokenUsage[] = []
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 1 }))
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 900, completion_tokens: 0 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await runTurn({
+      settings,
+      transcript: prior(charsThatSplit()),
+      user: '现在',
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(isContextOverflowError(result.error)).toBe(true)
+    expect(settled.map((usage) => [usage.promptTokens, usage.completionTokens])).toEqual([[2500, 1], [900, 0]])
+  })
+
   it('keeps a file written earlier in the turn when a later 413 is refit once', async () => {
     const workspace = new MemoryWorkspace({})
     const fetchMock = vi.fn()

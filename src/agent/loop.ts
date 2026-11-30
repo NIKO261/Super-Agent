@@ -1,7 +1,7 @@
 import { runAx, type AxIo, type AxRun, type EditRecord } from '../ax/run'
 import type { VerificationState } from '../model/verification'
 import { BUDGET_STOP_SUFFIX, budgetStopMessage, checkBudget, overflowBudgetStopMessage } from './budget'
-import { chat, isContextOverflowError, type AssistantDraft, type OaiMessage, type OaiToolCall, type Settings } from './openai'
+import { chat, isContextOverflowError, reportedSpentUsage, type AssistantDraft, type OaiMessage, type OaiToolCall, type Settings } from './openai'
 import { fittedPayload, overflowPayloadFit, pendingTranscript, type PayloadFit } from './preview'
 import { wantsFrontend, type PromptMode } from './prompt'
 import { MAX_ROUNDS } from './rounds'
@@ -211,6 +211,14 @@ export async function resumeTurn(options: {
         }
       } catch (error) {
         requestsSent += 1
+        // Retries inside this chat() are already summed onto the error.
+        // An overflow that is about to be refit settled above and is not this error,
+        // so a tighter retry is recorded on its own when it fails or returns.
+        const spent = reportedSpentUsage(error)
+        if (spent) {
+          sessionTokens += spent.usage.promptTokens + spent.usage.completionTokens
+          options.onUpdate({ content, tools: tools.slice(), settled: spent })
+        }
         throw error
       }
       requestsSent += 1

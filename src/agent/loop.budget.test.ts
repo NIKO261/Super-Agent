@@ -1,15 +1,19 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ioFor, sse, streamResponse, textChunks, toolCallChunks } from '../test/helpers'
 import { MemoryWorkspace } from '../workspace/memory'
 import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause } from './loop'
-import type { Settings } from './openai'
+import { ModelError, retryPolicy, type Settings } from './openai'
 import { buildRequestPreview } from './preview'
-import { estimateMessages, formatTokens } from './usage'
+import { estimateMessages, formatTokens, type TokenUsage } from './usage'
 
 const settings: Settings = { baseUrl: 'http://model.test/v1', model: 'test', apiKey: '' }
 
+beforeEach(() => {
+  retryPolicy.baseMs = 1
+})
 afterEach(() => {
   vi.unstubAllGlobals()
+  retryPolicy.baseMs = 700
 })
 
 describe('budget gate in the agent loop', () => {
@@ -204,6 +208,186 @@ describe('budget gate in the agent loop', () => {
     const sent = sentMessages(fetchMock.mock.calls[0] ?? [])
     expect(estimateMessages(sent)).toBe(preview.estimatedTokens)
     expect(noticeOf(fetchMock.mock.calls[0] ?? [])).toContain(`This prompt is about ${formatTokens(preview.estimatedTokens)} (estimate, including this notice).`)
+  })
+
+  it('settles provider usage on a final non-overflow failure, and a later resume uses that total', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'quota' },
+      usage: { prompt_tokens: 400, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 3 } },
+    }), { status: 402, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const settled: { usage: TokenUsage; seconds: number }[] = []
+    const failed = await runTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: 80_000 },
+      transcript: [],
+      user: 'go',
+      sessionTokens: 0,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(failed.requestsSent).toBe(1)
+    expect(failed.error).toBeInstanceOf(ModelError)
+    expect((failed.error as ModelError).status).toBe(402)
+    expect(failed.stopped).toBeUndefined()
+    expect(failed.transcript.at(-1)).toMatchObject({ role: 'user', content: 'go' })
+    expect(settled).toHaveLength(1)
+    expect(settled[0]?.usage).toEqual({ promptTokens: 400, completionTokens: 20, cachedTokens: 3, cacheKnown: true, estimated: false })
+    expect(settled[0]?.seconds).toBeGreaterThan(0)
+
+    const spent = 420
+    const blocked = await resumeTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: spent },
+      transcript: failed.transcript,
+      mode: 'default',
+      requestsSent: failed.requestsSent,
+      sessionTokens: spent,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(blocked.stopped).toBe('budget')
+    expect(blocked.error).toBeUndefined()
+    expect(blocked.requestsSent).toBe(1)
+    expect(blocked.content).toContain(`本会话估计 token 已到上限 ${formatTokens(spent)}`)
+    expect(blocked.content).toContain('暂停')
+    expect(blocked.content).toContain('继续')
+
+    fetchMock.mockResolvedValueOnce(streamResponse(textChunks('好')))
+    const resumed = await resumeTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: 80_000 },
+      transcript: failed.transcript,
+      mode: 'default',
+      requestsSent: failed.requestsSent,
+      sessionTokens: spent,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(resumed.content).toBe('好')
+    expect(resumed.stopped).toBeUndefined()
+    expect(resumed.requestsSent).toBe(2)
+    const notice = noticeOf(fetchMock.mock.calls[1] ?? [])
+    expect(notice).toContain('This is request 2 of 4')
+    expect(notice).toContain(`Session tokens already used are about ${formatTokens(spent)}`)
+  })
+
+  it('settles the summed usage when a 429 is retried into a success', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: { message: 'rate limit' },
+        usage: { prompt_tokens: 40, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 5 } },
+      }), { status: 429, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(streamResponse([
+        sse({
+          choices: [{ delta: { content: '好' } }],
+          usage: { prompt_tokens: 30, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 2 } },
+        }),
+        'data: [DONE]\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const settled: TokenUsage[] = []
+    const result = await runTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: 80_000 },
+      transcript: [],
+      user: 'go',
+      sessionTokens: 0,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.content).toBe('好')
+    expect(result.error).toBeUndefined()
+    expect(settled).toEqual([{
+      promptTokens: 70,
+      completionTokens: 5,
+      cachedTokens: 7,
+      cacheKnown: true,
+      estimated: false,
+    }])
+    expect(noticeOf(fetchMock.mock.calls[0] ?? [])).toContain('This is request 1 of 4')
+    expect(noticeOf(fetchMock.mock.calls[1] ?? [])).toContain('This is request 1 of 4')
+  })
+
+  it('settles a billed attempt when the retry is aborted, and keeps earlier edits', async () => {
+    const workspace = new MemoryWorkspace({})
+    const controller = new AbortController()
+    const script = 'write a.txt\nhi\n.'
+    let calls = 0
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) {
+        return streamResponse([
+          sse({
+            choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'ax', arguments: JSON.stringify({ script }) } }] } }],
+            usage: { prompt_tokens: 15, completion_tokens: 3 },
+          }),
+          'data: [DONE]\n\n',
+        ])
+      }
+      if (calls === 2) {
+        return new Response(JSON.stringify({
+          error: { message: 'rate limit' },
+          usage: { prompt_tokens: 9, completion_tokens: 1 },
+        }), { status: 429, headers: { 'Content-Type': 'application/json' } })
+      }
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const settled: TokenUsage[] = []
+    const result = await runTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: 80_000 },
+      transcript: [],
+      user: 'go',
+      sessionTokens: 0,
+      signal: controller.signal,
+      io: ioFor(workspace),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(result.stopped).toBe('aborted')
+    expect(result.error).toBeUndefined()
+    expect(result.requestsSent).toBe(2)
+    expect(result.content).toBe('')
+    expect(result.edits.map((edit) => edit.path)).toEqual(['a.txt'])
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    expect(settled.map((usage) => usage.promptTokens)).toEqual([15, 9])
+    expect(result.transcript.filter((message) => message.role === 'assistant')).toHaveLength(1)
+    expect(result.transcript.at(-1)?.role).toBe('tool')
+  })
+
+  it('does not settle a final failure that reported no usage', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => new Response('down', { status: 500 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const settled: TokenUsage[] = []
+    const result = await runTurn({
+      settings: { ...settings, maxRequests: 4, maxSessionTokens: 80_000 },
+      transcript: [],
+      user: 'go',
+      sessionTokens: 300,
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: (update) => {
+        if (update.settled) settled.push(update.settled.usage)
+      },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(retryPolicy.retries + 1)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(settled).toEqual([])
+    expect(result.transcript.at(-1)).toMatchObject({ role: 'user', content: 'go' })
   })
 })
 
