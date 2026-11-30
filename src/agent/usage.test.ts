@@ -128,6 +128,36 @@ describe('usage', () => {
     expect(roomy).toContain(latest)
   })
 
+  it('keeps a huge latest tool-call arguments string whole', () => {
+    const args = 'A'.repeat(20_000)
+    const earlierArgs = 'B'.repeat(8_000)
+    const earlier = {
+      role: 'assistant' as const,
+      content: null,
+      tool_calls: [{ id: 'old', type: 'function' as const, function: { name: 'write', arguments: earlierArgs } }],
+    }
+    const earlierTool = { role: 'tool' as const, tool_call_id: 'old', content: 'old' }
+    const latest = {
+      role: 'assistant' as const,
+      content: 'wrote it',
+      tool_calls: [{ id: 'new', type: 'function' as const, function: { name: 'ax', arguments: args } }],
+    }
+    const latestTool = { role: 'tool' as const, tool_call_id: 'new', content: 'ok' }
+    const messages = [{ role: 'system' as const, content: 'sys' }, earlier, earlierTool, latest, latestTool]
+    const fitted = fitMessages(messages, 16)
+    expect(fitted.at(-2)).toBe(latest)
+    expect(fitted.at(-1)).toBe(latestTool)
+    expect(fitted.at(-2)?.tool_calls?.[0]?.function.arguments).toBe(args)
+    expect(fitted.at(-2)?.tool_calls?.[0]?.id).toBe('new')
+    expect(fitted.at(-2)?.tool_calls?.[0]?.function.name).toBe('ax')
+    expect(fitted.some((message) => message.tool_calls?.[0]?.function.arguments === earlierArgs)).toBe(false)
+    const wide = fitMessages(messages, promptBudget(1_000_000))
+    expect(wide).toContain(earlier)
+    expect(wide).toContain(latest)
+    expect(wide.find((message) => message.tool_calls?.[0]?.id === 'old')?.tool_calls?.[0]?.function.arguments).toBe(earlierArgs)
+    expect(wide.find((message) => message.tool_calls?.[0]?.id === 'new')?.tool_calls?.[0]?.function.arguments).toBe(args)
+  })
+
   it('keeps a huge latest user message whole', () => {
     const huge = 'L'.repeat(20_000)
     const earlier = { role: 'user' as const, content: 'old '.repeat(400) }
