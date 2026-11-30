@@ -1739,6 +1739,72 @@ describe('request preview', () => {
     expect(Array.isArray(sent?.content) ? sent.content[1] : null).toBe(imagePart)
     expect(payload[1]).toMatchObject({ role: 'system', content: LATEST_TRUNCATION_NOTICE })
     expect(JSON.stringify(payload)).toContain(picture)
+    expect(JSON.stringify(payload)).not.toContain('Earlier attached pictures were omitted')
+  })
+
+  it('drops an earlier image on the overflow fit and keeps the latest pictures', () => {
+    const earlierPicture = `data:image/png;base64,${'A'.repeat(80)}`
+    const latestPicture = `data:image/png;base64,${'B'.repeat(80)}`
+    const earlier = pictureMessage('旧图', earlierPicture)
+    const latest = pictureMessage('新图', latestPicture)
+    const middle: OaiMessage = { role: 'user', content: '中'.repeat(30_000) }
+    const call = toolCall('new', 'pwd')
+    const tool = toolResult('new', 'd src')
+    const transcript: OaiMessage[] = [earlier, middle, latest, call, tool]
+    const snapshot = structuredClone(transcript)
+    const contextWindow = 32_768
+
+    const ordinary = fittedPayload(transcript, 'default', contextWindow)
+    expect(ordinary).toContain(earlier)
+    expect(ordinary).toContain(latest)
+    expect(ordinary).toContain(tool)
+    expect(JSON.stringify(ordinary)).not.toContain('Earlier attached pictures were omitted')
+    expect(estimateMessages(ordinary)).toBeLessThanOrEqual(promptBudget(contextWindow))
+
+    const preview = buildRequestPreview({
+      transcript: [earlier, middle, latest, call, tool],
+      user: '现在',
+      model: 'deepseek/deepseek-v4.1-flash',
+      contextWindow,
+    })
+    expect(preview.kept.filter((line) => line.label.includes('图片')).length).toBeGreaterThanOrEqual(2)
+    expect(JSON.stringify(preview)).not.toContain('Earlier attached pictures were omitted')
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(JSON.stringify(preview)).not.toContain(earlierPicture)
+
+    const payload = overflowFitted(transcript, contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(payload).not.toContain(earlier)
+    expect(JSON.stringify(payload)).not.toContain(earlierPicture)
+    expect(payload).toContain(latest)
+    expect(payload).toContain(tool)
+    expect(latest.content).toEqual([
+      { type: 'text', text: '新图' },
+      { type: 'image_url', image_url: { url: latestPicture } },
+    ])
+    const pictureNotice = payload.find((message) => message.role === 'system' && String(message.content).startsWith('Earlier attached pictures were omitted'))
+    expect(pictureNotice?.content).toBe('Earlier attached pictures were omitted to fit the context window: 1 picture. You do not have those pictures. Do not assume you can still see them.')
+    expect(String(pictureNotice?.content)).not.toContain('base64')
+    expect(String(pictureNotice?.content)).not.toContain('data:image')
+    expect(String(pictureNotice?.content)).not.toContain(earlierPicture)
+    expect(String(pictureNotice?.content)).not.toContain(latestPicture)
+    expect(messageLabel(pictureNotice ?? { role: 'system', content: '' })).toBe('图片说明')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(contextWindow))
+    expect(JSON.stringify(transcript)).toContain(earlierPicture)
+    expect(JSON.stringify(transcript)).toContain(latestPicture)
+    expect(JSON.stringify(transcript)).not.toContain('Earlier attached pictures were omitted')
+
+    const fitting = overflowFitted([earlier, latest], 1_000_000)
+    expect(fitting).toContain(earlier)
+    expect(fitting).toContain(latest)
+    expect(JSON.stringify(fitting)).not.toContain('Earlier attached pictures were omitted')
+
+    const textOnly = overflowFitted(
+      [{ role: 'user', content: '旧'.repeat(30_000) }, { role: 'user', content: '现在' }],
+      contextWindow,
+    )
+    expect(JSON.stringify(textOnly)).not.toContain('Earlier attached pictures were omitted')
+    expect(textOnly.at(-1)?.content).toBe('现在')
   })
 
   it('shortens older and latest tool results to the overflow cap when the tighter fit would drop turns', () => {
@@ -2525,6 +2591,16 @@ function logWhoseFailureExcerptIsNotShorter(): string {
     if (failed != null && failed.length >= text.length) return text
   }
   throw new Error('expected a failure excerpt that is not shorter than the log')
+}
+
+function pictureMessage(text: string, url: string): OaiMessage {
+  return {
+    role: 'user',
+    content: [
+      { type: 'text', text },
+      { type: 'image_url', image_url: { url } },
+    ],
+  }
 }
 
 function toolCall(id: string, script: string): OaiMessage {

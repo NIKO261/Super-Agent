@@ -122,20 +122,36 @@ export function estimateMessages(messages: CountedMessage[]): number {
   return total
 }
 
-export function fitMessages<T extends CountedMessage>(messages: T[], budget: number): T[] {
+/** Options for one `fitMessages` pass. Ordinary fits omit this. */
+export type FitMessagesOptions = {
+  /**
+   * Leave image groups from before the latest user turn unpinned, so a tight
+   * budget can drop them the same way it drops older text. The latest user
+   * turn's pictures stay pinned, and the newest group is still always kept.
+   * Set only for the context-overflow retry.
+   */
+  unpinHistoricalImages?: boolean
+}
+
+export function fitMessages<T extends CountedMessage>(messages: T[], budget: number, options?: FitMessagesOptions): T[] {
   const limit = Math.max(1, budget)
   const system = messages.filter((message) => message.role === 'system')
   const groups = groupMessages(messages.filter((message) => message.role !== 'system'))
   const kept: Array<T[] | undefined> = new Array(groups.length)
   let used = estimateMessages(system)
+  const unpinHistoricalImages = options?.unpinHistoricalImages === true
+  const pinnedUser = unpinHistoricalImages ? latestUserGroupIndex(groups) : -1
   for (let index = 0; index < groups.length; index += 1) {
     const group = groups[index]
     if (!group?.some((message) => imageParts(message.content) > 0)) continue
+    if (unpinHistoricalImages && index !== pinnedUser) continue
     kept[index] = group
     used += estimateMessages(group)
   }
   // The newest group stays even when it is over budget. Image groups stay too, so a later
   // tool round cannot drop the picture just because its base64 looks expensive.
+  // The overflow retry leaves earlier image groups unpinned. The latest user turn's
+  // pictures stay pinned, and this newest-group rule still keeps that group's images.
   let held = false
   for (let index = groups.length - 1; index >= 0; index -= 1) {
     if (kept[index]) {
@@ -247,6 +263,13 @@ function messageText(content: CountedMessage['content']): string {
 function imageParts(content: CountedMessage['content']): number {
   if (!Array.isArray(content)) return 0
   return content.filter((part) => part.type === 'image_url' && part.image_url.url).length
+}
+
+function latestUserGroupIndex<T extends CountedMessage>(groups: readonly (readonly T[])[]): number {
+  for (let index = groups.length - 1; index >= 0; index -= 1) {
+    if (groups[index]?.some((message) => message.role === 'user')) return index
+  }
+  return -1
 }
 
 function groupMessages<T extends CountedMessage>(messages: T[]): T[][] {

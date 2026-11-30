@@ -51,6 +51,8 @@ export const OMISSION_TASK_CHARS = 80
  */
 export const OMISSION_DIGEST_ITEMS = 12
 
+const IMAGE_OMISSION_PREFIX = 'Earlier attached pictures were omitted to fit the context window'
+
 const TRUNCATION_PREFIX = 'Older tool results were truncated to fit the context window'
 
 /**
@@ -156,7 +158,11 @@ export function pendingTranscript(
  * is over its keep cap, with that same excerpt, and only for the request.
  * When turns are still dropped, a system notice says how many, and names a
  * short digest of those omitted turns (clipped user tasks and workspace paths).
- * The digest is rebuilt for this request only. When a tool result was shortened,
+ * The digest is rebuilt for this request only. The overflow retry may also drop
+ * pictures from before the latest user turn. When that fit actually omits one,
+ * a separate system notice says those earlier pictures were left out and that
+ * the model should not assume it can still see them. That notice is rebuilt
+ * for the request and does not include image bytes. When a tool result was shortened,
  * a system notice says those results are incomplete. An ordinary fit only
  * shortens older results and says so. The overflow retry does not say "older"
  * once a latest result was shortened too. When this session has last-test or
@@ -202,21 +208,34 @@ export type PayloadFit = {
    * preview leave the results a mid-turn resume just produced whole.
    */
   shrinkLatestToolResults?: boolean
+  /**
+   * Do not pin image groups from before the latest user turn. A tight budget
+   * may drop them the same way it drops older text. The latest user turn's
+   * pictures stay, and the newest group is still always kept. Set only by the
+   * context-overflow retry. Ordinary fits and the compose preview leave every
+   * image group pinned.
+   */
+  unpinHistoricalImages?: boolean
 }
 
 /**
  * Fit for the single retry after the model rejects a send as over its context
  * window. The reserve is about 45% of the window, and tool results use a
  * smaller keep cap. A latest tool result longer than that cap is shortened
- * with the same excerpt as an older one. Notices are rebuilt for this tighter
- * request. When a latest result was shortened, the truncation notice does not
- * say that only older results were cut.
+ * with the same excerpt as an older one. Image groups from before the latest
+ * user turn are not pinned, so this tighter budget can drop those pictures.
+ * The latest user turn's pictures stay, and the newest group is still always
+ * kept. Notices are rebuilt for this tighter request. When a latest result was
+ * shortened, the truncation notice does not say that only older results were
+ * cut. When an earlier picture was actually omitted, a picture notice says so
+ * and does not include the image.
  */
 export function overflowPayloadFit(contextWindow?: number): PayloadFit {
   return {
     budget: overflowPromptBudget(contextWindow ?? 32_768),
     toolKeepChars: OVERFLOW_TOOL_RESULT_KEEP_CHARS,
     shrinkLatestToolResults: true,
+    unpinHistoricalImages: true,
   }
 }
 
@@ -241,7 +260,8 @@ function fitForRequest(
   const rounds = roundNoticeMessage(toolRound)
   const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
-  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest)
+  const unpinHistoricalImages = fit?.unpinHistoricalImages === true
+  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest, unpinHistoricalImages)
 
   let fitted = tighten(0)
   if (!limits) return fitted
@@ -283,39 +303,69 @@ function fitHistory(
   reservedNotices: number,
   keepChars: number,
   shrinkLatest: boolean,
+  unpinHistoricalImages: boolean,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
-  const room = Math.max(1, budget - reservedNotices)
-  const fitted = fitMessages(full, room)
-  const dropped = droppedCounts(full, fitted)
-  const dropping = dropped.messages > 0 || dropped.turns > 0
-  // Ordinary fits shrink older results only after a drop. The overflow retry
-  // also shrinks a latest result that is over the keep cap, even when the
-  // newest group was kept whole and nothing else was dropped.
-  if (!dropping && !shrinkLatest) {
-    return { messages: seal(fitted), shortenedToolResults: 0 }
+  const assemble = (imageNoticeCost: number) => {
+    const noticeReserve = reservedNotices + imageNoticeCost
+    const room = Math.max(1, budget - noticeReserve)
+    const fitted = fitMessages(full, room, { unpinHistoricalImages })
+    const dropped = droppedCounts(full, fitted)
+    const dropping = dropped.messages > 0 || dropped.turns > 0
+    // Ordinary fits shrink older results only after a drop. The overflow retry
+    // also shrinks a latest result that is over the keep cap, even when the
+    // newest group was kept whole and nothing else was dropped.
+    if (!dropping && !shrinkLatest) {
+      return { history: fitted, shortenedToolResults: 0 }
+    }
+
+    let scope: 'older' | 'latest' | 'all' = 'older'
+    if (shrinkLatest) scope = dropping ? 'all' : 'latest'
+    const shrunk = shrinkOlderToolResults(full, keepChars, scope)
+    if (shrunk.shortened === 0) {
+      if (!dropping) return { history: fitted, shortenedToolResults: 0 }
+      const history = withOmissionNotice(full, fitted, budget, noticeReserve, unpinHistoricalImages)
+      return { history, shortenedToolResults: 0 }
+    }
+
+    const truncation = truncationNotice(shrunk.shortenedLatest > 0)
+    const reserved = noticeReserve + estimateMessages([truncation])
+    const shrunkFitted = fitMessages(shrunk.messages, Math.max(1, budget - reserved), { unpinHistoricalImages })
+    const shrunkDropped = droppedCounts(shrunk.messages, shrunkFitted)
+    const history = shrunkDropped.messages <= 0 && shrunkDropped.turns <= 0
+      ? shrunkFitted
+      : withOmissionNotice(shrunk.messages, shrunkFitted, budget, reserved, unpinHistoricalImages)
+    return {
+      history: placeAfterLeadingSystems(history, truncation),
+      shortenedToolResults: shrunk.shortened,
+    }
+  }
+  const finish = (history: OaiMessage[], shortenedToolResults: number) => ({
+    messages: seal(history),
+    shortenedToolResults,
+  })
+  if (!unpinHistoricalImages) {
+    const built = assemble(0)
+    return finish(built.history, built.shortenedToolResults)
   }
 
-  let scope: 'older' | 'latest' | 'all' = 'older'
-  if (shrinkLatest) scope = dropping ? 'all' : 'latest'
-  const shrunk = shrinkOlderToolResults(full, keepChars, scope)
-  if (shrunk.shortened === 0) {
-    if (!dropping) return { messages: seal(fitted), shortenedToolResults: 0 }
-    const history = withOmissionNotice(full, fitted, budget, reservedNotices)
-    return { messages: seal(history), shortenedToolResults: 0 }
+  // The picture notice is added only after a fit actually drops an earlier
+  // picture. Reserve its cost and fit again so the notice stays inside the
+  // same budget. A fit that drops none does not get the notice.
+  let reserved = 0
+  let built = assemble(0)
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const count = omittedPictureCount(full, built.history)
+    if (count <= 0) return finish(built.history, built.shortenedToolResults)
+    const notice = imageOmissionNotice(count)
+    const cost = estimateMessages([notice])
+    if (cost === reserved) return finish(placeAfterLeadingSystems(built.history, notice), built.shortenedToolResults)
+    reserved = cost
+    built = assemble(reserved)
   }
-
-  const truncation = truncationNotice(shrunk.shortenedLatest > 0)
-  const reserved = reservedNotices + estimateMessages([truncation])
-  const shrunkFitted = fitMessages(shrunk.messages, Math.max(1, budget - reserved))
-  const shrunkDropped = droppedCounts(shrunk.messages, shrunkFitted)
-  const history = shrunkDropped.messages <= 0 && shrunkDropped.turns <= 0
-    ? shrunkFitted
-    : withOmissionNotice(shrunk.messages, shrunkFitted, budget, reserved)
-  return {
-    messages: seal(placeAfterLeadingSystems(history, truncation)),
-    shortenedToolResults: shrunk.shortened,
-  }
+  const count = omittedPictureCount(full, built.history)
+  if (count <= 0) return finish(built.history, built.shortenedToolResults)
+  return finish(placeAfterLeadingSystems(built.history, imageOmissionNotice(count)), built.shortenedToolResults)
 }
 
 export function roleLabel(role: string): string {
@@ -326,6 +376,7 @@ export function messageLabel(message: OaiMessage): string {
   if (message.role === 'system') {
     const text = textOf(message.content)
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
+    if (text.startsWith(IMAGE_OMISSION_PREFIX)) return '图片说明'
     if (text.startsWith(TRUNCATION_PREFIX) || text.startsWith(TRUNCATION_WITH_LATEST_PREFIX)) return '工具节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     if (text.startsWith(UNSAVED_NOTICE_PREFIX)) return '未保存'
@@ -424,11 +475,19 @@ export function previewSummary(preview: RequestPreview): string {
  * The digest is part of that notice, so its cost is reserved the same way.
  * If the first fit left too little slack, fit again with that cost reserved.
  * A longer digest can name more dropped turns, so the notice is rebuilt from
- * the fit that is about to be sent. The newest turn and image groups still
- * stay; only older turns can leave. Counts are taken from the fit that is
- * actually sent, so a later pass can name a few more dropped turns.
+ * the fit that is about to be sent. The newest turn stays. Ordinary fits keep
+ * image groups too. The overflow fit can drop earlier image groups when
+ * `unpinHistoricalImages` is set; the latest user turn's pictures stay.
+ * Counts are taken from the fit that is actually sent, so a later pass can
+ * name a few more dropped turns.
  */
-function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: number, reserved = 0): OaiMessage[] {
+function withOmissionNotice(
+  full: OaiMessage[],
+  first: OaiMessage[],
+  budget: number,
+  reserved = 0,
+  unpinHistoricalImages = false,
+): OaiMessage[] {
   let fitted = first
   let room = Math.max(1, budget - reserved)
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -440,7 +499,7 @@ function withOmissionNotice(full: OaiMessage[], first: OaiMessage[], budget: num
     const next = Math.max(1, budget - cost)
     if (next >= room) return placeNotice(fitted, notice)
     room = next
-    fitted = fitMessages(full, next)
+    fitted = fitMessages(full, next, { unpinHistoricalImages })
   }
   const dropped = droppedCounts(full, fitted)
   if (dropped.messages <= 0 && dropped.turns <= 0) return fitted
@@ -915,6 +974,23 @@ function shrinkToolText(text: string, keepChars: number): string {
   const headChars = Math.ceil(keep / 2)
   const tailChars = keep - headChars
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
+}
+
+function imageOmissionNotice(count: number): OaiMessage {
+  return {
+    role: 'system',
+    content: `${IMAGE_OMISSION_PREFIX}: ${counted(count, 'picture')}. You do not have those pictures. Do not assume you can still see them.`,
+  }
+}
+
+function omittedPictureCount(before: readonly OaiMessage[], after: readonly OaiMessage[]): number {
+  return Math.max(0, pictureCount(before) - pictureCount(after))
+}
+
+function pictureCount(messages: readonly OaiMessage[]): number {
+  let count = 0
+  for (const message of messages) count += imageCount(message.content)
+  return count
 }
 
 function truncationNotice(includeLatest: boolean): OaiMessage {

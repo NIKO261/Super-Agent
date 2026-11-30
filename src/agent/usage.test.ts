@@ -93,4 +93,48 @@ describe('usage', () => {
     expect(narrow.some((message) => message.content === image.content)).toBe(true)
     expect(narrow.at(-1)?.content).toBe('继续')
   })
+
+  it('drops an earlier image on an unpinned fit and keeps the latest user pictures', () => {
+    const earlierPicture = `data:image/png;base64,${'a'.repeat(80)}`
+    const latestPicture = `data:image/png;base64,${'b'.repeat(80)}`
+    const earlier = picture('旧图', earlierPicture)
+    const latest = picture('新图', latestPicture)
+    const middle = { role: 'user' as const, content: '中'.repeat(4_000) }
+    const call = {
+      role: 'assistant' as const,
+      content: null,
+      tool_calls: [{ id: 'c', type: 'function' as const, function: { name: 'ax', arguments: '{"script":"pwd"}' } }],
+    }
+    const tool = { role: 'tool' as const, tool_call_id: 'c', content: 'd src' }
+    const messages = [{ role: 'system' as const, content: 'sys' }, earlier, middle, latest, call, tool]
+    const budget = estimateMessages([{ role: 'system', content: 'sys' }, latest]) + 8
+
+    const ordinary = fitMessages(messages, budget)
+    expect(ordinary).toContain(earlier)
+    expect(ordinary).toContain(latest)
+    expect(ordinary).toContain(tool)
+    expect(ordinary.some((message) => message.content === middle.content)).toBe(false)
+
+    const unpinned = fitMessages(messages, budget, { unpinHistoricalImages: true })
+    expect(unpinned).not.toContain(earlier)
+    expect(unpinned.some((message) => JSON.stringify(message.content).includes(earlierPicture))).toBe(false)
+    expect(unpinned).toContain(latest)
+    expect(unpinned).toContain(tool)
+    expect(unpinned.at(-1)).toBe(tool)
+    expect(JSON.stringify(messages)).toContain(earlierPicture)
+
+    const roomy = fitMessages(messages, 100_000, { unpinHistoricalImages: true })
+    expect(roomy).toContain(earlier)
+    expect(roomy).toContain(latest)
+  })
 })
+
+function picture(text: string, url: string): OaiMessage {
+  return {
+    role: 'user',
+    content: [
+      { type: 'text', text },
+      { type: 'image_url', image_url: { url } },
+    ],
+  }
+}
