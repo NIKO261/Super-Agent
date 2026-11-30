@@ -83,6 +83,23 @@ export const TOOL_RESULT_KEEP_CHARS = 1_600
  */
 export const OVERFLOW_TOOL_RESULT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS / 2
 
+/**
+ * Characters of the latest user message kept on the one tighter retry after
+ * a context-overflow rejection. Twice `TOOL_RESULT_KEEP_CHARS`, so it stays
+ * above that ordinary tool cap (1600) and above `OVERFLOW_TOOL_RESULT_KEEP_CHARS`
+ * (800). This text is the current request, so the retry keeps more of it than
+ * of a tool log. The excerpt is `shrinkToolText`: a mid-log failure clip via
+ * `clipFailedWithin` when that excerpt is shorter, otherwise a head, `# +N`,
+ * and a tail. `# +N` is the `string.length` of the omitted span and does not
+ * count toward this cap. Only the failure excerpt folds newlines. Ordinary
+ * fits and the compose preview do not use this cap and leave the latest user
+ * text whole. A text at or under this cap stays whole on the retry. The copy
+ * is rebuilt for the request only and is not written into the transcript.
+ */
+export const OVERFLOW_USER_TEXT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS * 2
+
+const USER_EXCERPT_PREFIX = 'The latest user message was excerpted to fit the context window'
+
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
   user: '用户',
@@ -156,6 +173,14 @@ export function pendingTranscript(
  * so more of the conversation can stay. Shortened text is a copy for this
  * request only. The overflow retry also shortens a latest tool result that
  * is over its keep cap, with that same excerpt, and only for the request.
+ * On that same retry, a latest user message whose text is over
+ * `OVERFLOW_USER_TEXT_KEEP_CHARS` is shortened with that same excerpt.
+ * Pictures in that message stay. Earlier user turns are not rewritten.
+ * When that latest user text was actually shortened, a separate system
+ * notice says it was excerpted to fit the context window and is incomplete.
+ * The notice has no image bytes. A latest user text at or under the cap
+ * stays whole, and then the notice is absent. Ordinary fits do not use
+ * this cap.
  * When turns are still dropped, a system notice says how many, and names a
  * short digest of those omitted turns (clipped user tasks and workspace paths).
  * The digest is rebuilt for this request only. The overflow retry may also drop
@@ -216,6 +241,20 @@ export type PayloadFit = {
    * image group pinned.
    */
   unpinHistoricalImages?: boolean
+  /**
+   * Shorten the latest user message text when it is over `userKeepChars`,
+   * using the same excerpt as a tool result. Pictures in that message stay.
+   * Earlier user turns are left whole except for the existing whole-turn drop.
+   * Set only by the context-overflow retry. Ordinary fits and the compose
+   * preview leave the latest user text whole.
+   */
+  shrinkLatestUserText?: boolean
+  /**
+   * Latest user-text keep cap, in characters. Used only when
+   * `shrinkLatestUserText` is set. Omit to use `OVERFLOW_USER_TEXT_KEEP_CHARS`.
+   * A text at or under the cap stays whole.
+   */
+  userKeepChars?: number
 }
 
 /**
@@ -225,10 +264,14 @@ export type PayloadFit = {
  * with the same excerpt as an older one. Image groups from before the latest
  * user turn are not pinned, so this tighter budget can drop those pictures.
  * The latest user turn's pictures stay, and the newest group is still always
- * kept. Notices are rebuilt for this tighter request. When a latest result was
- * shortened, the truncation notice does not say that only older results were
- * cut. When an earlier picture was actually omitted, a picture notice says so
- * and does not include the image.
+ * kept. A latest user message whose text is over `OVERFLOW_USER_TEXT_KEEP_CHARS`
+ * is excerpted with the same `shrinkToolText` path before that keep. That cap
+ * is only used here. Pictures in that message stay. When the text was actually
+ * shortened, a user-text notice says the latest user message is incomplete.
+ * It does not replace the tool-truncation notice. Notices are rebuilt for this
+ * tighter request. When a latest result was shortened, the truncation notice
+ * does not say that only older results were cut. When an earlier picture was
+ * actually omitted, a picture notice says so and does not include the image.
  */
 export function overflowPayloadFit(contextWindow?: number): PayloadFit {
   return {
@@ -236,6 +279,8 @@ export function overflowPayloadFit(contextWindow?: number): PayloadFit {
     toolKeepChars: OVERFLOW_TOOL_RESULT_KEEP_CHARS,
     shrinkLatestToolResults: true,
     unpinHistoricalImages: true,
+    shrinkLatestUserText: true,
+    userKeepChars: OVERFLOW_USER_TEXT_KEEP_CHARS,
   }
 }
 
@@ -252,6 +297,8 @@ function fitForRequest(
   const windowBudget = historyBudget(contextWindow, fit)
   const keepChars = toolKeepChars(fit)
   const shrinkLatest = fit?.shrinkLatestToolResults === true
+  const shrinkLatestUser = fit?.shrinkLatestUserText === true
+  const userKeep = userKeepChars(fit)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
@@ -261,7 +308,7 @@ function fitForRequest(
   const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
   const unpinHistoricalImages = fit?.unpinHistoricalImages === true
-  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest, unpinHistoricalImages)
+  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest, unpinHistoricalImages, shrinkLatestUser, userKeep)
 
   let fitted = tighten(0)
   if (!limits) return fitted
@@ -294,6 +341,12 @@ function toolKeepChars(fit?: PayloadFit | null): number {
   return TOOL_RESULT_KEEP_CHARS
 }
 
+function userKeepChars(fit?: PayloadFit | null): number {
+  const override = fit?.userKeepChars
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) return Math.floor(override)
+  return OVERFLOW_USER_TEXT_KEEP_CHARS
+}
+
 function fitHistory(
   full: OaiMessage[],
   evidence: OaiMessage | null,
@@ -304,13 +357,21 @@ function fitHistory(
   keepChars: number,
   shrinkLatest: boolean,
   unpinHistoricalImages: boolean,
+  shrinkLatestUser: boolean,
+  userKeep: number,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
+  // Excerpt before the fit so the newest group, which is always kept, is the
+  // shorter copy. Ordinary fits skip this. The transcript array is not mutated.
+  const userShrunk = shrinkLatestUser ? shrinkLatestUserMessage(full, userKeep) : { messages: full, shortened: false }
+  const source = userShrunk.messages
+  const userNotice = userShrunk.shortened ? userExcerptNotice() : null
+  const userNoticeCost = userNotice ? estimateMessages([userNotice]) : 0
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
   const assemble = (imageNoticeCost: number) => {
-    const noticeReserve = reservedNotices + imageNoticeCost
+    const noticeReserve = reservedNotices + userNoticeCost + imageNoticeCost
     const room = Math.max(1, budget - noticeReserve)
-    const fitted = fitMessages(full, room, { unpinHistoricalImages })
-    const dropped = droppedCounts(full, fitted)
+    const fitted = fitMessages(source, room, { unpinHistoricalImages })
+    const dropped = droppedCounts(source, fitted)
     const dropping = dropped.messages > 0 || dropped.turns > 0
     // Ordinary fits shrink older results only after a drop. The overflow retry
     // also shrinks a latest result that is over the keep cap, even when the
@@ -321,10 +382,10 @@ function fitHistory(
 
     let scope: 'older' | 'latest' | 'all' = 'older'
     if (shrinkLatest) scope = dropping ? 'all' : 'latest'
-    const shrunk = shrinkOlderToolResults(full, keepChars, scope)
+    const shrunk = shrinkOlderToolResults(source, keepChars, scope)
     if (shrunk.shortened === 0) {
       if (!dropping) return { history: fitted, shortenedToolResults: 0 }
-      const history = withOmissionNotice(full, fitted, budget, noticeReserve, unpinHistoricalImages)
+      const history = withOmissionNotice(source, fitted, budget, noticeReserve, unpinHistoricalImages)
       return { history, shortenedToolResults: 0 }
     }
 
@@ -341,7 +402,7 @@ function fitHistory(
     }
   }
   const finish = (history: OaiMessage[], shortenedToolResults: number) => ({
-    messages: seal(history),
+    messages: seal(userNotice ? placeAfterLeadingSystems(history, userNotice) : history),
     shortenedToolResults,
   })
   if (!unpinHistoricalImages) {
@@ -355,7 +416,7 @@ function fitHistory(
   let reserved = 0
   let built = assemble(0)
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const count = omittedPictureCount(full, built.history)
+    const count = omittedPictureCount(source, built.history)
     if (count <= 0) return finish(built.history, built.shortenedToolResults)
     const notice = imageOmissionNotice(count)
     const cost = estimateMessages([notice])
@@ -363,7 +424,7 @@ function fitHistory(
     reserved = cost
     built = assemble(reserved)
   }
-  const count = omittedPictureCount(full, built.history)
+  const count = omittedPictureCount(source, built.history)
   if (count <= 0) return finish(built.history, built.shortenedToolResults)
   return finish(placeAfterLeadingSystems(built.history, imageOmissionNotice(count)), built.shortenedToolResults)
 }
@@ -378,6 +439,7 @@ export function messageLabel(message: OaiMessage): string {
     if (text.startsWith(OMISSION_PREFIX)) return '上下文说明'
     if (text.startsWith(IMAGE_OMISSION_PREFIX)) return '图片说明'
     if (text.startsWith(TRUNCATION_PREFIX) || text.startsWith(TRUNCATION_WITH_LATEST_PREFIX)) return '工具节选'
+    if (text.startsWith(USER_EXCERPT_PREFIX)) return '用户节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     if (text.startsWith(UNSAVED_NOTICE_PREFIX)) return '未保存'
     if (text.startsWith(TOOL_ROUND_NOTICE_PREFIX)) return '轮次'
@@ -471,7 +533,8 @@ export function previewSummary(preview: RequestPreview): string {
 /**
  * The omission notice has to fit in the same prompt budget. `reserved` is the
  * token cost of notices already set aside (verification, the unsaved-buffer notice,
- * the tool-round notice, and truncation when tool results were shortened).
+ * the tool-round notice, truncation when tool results were shortened, and the
+ * latest-user excerpt notice when that text was shortened).
  * The digest is part of that notice, so its cost is reserved the same way.
  * If the first fit left too little slack, fit again with that cost reserved.
  * A longer digest can name more dropped turns, so the notice is rebuilt from
@@ -877,6 +940,33 @@ function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiM
 }
 
 /**
+ * Copies the latest user message only when `shrinkToolText` returns a shorter
+ * excerpt. String content and each text part use that same path. Image parts
+ * stay on the copy. Earlier user messages are not rewritten. The input array
+ * is not mutated.
+ */
+function shrinkLatestUserMessage(
+  messages: readonly OaiMessage[],
+  keepChars: number,
+): { messages: OaiMessage[]; shortened: boolean } {
+  let index = -1
+  for (let cursor = messages.length - 1; cursor >= 0; cursor -= 1) {
+    if (messages[cursor]?.role === 'user') {
+      index = cursor
+      break
+    }
+  }
+  if (index < 0) return { messages: messages as OaiMessage[], shortened: false }
+  const message = messages[index]
+  if (!message) return { messages: messages as OaiMessage[], shortened: false }
+  const shrunk = shrinkToolMessage(message, keepChars)
+  if (shrunk === message) return { messages: messages as OaiMessage[], shortened: false }
+  const next = messages.slice()
+  next[index] = shrunk
+  return { messages: next, shortened: true }
+}
+
+/**
  * Copies a tool result only when `shrinkToolText` returns a shorter excerpt.
  * `older` leaves the latest tool group whole, including a mid-turn resume.
  * `latest` shortens only that group. `all` shortens both. Ordinary fits pass
@@ -991,6 +1081,13 @@ function pictureCount(messages: readonly OaiMessage[]): number {
   let count = 0
   for (const message of messages) count += imageCount(message.content)
   return count
+}
+
+function userExcerptNotice(): OaiMessage {
+  return {
+    role: 'system',
+    content: `${USER_EXCERPT_PREFIX}. It is incomplete. Do not treat it as the full text.`,
+  }
 }
 
 function truncationNotice(includeLatest: boolean): OaiMessage {

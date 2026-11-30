@@ -152,6 +152,7 @@ export function fitMessages<T extends CountedMessage>(messages: T[], budget: num
   // tool round cannot drop the picture just because its base64 looks expensive.
   // The overflow retry leaves earlier image groups unpinned. The latest user turn's
   // pictures stay pinned, and this newest-group rule still keeps that group's images.
+  // A too-long latest user text is excerpted by the overflow payload before this fit.
   let held = false
   for (let index = groups.length - 1; index >= 0; index -= 1) {
     if (kept[index]) {

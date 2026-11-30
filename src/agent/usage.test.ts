@@ -127,6 +127,24 @@ describe('usage', () => {
     expect(roomy).toContain(earlier)
     expect(roomy).toContain(latest)
   })
+
+  it('keeps a huge latest user message whole', () => {
+    const huge = 'L'.repeat(20_000)
+    const earlier = { role: 'user' as const, content: 'old '.repeat(400) }
+    const latest = { role: 'user' as const, content: huge }
+    const messages = [{ role: 'system' as const, content: 'sys' }, earlier, latest]
+    const fitted = fitMessages(messages, 16)
+    expect(fitted.at(-1)).toBe(latest)
+    expect(fitted.at(-1)?.content).toBe(huge)
+    expect(fitted.some((message) => message.content === earlier.content)).toBe(false)
+    const unpinned = fitMessages(messages, 16, { unpinHistoricalImages: true })
+    expect(unpinned.at(-1)).toBe(latest)
+    expect(unpinned.at(-1)?.content).toBe(huge)
+    const wide = fitMessages(messages, promptBudget(1_000_000))
+    expect(wide).toContain(earlier)
+    expect(wide).toContain(latest)
+    expect(wide.at(-1)?.content).toBe(huge)
+  })
 })
 
 function picture(text: string, url: string): OaiMessage {

@@ -5,7 +5,7 @@ import { MemoryWorkspace } from '../workspace/memory'
 import { BUDGET_STOP_SUFFIX } from './budget'
 import { resumeTurn, runTurn, stripPauseNote, transcriptBeforePause, type ToolView } from './loop'
 import { isContextOverflowError, ModelError, type OaiMessage, type Settings } from './openai'
-import { OVERFLOW_TOOL_RESULT_KEEP_CHARS, buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
+import { OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, buildRequestPreview, fittedPayload, overflowPayloadFit } from './preview'
 import { MAX_ROUNDS } from './rounds'
 import { estimateMessages, formatTokens, type TokenUsage } from './usage'
 
@@ -75,6 +75,7 @@ describe('context overflow refit', () => {
       expect(text).toContain('src/app.ts')
       expect(text).toContain(`This is tool round 1 of ${MAX_ROUNDS}`)
       expect(messages.at(-1)?.content).toBe('现在')
+      expect(text).not.toContain('The latest user message was excerpted')
     }
     const preview = buildRequestPreview({
       transcript,
@@ -354,7 +355,11 @@ describe('context overflow refit', () => {
       { role: 'user', content: '旧' },
       { role: 'assistant', content: '短' },
     ]
-    const user = '新'.repeat(18_000)
+    // Just over the overflow user-text cap. The excerpt notice costs more than
+    // the few characters removed, so the tighter prompt is still the larger one
+    // and can meet a session cap the ordinary fit clears. A much longer paste is
+    // excerpted down and becomes the smaller prompt.
+    const user = '新'.repeat(OVERFLOW_USER_TEXT_KEEP_CHARS + 8)
     const chosen = capBetweenFits(history, user)
     const fetchMock = vi.fn().mockResolvedValueOnce(overflowBody())
     vi.stubGlobal('fetch', fetchMock)
@@ -720,6 +725,150 @@ describe('context overflow refit', () => {
     expect(result.edits).toEqual([])
     expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
   })
+
+  it('excerpts a huge latest user message on the overflow retry and leaves the transcript whole', async () => {
+    const huge = `${'H'.repeat(2_000)}${'m'.repeat(8_000)}TAILMARK${'T'.repeat(2_000)}`
+    const picture = `data:image/png;base64,${'B'.repeat(80)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const textPart = { type: 'text' as const, text: huge }
+    const latest: OaiMessage = { role: 'user', content: [textPart, imagePart] }
+    const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
+    const transcript: OaiMessage[] = [
+      { role: 'user', content: 'keep-early' },
+      latest,
+      toolCall('c1', 'pwd'),
+      { role: 'tool', tool_call_id: 'c1', content: 'd src' },
+    ]
+    const tools: ToolView[] = [{ id: 'c1', script: 'pwd', output: 'd src', status: 'ok', edits: [edit] }]
+    const workspace = new MemoryWorkspace({ 'a.txt': 'hi\n' })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody({ prompt_tokens: 2500, completion_tokens: 0 }))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools,
+      mode: 'default',
+      unsavedPaths,
+      signal: new AbortController().signal,
+      io: ioFor(workspace),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.error).toBeUndefined()
+    expect(result.content).toBe('好')
+    expect(result.requestsSent).toBe(1)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual(tools)
+    expect(await workspace.read('a.txt')).toBe('hi\n')
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(streamFlag(fetchMock.mock.calls[1] ?? [])).toBe(true)
+    expect(JSON.stringify(first)).toContain(huge)
+    expect(JSON.stringify(first)).toContain(picture)
+    expect(JSON.stringify(first)).not.toContain('The latest user message was excerpted')
+    const sentUser = retry.find((message) => JSON.stringify(message.content).includes(picture))
+    expect(sentUser?.content).toEqual([
+      { type: 'text', text: userTextExcerpt(huge) },
+      imagePart,
+    ])
+    expect(JSON.stringify(retry)).toContain(picture)
+    expect(JSON.stringify(retry)).not.toContain('TAILMARK')
+    expect(JSON.stringify(retry)).not.toContain('m'.repeat(2_000))
+    expect(JSON.stringify(retry)).toContain('d src')
+    const userNotice = systemText(retry, 'The latest user message was excerpted')
+    expect(userNotice).toBe('The latest user message was excerpted to fit the context window. It is incomplete. Do not treat it as the full text.')
+    expect(userNotice).not.toContain('base64')
+    expect(userNotice).not.toContain('data:image')
+    expect(userNotice).not.toContain(picture)
+    expect(userNotice).not.toContain(huge)
+    expect(JSON.stringify(retry)).not.toContain('Tool results were truncated')
+    expect(notice(retry)).toContain('This is request 1 of 2')
+    expect(notice(retry)).toContain(`Session tokens already used are about ${formatTokens(2500)}`)
+    expect(JSON.stringify(retry)).toContain('Unsaved editor buffers')
+    expect(JSON.stringify(retry)).toContain('src/app.ts')
+    expect(result.transcript).toContain(latest)
+    expect(latest.content).toEqual([textPart, imagePart])
+    expect(textPart.text).toBe(huge)
+    expect(result.tools[0]?.output).toBe('d src')
+    expect(result.tools[0]?.edits).toEqual([edit])
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+    const sentOrdinary = fittedPayload(
+      transcript,
+      'default',
+      contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(estimateMessages(first)).toBe(estimateMessages(sentOrdinary))
+    expect(JSON.stringify(sentOrdinary)).toContain(huge)
+    expect(JSON.stringify(sentOrdinary)).not.toContain('The latest user message was excerpted')
+    const preview = buildRequestPreview({
+      transcript,
+      user: '现在',
+      model: 'test',
+      contextWindow,
+      unsavedPaths,
+      maxRequests: settings.maxRequests,
+      maxSessionTokens: settings.maxSessionTokens,
+      requestsSent: 0,
+      sessionTokens: 0,
+    })
+    const ordinary = fittedPayload(
+      [...transcript, { role: 'user', content: '现在' }],
+      'default',
+      contextWindow,
+      null,
+      { maxRequests: settings.maxRequests, maxSessionTokens: settings.maxSessionTokens, requestsSent: 0, sessionTokens: 0 },
+      { round: 0, maxRounds: MAX_ROUNDS },
+      unsavedPaths,
+    )
+    expect(preview.estimatedTokens).toBe(estimateMessages(ordinary))
+    expect(JSON.stringify(ordinary)).toContain(huge)
+    expect(JSON.stringify(ordinary)).not.toContain('The latest user message was excerpted')
+    expect(JSON.stringify(preview)).not.toContain('base64')
+    expect(JSON.stringify(preview)).not.toContain('The latest user message was excerpted')
+    expect(estimateMessages(retry)).toBeLessThan(estimateMessages(first))
+  })
+
+  it('does not send a third time when the excerpted latest user message still overflows', async () => {
+    const huge = `${'H'.repeat(2_000)}${'m'.repeat(8_000)}TAILMARK${'T'.repeat(2_000)}`
+    const transcript: OaiMessage[] = [{ role: 'user', content: huge }]
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(overflowBody())
+      .mockResolvedValueOnce(overflowBody())
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resumeTurn({
+      settings,
+      transcript,
+      tools: [],
+      mode: 'default',
+      signal: new AbortController().signal,
+      io: ioFor(new MemoryWorkspace({})),
+      onUpdate: () => undefined,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.requestsSent).toBe(1)
+    expect(result.error).toBeInstanceOf(ModelError)
+    expect(isContextOverflowError(result.error)).toBe(true)
+    expect(result.edits).toEqual([])
+    expect(result.tools).toEqual([])
+    const first = sentMessages(fetchMock.mock.calls[0] ?? [])
+    const retry = sentMessages(fetchMock.mock.calls[1] ?? [])
+    expect(JSON.stringify(first)).toContain(huge)
+    expect(JSON.stringify(first)).not.toContain('The latest user message was excerpted')
+    expect(retry.at(-1)?.content).toBe(userTextExcerpt(huge))
+    const userNotice = systemText(retry, 'The latest user message was excerpted')
+    expect(userNotice).toContain('It is incomplete')
+    expect(userNotice).toContain('Do not treat it as the full text')
+    expect(userNotice).not.toContain('base64')
+    expect(userNotice).not.toContain(huge)
+    expect(result.transcript.at(-1)?.content).toBe(huge)
+    expect(storedWithoutOverflowFit(result.transcript)).toBe(true)
+  })
 })
 
 function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number }): Response {
@@ -821,6 +970,7 @@ function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
     && !stored.includes('Earlier attached pictures were omitted')
     && !stored.includes('Older tool results were truncated')
     && !stored.includes('Tool results were truncated')
+    && !stored.includes('The latest user message was excerpted')
 }
 
 function pictureMessage(text: string, url: string): OaiMessage {
@@ -844,6 +994,13 @@ function hugeLatestLog(): string {
 
 function overflowExcerpt(text: string): string {
   const keep = OVERFLOW_TOOL_RESULT_KEEP_CHARS
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
+  return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function userTextExcerpt(text: string): string {
+  const keep = OVERFLOW_USER_TEXT_KEEP_CHARS
   const headChars = Math.ceil(keep / 2)
   const tailChars = keep - headChars
   return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
