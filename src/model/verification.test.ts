@@ -1769,6 +1769,116 @@ describe('labels and titles', () => {
   })
 })
 
+describe('commands that throw', () => {
+  function unfinished(command: string, disposition: 'timedOut' | 'incomplete', output = '', now = 2_000) {
+    return recordExec(emptyVerification(), { command, code: 1, output, disposition, now })
+  }
+
+  it('replaces a fresh passing test when that test command times out', () => {
+    const passed = after('npm test', 0, 'ok')
+    const timed = recordExec(passed, { command: 'npm test', code: 1, output: '', disposition: 'timedOut', now: 2_000 })
+    expect(timed.lastTest).toMatchObject({ command: 'npm test', disposition: 'timedOut', fresh: true, stalePaths: [] })
+    expect(timed.lastCommand).toMatchObject({ command: 'npm test', disposition: 'timedOut' })
+    expect(timed.lastTest?.disposition).not.toBe('ran')
+    expect(formatVerificationLabel(timed)).toBe('未完成 · 已超时')
+    expect(formatVerificationLabel(timed)).not.toContain('测试通过')
+    expect(formatVerificationLabel(timed)).not.toContain('测试失败')
+    expect(formatVerificationLabel(timed)).not.toContain('exit')
+    const title = formatVerificationTitle(timed) ?? ''
+    expect(title.split('\n')).toEqual(['npm test', '命令已超时，没有完成，不能说明测试通过'])
+    expect(title).not.toContain('exit')
+    expect(title).not.toContain('中止')
+    expect(verificationTone(timed)).toBe('neutral')
+    expect(statusEvidence(timed)).toMatchObject({ label: '未完成 · 已超时' })
+    expect(statusEvidence(timed)?.className).toBeUndefined()
+    expect(verificationVerdict('npm test', 1, 'timedOut')).toEqual({
+      isTest: false,
+      executionOk: false,
+      testsPassed: false,
+      testsFailed: false,
+    })
+  })
+
+  it('keeps the timeout wording after a later edit', () => {
+    const timed = noteWorkspaceEdit(unfinished('npm test', 'timedOut'), 'src/a.ts')
+    expect(timed.lastTest?.fresh).toBe(false)
+    expect(timed.lastTest?.stalePaths).toEqual(['src/a.ts'])
+    expect(formatVerificationLabel(timed)).toBe('未完成 · 已超时')
+    expect(formatVerificationTitle(timed)).not.toContain('exit')
+    expect(formatVerificationTitle(timed)).not.toContain('过期')
+    expect(verificationTone(timed)).toBe('neutral')
+  })
+
+  it('records a timed-out non-test on the command slot and does not treat it as a test', () => {
+    const passed = after('npm test', 0, 'ok')
+    const later = recordExec(passed, { command: 'cargo build', code: 1, output: '', disposition: 'timedOut', now: 3_000 })
+    expect(later.lastTest).toBe(passed.lastTest)
+    expect(later.lastCommand).toMatchObject({ command: 'cargo build', disposition: 'timedOut' })
+    expect(formatVerificationLabel(later)).toBe('测试通过 · exit 0')
+    const only = unfinished('cargo build', 'timedOut')
+    expect(only.lastTest).toBeNull()
+    expect(formatVerificationLabel(only)).toBe('未完成 · 已超时')
+    expect(formatVerificationLabel(only)).not.toContain('测试')
+    expect(formatVerificationTitle(only)).toContain('不能说明测试通过')
+    expect(verificationVerdict('cargo build', 1, 'timedOut').testsPassed).toBe(false)
+  })
+
+  it('replaces a passing test when a test command throws without an exit code', () => {
+    const passed = after('npm test', 0, 'ok')
+    const thrown = recordExec(passed, { command: 'npx vitest run', code: 1, output: 'not a directory', disposition: 'incomplete' })
+    expect(thrown.lastTest).toMatchObject({ command: 'npx vitest run', disposition: 'incomplete', fresh: true })
+    expect(formatVerificationLabel(thrown)).toBe('未完成 · 未返回')
+    expect(formatVerificationLabel(thrown)).not.toContain('测试通过')
+    expect(formatVerificationLabel(thrown)).not.toContain('exit')
+    const title = formatVerificationTitle(thrown) ?? ''
+    expect(title).toContain('npx vitest run')
+    expect(title).toContain('命令没有返回退出码，没有完成，不能说明测试通过')
+    expect(title).toContain('not a directory')
+    expect(title).not.toContain('exit')
+    expect(title).not.toContain('已超时')
+    expect(verificationVerdict('npx vitest run', 1, 'incomplete')).toEqual({
+      isTest: false,
+      executionOk: false,
+      testsPassed: false,
+      testsFailed: false,
+    })
+  })
+
+  it('redacts a timeout excerpt in the tooltip and omits the clip when there is no output', () => {
+    const secret = 'api_key=supersecretvalue'
+    const output = longFailureLog(`Error: boom ${secret}`)
+    const timed = unfinished('npm test', 'timedOut', output)
+    const excerpt = timed.lastTest?.outputExcerpt ?? ''
+    expect(excerpt).toContain(`Error: boom ${secret}`)
+    expect(excerpt).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(excerptBody(excerpt)).toBeLessThanOrEqual(180)
+    const title = formatVerificationTitle(timed) ?? ''
+    expect(title).toContain('Error: boom')
+    expect(title).toContain('[secret]')
+    expect(title).not.toContain(secret)
+    expect(title).not.toContain('ONLY-IN-THE-MIDDLE')
+    expect(title).not.toContain('exit')
+    const bare = unfinished('npm test', 'timedOut')
+    expect(bare.lastTest?.outputExcerpt).toBe('')
+    expect(formatVerificationTitle(bare)?.split('\n')).toEqual(['npm test', '命令已超时，没有完成，不能说明测试通过'])
+  })
+
+  it('still records a finished pass, a finished failure, a rejection, and an abort', () => {
+    expect(formatVerificationLabel(after('npm test', 0))).toBe('测试通过 · exit 0')
+    expect(formatVerificationLabel(after('npm test', 1))).toBe('测试失败 · exit 1')
+    const rejected = recordExec(emptyVerification(), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' })
+    expect(rejected.lastTest).toBeNull()
+    expect(formatVerificationLabel(rejected)).toBe('未执行 · 已拒绝')
+    const aborted = recordExec(emptyVerification(), { command: 'cargo test', code: 1, output: 'aborted', disposition: 'aborted' })
+    expect(aborted.lastTest).toBeNull()
+    expect(formatVerificationLabel(aborted)).toBe('未执行 · 已中止')
+    const kept = recordExec(after('npm test', 0), { command: 'npm test', code: 1, output: 'rejected', disposition: 'rejected' })
+    expect(kept.lastTest?.disposition).toBe('ran')
+    expect(kept.lastTest?.code).toBe(0)
+    expect(formatVerificationLabel(kept)).toBe('测试通过 · exit 0')
+  })
+})
+
 describe('clipOutput', () => {
   it('strips terminal escapes and keeps a short tail', () => {
     expect(clipOutput('\u001b[31mred\u001b[0m\r\nok')).toBe('red\nok')

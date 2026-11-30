@@ -9,7 +9,7 @@ import { replaceWithSample, setWorkspace } from '../workspace/active'
 import { MemoryWorkspace } from '../workspace/memory'
 import { resetDiskSyncForTests, useIde } from './store'
 import { defaultSettings } from './types'
-import { emptyVerification, type VerificationState } from './verification'
+import { emptyVerification, formatVerificationLabel, type VerificationState } from './verification'
 
 const leak = 'LEAK data:image/png;base64,DDDD secret-output'
 
@@ -270,6 +270,64 @@ describe('verification evidence travels with send and retry', () => {
     expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
     expect(await workspace.read('a.txt')).toBe('hi\n')
     expect(useIde.getState().verification.lastTest).toMatchObject({ command: 'npm test', code: 1, fresh: true })
+  })
+
+  it('replaces a passing test with a timeout on the next request', async () => {
+    const workspace = new MemoryWorkspace({})
+    let tests = 0
+    const output = 'Error: boom\napi_key=supersecretvalue'
+    workspace.exec = async (command) => {
+      if (command !== 'npm test') throw new Error(`unexpected ${command}`)
+      tests += 1
+      if (tests === 1) return { code: 0, output: 'ok' }
+      throw `timeout\n${output}`
+    }
+    setWorkspace(workspace)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c1', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(toolCallChunks('c2', 'ps npm test')))
+      .mockResolvedValueOnce(streamResponse(textChunks('好')))
+    vi.stubGlobal('fetch', fetchMock)
+    arm('s-timeout', emptyVerification())
+    resetDiskSyncForTests()
+    useIde.setState({
+      ready: false,
+      buffers: { 'note.js': { content: 'draft', saved: 'draft' } },
+      settings: { ...defaultSettings, confirmTerminal: false, autoApply: true },
+    })
+    expect(await useIde.getState().send('跑测试', [])).toBe(true)
+    await settle()
+    expect(tests).toBe(2)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const first = systemText(fetchMock.mock.calls[0] ?? [])
+    expect(first.some((line) => line.includes('Current verification evidence'))).toBe(false)
+    const second = systemText(fetchMock.mock.calls[1] ?? []).join('\n')
+    expect(second).toContain('the test command "npm test" passed with exit 0')
+    expect(second).not.toContain('timed out')
+    const third = systemText(fetchMock.mock.calls[2] ?? []).join('\n')
+    expect(third).toContain('the command "npm test" timed out and did not complete')
+    expect(third).toContain('This is not evidence the tests passed.')
+    expect(third).toContain('Incomplete output clip, not the full log:')
+    expect(third).toContain('Error: boom')
+    expect(third).toContain('[secret]')
+    expect(third).not.toContain('supersecretvalue')
+    expect(third).not.toContain('failed with exit')
+    expect(third).not.toContain('exit 1')
+    expect(third).not.toContain('passed with exit 0')
+    expect(third).not.toContain('was aborted')
+    const thirdBody = JSON.parse(String((fetchMock.mock.calls[2]?.[1] as { body?: string } | undefined)?.body)) as {
+      messages: { role: string; content?: string }[]
+    }
+    const toolText = thirdBody.messages.filter((message) => message.role === 'tool').map((message) => String(message.content ?? '')).join('\n')
+    expect(toolText).toContain(`! timeout\n${output}`)
+    expect(toolText).not.toContain('exit 1')
+    const transcript = JSON.stringify(useIde.getState().sessions[0]?.transcript)
+    expect(transcript).toContain('! timeout')
+    expect(transcript).not.toContain('Current verification evidence')
+    expect(transcript).not.toContain('Incomplete output clip')
+    expect(formatVerificationLabel(useIde.getState().verification)).toBe('未完成 · 已超时')
+    expect(useIde.getState().sessions[0]?.messages.at(-1)?.content).toBe('好')
+    expect(useIde.getState().buffers['note.js']).toEqual({ content: 'draft', saved: 'draft' })
   })
 
   it('sends a rejection on the next request when a command is refused', async () => {

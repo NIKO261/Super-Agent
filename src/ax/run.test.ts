@@ -549,6 +549,33 @@ describe('ax', () => {
     expect(result.output).toBe(`! ${clipped}\nexit 2`)
   })
 
+  it('keeps a thrown timeout as the ps result', async () => {
+    const workspace = new MemoryWorkspace({})
+    const asString = {
+      ...io(workspace),
+      exec: async () => {
+        throw 'timeout'
+      },
+    }
+    expect((await runAx('ps npm test', asString)).output).toBe('! timeout')
+    const withOutput = {
+      ...io(workspace),
+      exec: async () => {
+        throw 'timeout\npartial'
+      },
+    }
+    const kept = await runAx('ps npm test', withOutput)
+    expect(kept.ok).toBe(false)
+    expect(kept.output).toBe('! timeout\npartial')
+    const asError = {
+      ...io(workspace),
+      exec: async () => {
+        throw new Error('timeout\npartial')
+      },
+    }
+    expect((await runAx('ps cargo test', asError)).output).toBe('! timeout\npartial')
+  })
+
   it('aborts an in-flight ps and does not run the rest of the script', async () => {
     const workspace = new MemoryWorkspace({})
     const controller = new AbortController()

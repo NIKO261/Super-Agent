@@ -408,7 +408,9 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/** `Error.message`, or a string rejection such as Tauri's `timeout`. */
 function bang(error: unknown): string {
-  const message = error instanceof Error ? error.message : 'error'
-  return message.startsWith('!') ? message : `! ${message}`
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const text = message || 'error'
+  return text.startsWith('!') ? text : `! ${text}`
 }

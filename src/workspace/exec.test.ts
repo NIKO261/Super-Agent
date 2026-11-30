@@ -28,6 +28,34 @@ describe('desktop exec abort', () => {
     expect(result).toEqual({ code: 0, output: 'echo hi' })
   })
 
+  it('rethrows a safety-cap timeout instead of inventing an exit code', async () => {
+    const signal = new AbortController().signal
+    await expect(cancellableExec('npm test', signal, {
+      run: async () => {
+        throw 'timeout'
+      },
+      cancel: async () => undefined,
+    })).rejects.toBe('timeout')
+    await expect(cancellableExec('npm test', signal, {
+      run: async () => {
+        throw new Error('timeout\npartial')
+      },
+      cancel: async () => undefined,
+    })).rejects.toThrow('timeout\npartial')
+  })
+
+  it('keeps an abort when it races a timeout rejection', async () => {
+    const controller = new AbortController()
+    const result = await cancellableExec('npm test', controller.signal, {
+      run: () => new Promise((_resolve, reject) => {
+        controller.abort()
+        reject('timeout\npartial')
+      }),
+      cancel: async () => undefined,
+    })
+    expect(result).toEqual({ code: 1, output: 'aborted' })
+  })
+
   it('cancels the in-flight command when the signal aborts', async () => {
     const controller = new AbortController()
     let runId = ''
