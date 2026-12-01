@@ -569,7 +569,7 @@ describe('context overflow refit', () => {
     const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
     const transcript: OaiMessage[] = [
       earlier,
-      { role: 'user', content: '中'.repeat(30_000) },
+      { role: 'assistant', content: '中'.repeat(30_000) },
       latest,
       toolCall('c1', 'pwd'),
       { role: 'tool', tool_call_id: 'c1', content: 'd src' },
@@ -653,7 +653,7 @@ describe('context overflow refit', () => {
     const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
     const transcript: OaiMessage[] = [
       earlier,
-      { role: 'user', content: '中'.repeat(30_000) },
+      { role: 'assistant', content: '中'.repeat(30_000) },
       latest,
       toolCall('c1', 'pwd'),
       { role: 'tool', tool_call_id: 'c1', content: 'd src' },
@@ -1080,7 +1080,8 @@ function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number
 
 function prior(chars: number): OaiMessage[] {
   return [
-    { role: 'user', content: '旧'.repeat(chars) },
+    // Assistant text keeps this size knob. An earlier user message would be excerpted on the overflow fit.
+    { role: 'assistant', content: '旧'.repeat(chars) },
     toolCall('old', 'cat old.log'),
     { role: 'tool', tool_call_id: 'old', content: longTool },
     { role: 'assistant', content: '中间' },
@@ -1180,6 +1181,8 @@ function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
     && !stored.includes('Older tool results were truncated')
     && !stored.includes('Tool results were truncated')
     && !stored.includes('The latest user message was excerpted')
+    && !stored.includes('Earlier user messages were excerpted')
+    && !stored.includes('User messages were excerpted')
     && !stored.includes('The latest tool-call arguments were excerpted')
     && !stored.includes('Earlier tool-call arguments were excerpted')
     && !stored.includes('Tool-call arguments were excerpted')
