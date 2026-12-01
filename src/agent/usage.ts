@@ -155,7 +155,9 @@ export function fitMessages<T extends CountedMessage>(messages: T[], budget: num
   // A too-long latest user text is excerpted by the overflow payload before this fit.
   // Earlier user text over its tighter overflow keep cap is excerpted the same way.
   // Oversized tool-call arguments, in the latest group and in earlier groups,
-  // are excerpted the same way, before this fit.
+  // are excerpted the same way, before this fit. Earlier assistant message
+  // content over its overflow keep cap is excerpted the same way. The latest
+  // assistant message is left whole.
   let held = false
   for (let index = groups.length - 1; index >= 0; index -= 1) {
     if (kept[index]) {

@@ -189,9 +189,10 @@ export async function resumeTurn(options: {
           }
           // Tighter budget, shorter tool results, earlier pictures unpinned, a
           // too-long latest user message excerpted, earlier user text excerpted
-          // to a tighter cap, and oversized tool-call arguments excerpted in
-          // the latest group and in earlier groups. The transcript keeps the
-          // full text and the full arguments.
+          // to a tighter cap, oversized tool-call arguments excerpted in
+          // the latest group and in earlier groups, and earlier assistant
+          // message content excerpted. The latest assistant message stays
+          // whole. The transcript keeps the full text and the full arguments.
           const tighter = payloadFor(overflowPayloadFit(options.settings.contextWindow))
           const nextPromptTokens = estimateMessages(tighter)
           // Same request slot as the rejected send. Incrementing here would

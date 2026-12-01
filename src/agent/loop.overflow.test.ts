@@ -569,9 +569,12 @@ describe('context overflow refit', () => {
     const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
     const transcript: OaiMessage[] = [
       earlier,
-      { role: 'assistant', content: '中'.repeat(30_000) },
       latest,
-      toolCall('c1', 'pwd'),
+      {
+        role: 'assistant',
+        content: '中'.repeat(30_000),
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script: 'pwd' }) } }],
+      },
       { role: 'tool', tool_call_id: 'c1', content: 'd src' },
     ]
     const tools: ToolView[] = [{ id: 'c1', script: 'pwd', output: 'd src', status: 'ok', edits: [edit] }]
@@ -653,9 +656,12 @@ describe('context overflow refit', () => {
     const edit = { path: 'a.txt', before: '', after: 'hi\n', created: true }
     const transcript: OaiMessage[] = [
       earlier,
-      { role: 'assistant', content: '中'.repeat(30_000) },
       latest,
-      toolCall('c1', 'pwd'),
+      {
+        role: 'assistant',
+        content: '中'.repeat(30_000),
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script: 'pwd' }) } }],
+      },
       { role: 'tool', tool_call_id: 'c1', content: 'd src' },
     ]
     const tools: ToolView[] = [{ id: 'c1', script: 'pwd', output: 'd src', status: 'ok', edits: [edit] }]
@@ -1080,13 +1086,18 @@ function overflowBody(usage?: { prompt_tokens: number; completion_tokens: number
 
 function prior(chars: number): OaiMessage[] {
   return [
-    // Assistant text keeps this size knob. An earlier user message would be excerpted on the overflow fit.
-    { role: 'assistant', content: '旧'.repeat(chars) },
+    // The latest assistant text keeps this size knob. Earlier assistant text
+    // is excerpted on the overflow fit, and an earlier user message would be too.
+    { role: 'assistant', content: '旧' },
     toolCall('old', 'cat old.log'),
     { role: 'tool', tool_call_id: 'old', content: longTool },
     { role: 'assistant', content: '中间' },
     { role: 'user', content: '再看一眼' },
-    toolCall('new', 'pwd'),
+    {
+      role: 'assistant',
+      content: '旧'.repeat(chars),
+      tool_calls: [{ id: 'new', type: 'function', function: { name: 'ax', arguments: JSON.stringify({ script: 'pwd' }) } }],
+    },
     { role: 'tool', tool_call_id: 'new', content: 'd src' },
   ]
 }
@@ -1186,6 +1197,7 @@ function storedWithoutOverflowFit(transcript: readonly OaiMessage[]): boolean {
     && !stored.includes('The latest tool-call arguments were excerpted')
     && !stored.includes('Earlier tool-call arguments were excerpted')
     && !stored.includes('Tool-call arguments were excerpted')
+    && !stored.includes('Earlier assistant messages were excerpted')
 }
 
 function pictureMessage(text: string, url: string): OaiMessage {

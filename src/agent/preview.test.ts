@@ -7,7 +7,7 @@ import { systemPrompt, userContent } from './prompt'
 import { BUDGET_NOTICE_PREFIX, MEANINGFUL_FOLLOW_UP_TOKENS } from './budget'
 import { MAX_ROUNDS, TOOL_ROUND_NOTICE_PREFIX, toolRoundNotice } from './rounds'
 import { estimateMessages, fitMessages, formatTokens, overflowPromptBudget, promptBudget } from './usage'
-import { MENTION_INLINE_LINES, OMISSION_DIGEST_ITEMS, OMISSION_TASK_CHARS, OVERFLOW_EARLIER_USER_TEXT_KEEP_CHARS, OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS, OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, overflowPayloadFit, pendingTranscript, previewSummary } from './preview'
+import { MENTION_INLINE_LINES, OMISSION_DIGEST_ITEMS, OMISSION_TASK_CHARS, OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS, OVERFLOW_EARLIER_USER_TEXT_KEEP_CHARS, OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS, OVERFLOW_TOOL_RESULT_KEEP_CHARS, OVERFLOW_USER_TEXT_KEEP_CHARS, TOOL_RESULT_KEEP_CHARS, buildRequestPreview, contextNotes, fittedPayload, mentionFileNote, messageLabel, overflowPayloadFit, pendingTranscript, previewSummary } from './preview'
 
 const image = `data:image/png;base64,${'A'.repeat(4000)}`
 
@@ -2158,10 +2158,13 @@ describe('request preview', () => {
     const latestPicture = `data:image/png;base64,${'B'.repeat(80)}`
     const earlier = pictureMessage('旧图', earlierPicture)
     const latest = pictureMessage('新图', latestPicture)
-    const middle: OaiMessage = { role: 'assistant', content: '中'.repeat(30_000) }
+    // At the earlier-assistant cap, so the overflow fit does not excerpt them.
+    // Together they still force that fit to drop the earlier picture. A single
+    // earlier assistant over the cap would be excerpted and the picture could stay.
+    const bulk = Array.from({ length: 12 }, () => ({ role: 'assistant' as const, content: '中'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS) }))
     const call = toolCall('new', 'pwd')
     const tool = toolResult('new', 'd src')
-    const transcript: OaiMessage[] = [earlier, middle, latest, call, tool]
+    const transcript: OaiMessage[] = [earlier, ...bulk, latest, call, tool]
     const snapshot = structuredClone(transcript)
     const contextWindow = 32_768
 
@@ -2173,7 +2176,7 @@ describe('request preview', () => {
     expect(estimateMessages(ordinary)).toBeLessThanOrEqual(promptBudget(contextWindow))
 
     const preview = buildRequestPreview({
-      transcript: [earlier, middle, latest, call, tool],
+      transcript,
       user: '现在',
       model: 'deepseek/deepseek-v4.1-flash',
       contextWindow,
@@ -3038,7 +3041,11 @@ describe('request preview', () => {
     expect(second.tool_calls?.[0]?.function.arguments).toBe(secondArgs)
     expect(latest.tool_calls?.[0]?.function.arguments).toBe(latestArgs)
     const sentEarlier = payload.find((message) => message.tool_calls?.some((call) => call.id === 'old'))
-    expect(sentEarlier?.content).toBe(assistantContent)
+    expect(sentEarlier?.content).toEqual([
+      { type: 'text', text: earlierAssistantTextExcerpt(assistantText) },
+      assistantContent[1],
+    ])
+    expect(Array.isArray(sentEarlier?.content) ? sentEarlier.content[1] : null).toBe(assistantContent[1])
     expect(sentEarlier?.tool_calls?.[0]).toMatchObject({ id: 'old', type: 'function', function: { name: 'write', arguments: toolCallArgsExcerpt(firstArgs) } })
     expect(sentEarlier?.tool_calls?.[1]).toBe(exactCall)
     const sentSecond = payload.find((message) => message.tool_calls?.some((call) => call.id === 'mid'))
@@ -3060,7 +3067,10 @@ describe('request preview', () => {
     expect(String(payload[1]?.content)).not.toContain('data:image')
     expect(String(payload[1]?.content)).not.toContain('Tool results')
     expect(String(payload[1]?.content)).not.toContain('latest user message')
-    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(payload[2]).toMatchObject({ role: 'system', content: EARLIER_ASSISTANT_EXCERPT_NOTICE })
+    expect(String(payload[2]?.content)).not.toContain('old write')
+    expect(String(payload[2]?.content)).not.toContain('base64')
+    expect(String(payload[3]?.content)).toBe(toolRoundNotice())
     expect(JSON.stringify(transcript)).not.toContain(EARLIER_TOOL_CALL_ARGS_NOTICE)
     expect(JSON.stringify(transcript)).not.toContain('# +')
     expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(contextWindow))
@@ -3253,11 +3263,11 @@ describe('request preview', () => {
     const earlierPicture = `data:image/png;base64,${'A'.repeat(80)}`
     const latestPicture = `data:image/png;base64,${'B'.repeat(80)}`
     const earlierImage = pictureMessage('旧图', earlierPicture)
-    const middle: OaiMessage = { role: 'assistant', content: '中'.repeat(30_000) }
     const latestImage = pictureMessage('新图', latestPicture)
+    const bulk = Array.from({ length: 12 }, () => ({ role: 'assistant' as const, content: '中'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS) }))
     const pictureTranscript = [
       earlierImage,
-      middle,
+      ...bulk,
       earlier,
       earlierTool,
       latestImage,
@@ -3287,6 +3297,294 @@ describe('request preview', () => {
     expect(fittedPayload(pictureTranscript, 'default', contextWindow)).toContain(earlierImage)
     expect(argumentNotices(fittedPayload(pictureTranscript, 'default', contextWindow))).toEqual([])
     expect(JSON.stringify(pictureTranscript)).not.toContain(EARLIER_TOOL_CALL_ARGS_NOTICE)
+  })
+
+  it('excerpts an over-cap earlier assistant message on the overflow fit and leaves the latest assistant whole', () => {
+    expect(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS).toBe(TOOL_RESULT_KEEP_CHARS)
+    const firstText = `${'H'.repeat(900)}EARLIERASSIST${'T'.repeat(900)}`
+    const secondText = `${'A'.repeat(900)}SECONDASSIST${'B'.repeat(900)}`
+    const latestText = 'L'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 400)
+    expect(firstText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(secondText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(latestText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(earlierAssistantTextExcerpt(firstText)).not.toContain('EARLIERASSIST')
+    expect(earlierAssistantTextExcerpt(secondText)).not.toContain('SECONDASSIST')
+
+    const picture = `data:image/png;base64,${'P'.repeat(40)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const shortPart = { type: 'text' as const, text: '短说明' }
+    const firstTextPart = { type: 'text' as const, text: firstText }
+    const call = { id: 'old', type: 'function' as const, function: { name: 'write', arguments: '{"path":"a.txt"}' } }
+    const first: OaiMessage = {
+      role: 'assistant',
+      content: [firstTextPart, imagePart, shortPart],
+      tool_calls: [call],
+    }
+    const firstTool = toolResult('old', 'wrote old')
+    const second: OaiMessage = { role: 'assistant', content: secondText }
+    const exact: OaiMessage = { role: 'assistant', content: 'E'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS) }
+    const latest: OaiMessage = {
+      role: 'assistant',
+      content: latestText,
+      tool_calls: [{ id: 'new', type: 'function', function: { name: 'ax', arguments: '{"script":"pwd"}' } }],
+    }
+    const latestTool = toolResult('new', 'ok')
+    const user: OaiMessage = { role: 'user', content: '现在' }
+    const transcript = [first, firstTool, second, exact, latest, latestTool, user]
+    const snapshot = structuredClone(transcript)
+    const contextWindow = 1_000_000
+
+    const ordinary = fittedPayload(transcript, 'default', contextWindow)
+    expect(ordinary).toContain(first)
+    expect(ordinary).toContain(second)
+    expect(ordinary).toContain(exact)
+    expect(ordinary).toContain(latest)
+    expect(assistantTextNotices(ordinary)).toEqual([])
+
+    const payload = overflowFitted(transcript, contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(first.content).toEqual([firstTextPart, imagePart, shortPart])
+    expect(second.content).toBe(secondText)
+    expect(latest.content).toBe(latestText)
+    const sentFirst = payload.find((message) => message.tool_calls?.some((item) => item.id === 'old'))
+    expect(sentFirst?.content).toEqual([
+      { type: 'text', text: earlierAssistantTextExcerpt(firstText) },
+      imagePart,
+      shortPart,
+    ])
+    expect(Array.isArray(sentFirst?.content) ? sentFirst.content[1] : null).toBe(imagePart)
+    expect(Array.isArray(sentFirst?.content) ? sentFirst.content[2] : null).toBe(shortPart)
+    expect(sentFirst?.tool_calls).toBe(first.tool_calls)
+    expect(sentFirst?.tool_calls?.[0]).toBe(call)
+    expect(sentFirst?.tool_calls?.[0]).toMatchObject({ id: 'old', type: 'function', function: { name: 'write', arguments: '{"path":"a.txt"}' } })
+    const sentSecond = payload.find((message) => message.role === 'assistant' && typeof message.content === 'string' && message.content.includes('# +'))
+    expect(sentSecond?.content).toBe(earlierAssistantTextExcerpt(secondText))
+    expect(payload).toContain(exact)
+    expect(exact.content).not.toContain('# +')
+    expect(payload).toContain(latest)
+    expect(payload).toContain(latestTool)
+    expect(payload).toContain(user)
+    expect(payload).toContain(firstTool)
+    expect(JSON.stringify(payload)).toContain(picture)
+    expect(assistantTextNotices(payload)).toEqual([EARLIER_ASSISTANT_EXCERPT_NOTICE])
+    expect(payload[1]).toMatchObject({ role: 'system', content: EARLIER_ASSISTANT_EXCERPT_NOTICE })
+    expect(messageLabel(payload[1] ?? { role: 'system', content: '' })).toBe('助手节选')
+    expect(String(payload[1]?.content)).not.toContain('EARLIERASSIST')
+    expect(String(payload[1]?.content)).not.toContain('SECONDASSIST')
+    expect(String(payload[1]?.content)).not.toContain(latestText.slice(0, 40))
+    expect(String(payload[1]?.content)).not.toContain('base64')
+    expect(String(payload[1]?.content)).not.toContain('data:image')
+    expect(String(payload[1]?.content)).not.toContain('Tool results')
+    expect(String(payload[1]?.content)).not.toContain('tool-call arguments')
+    expect(String(payload[1]?.content)).not.toContain('user message')
+    expect(userTextNotices(payload)).toEqual([])
+    expect(argumentNotices(payload)).toEqual([])
+    expect(JSON.stringify(payload)).not.toContain('truncated')
+    expect(String(payload[2]?.content)).toBe(toolRoundNotice())
+    expect(JSON.stringify(transcript)).not.toContain(EARLIER_ASSISTANT_EXCERPT_NOTICE)
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(contextWindow))
+    expect(estimateMessages(payload)).toBeLessThan(estimateMessages(ordinary))
+  })
+
+  it('leaves under-cap earlier assistant text whole and adds no assistant-text excerpt notice', () => {
+    const exact = 'E'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    const short = '早'
+    const latestOver = 'L'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 80)
+    const exactMessage: OaiMessage = { role: 'assistant', content: exact }
+    const shortMessage: OaiMessage = { role: 'assistant', content: short }
+    const latest: OaiMessage = { role: 'assistant', content: latestOver }
+    const payload = overflowFitted([exactMessage, shortMessage, latest], 1_000_000)
+    expect(payload).toContain(exactMessage)
+    expect(payload).toContain(shortMessage)
+    expect(payload).toContain(latest)
+    expect(latest.content).toBe(latestOver)
+    expect(exact).not.toContain('# +')
+    expect(assistantTextNotices(payload)).toEqual([])
+  })
+
+  it('leaves an oversized earlier assistant message whole on the ordinary fit and the compose preview', () => {
+    const earlierText = 'E'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 5_000)
+    const picture = `data:image/png;base64,${'P'.repeat(40)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const call = { id: 'old', type: 'function' as const, function: { name: 'write', arguments: '{"path":"a.txt"}' } }
+    const earlier: OaiMessage = {
+      role: 'assistant',
+      content: [{ type: 'text', text: earlierText }, imagePart],
+      tool_calls: [call],
+    }
+    const latest: OaiMessage = { role: 'assistant', content: 'L'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 100) }
+    const transcript = [earlier, latest]
+    const ordinary = fittedPayload(transcript, 'default', 1_000_000)
+    expect(ordinary).toContain(earlier)
+    expect(ordinary).toContain(latest)
+    expect(JSON.stringify(earlier.content)).toContain(earlierText)
+    expect(JSON.stringify(earlier.content)).not.toContain('# +')
+    expect(assistantTextNotices(ordinary)).toEqual([])
+    expect(JSON.stringify(ordinary)).toContain(picture)
+
+    const tight = fittedPayload([...transcript, { role: 'user', content: '现在' }], 'default', 4_096)
+    const kept = tight.find((message) => message.role === 'assistant' && Array.isArray(message.content))
+    if (kept) {
+      expect(kept).toBe(earlier)
+      expect(JSON.stringify(kept.content)).not.toContain('# +')
+    }
+    expect(assistantTextNotices(tight)).toEqual([])
+
+    const preview = buildRequestPreview({
+      transcript: [earlier],
+      user: '现在',
+      model: 'test',
+      contextWindow: 1_000_000,
+    })
+    const pending = pendingTranscript([earlier], '现在', [], 'test')
+    const ordinaryPending = fittedPayload(pending, 'default', 1_000_000)
+    expect(ordinaryPending).toContain(earlier)
+    expect(preview.estimatedTokens).toBe(estimateMessages(ordinaryPending))
+    expect(preview.shortenedToolResults).toBe(0)
+    expect(assistantTextNotices(ordinaryPending)).toEqual([])
+    expect(JSON.stringify(preview)).not.toContain(EARLIER_ASSISTANT_EXCERPT_NOTICE)
+    expect(JSON.stringify(preview)).not.toContain('base64')
+  })
+
+  it('excerpts earlier assistant text with the same failure clip or head and tail', () => {
+    const failedText = failedToolLog()
+    const failed = clipFailedWithin(failedText, OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(failedText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    if (failed == null) throw new Error('clipFailedWithin returned null')
+    expect(failed.length).toBeLessThan(failedText.length)
+    expect(failed).toContain('AssertionError: expected true to be false')
+    expect(failed).toContain('ERROR: later boom')
+    expect(failed).not.toContain('ONLY-IN-THE-MIDDLE')
+
+    const plain = `${'H'.repeat(900)}PLAINSECRET${'T'.repeat(900)}`
+    expect(clipFailedWithin(plain, OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)).toBeNull()
+    const headTail = earlierAssistantTextExcerpt(plain)
+    expect(headTail).toContain('\n# +')
+    expect(headTail).not.toContain('PLAINSECRET')
+    expect(headTail.length).toBeLessThan(plain.length)
+
+    const notShorter = logWhoseFailureExcerptIsNotShorter(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    const notShorterClip = clipFailedWithin(notShorter, OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(notShorterClip).not.toBeNull()
+    expect((notShorterClip ?? '').length).toBeGreaterThanOrEqual(notShorter.length)
+
+    const failedMessage: OaiMessage = { role: 'assistant', content: failedText }
+    const plainMessage: OaiMessage = { role: 'assistant', content: plain }
+    const wholeMessage: OaiMessage = { role: 'assistant', content: notShorter }
+    const latest: OaiMessage = { role: 'assistant', content: '现在的回复' }
+    const transcript = [failedMessage, plainMessage, wholeMessage, latest]
+    const snapshot = structuredClone(transcript)
+    const payload = overflowFitted(transcript, 1_000_000)
+    expect(transcript).toEqual(snapshot)
+    expect(payload.find((message) => message.role === 'assistant' && message.content === failed)?.content).toBe(failed)
+    expect(payload.find((message) => message.role === 'assistant' && message.content === headTail)?.content).toBe(headTail)
+    expect(payload).toContain(wholeMessage)
+    expect(payload).toContain(latest)
+    expect(assistantTextNotices(payload)).toEqual([EARLIER_ASSISTANT_EXCERPT_NOTICE])
+    expect(String(payload[1]?.content)).not.toContain('AssertionError')
+    expect(String(payload[1]?.content)).not.toContain('PLAINSECRET')
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(fittedPayload(transcript, 'default', 1_000_000)).toContain(failedMessage)
+
+    const onlyWhole = overflowFitted([wholeMessage, latest], 1_000_000)
+    expect(onlyWhole).toContain(wholeMessage)
+    expect(assistantTextNotices(onlyWhole)).toEqual([])
+  })
+
+  it('omits the earlier-assistant excerpt notice when the fit drops every shortened earlier assistant message', () => {
+    const firstText = 'E'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 2_000)
+    const secondText = 'S'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 2_000)
+    expect(firstText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    expect(secondText.length).toBeGreaterThan(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS)
+    const first: OaiMessage = { role: 'assistant', content: firstText }
+    const second: OaiMessage = { role: 'assistant', content: secondText }
+    const latest: OaiMessage = { role: 'assistant', content: '中'.repeat(40_000) }
+    const user: OaiMessage = { role: 'user', content: '现在' }
+    const roomy = overflowFitted([first, second, latest, user], 1_000_000)
+    expect(roomy.find((message) => message.role === 'assistant' && message.content === earlierAssistantTextExcerpt(firstText))).toBeTruthy()
+    expect(roomy.find((message) => message.role === 'assistant' && message.content === earlierAssistantTextExcerpt(secondText))).toBeTruthy()
+    expect(roomy).toContain(latest)
+    expect(latest.content).toBe('中'.repeat(40_000))
+    expect(assistantTextNotices(roomy)).toEqual([EARLIER_ASSISTANT_EXCERPT_NOTICE])
+
+    const transcript = [first, second, latest, user]
+    const snapshot = structuredClone(transcript)
+    const contextWindow = 32_768
+    const payload = overflowFitted(transcript, contextWindow)
+    expect(transcript).toEqual(snapshot)
+    expect(first.content).toBe(firstText)
+    expect(second.content).toBe(secondText)
+    expect(latest.content).toBe('中'.repeat(40_000))
+    expect(payload.at(-1)).toBe(user)
+    expect(payload).not.toContain(latest)
+    expect(payload).not.toContain(first)
+    expect(payload).not.toContain(second)
+    expect(assistantTextNotices(payload)).toEqual([])
+    expect(payload.some((message) => String(message.content).includes('Earlier conversation was omitted'))).toBe(true)
+    expect(JSON.stringify(payload)).not.toContain(EARLIER_ASSISTANT_EXCERPT_NOTICE)
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(contextWindow))
+  })
+
+  it('keeps the earlier-assistant notice beside tool-result, user-text, and tool-call notices', () => {
+    const earlierText = `${'H'.repeat(900)}ASSISTBODY${'T'.repeat(900)}`
+    const latestText = 'L'.repeat(OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS + 200)
+    const args = toolCallArgsBlob()
+    const picture = `data:image/png;base64,${'Q'.repeat(24)}`
+    const imagePart = { type: 'image_url' as const, image_url: { url: picture } }
+    const earlierCall = { id: 'old', type: 'function' as const, function: { name: 'write', arguments: args } }
+    const earlier: OaiMessage = {
+      role: 'assistant',
+      content: [{ type: 'text', text: earlierText }, imagePart],
+      tool_calls: [earlierCall],
+    }
+    const earlierTool = toolResult('old', 'wrote old')
+    const latest: OaiMessage = {
+      role: 'assistant',
+      content: latestText,
+      tool_calls: [{ id: 'new', type: 'function', function: { name: 'ax', arguments: '{"script":"pwd"}' } }],
+    }
+    const toolBody = `${'A'.repeat(4_000)}${'q'.repeat(4_000)}${'B'.repeat(4_000)}`
+    const latestTool = toolResult('new', toolBody)
+    const userBody = `${'C'.repeat(4_000)}${'r'.repeat(4_000)}${'D'.repeat(4_000)}`
+    const user: OaiMessage = { role: 'user', content: userBody }
+    const transcript = [earlier, earlierTool, latest, latestTool, user]
+    const snapshot = structuredClone(transcript)
+    const payload = overflowFitted(transcript, 1_000_000)
+    expect(transcript).toEqual(snapshot)
+    const sentEarlier = payload.find((message) => message.tool_calls?.some((call) => call.id === 'old'))
+    expect(sentEarlier?.content).toEqual([
+      { type: 'text', text: earlierAssistantTextExcerpt(earlierText) },
+      imagePart,
+    ])
+    expect(Array.isArray(sentEarlier?.content) ? sentEarlier.content[1] : null).toBe(imagePart)
+    expect(sentEarlier?.tool_calls?.[0]?.function.arguments).toBe(toolCallArgsExcerpt(args))
+    expect(sentEarlier?.tool_calls?.[0]).toMatchObject({ id: 'old', type: 'function', function: { name: 'write' } })
+    expect(payload).toContain(latest)
+    expect(latest.content).toBe(latestText)
+    expect(payload.find((message) => message.tool_call_id === 'new')?.content).toBe(overflowExcerpt(toolBody))
+    expect(payload.at(-1)?.content).toBe(userTextExcerpt(userBody))
+    expect(assistantTextNotices(payload)).toEqual([EARLIER_ASSISTANT_EXCERPT_NOTICE])
+    expect(userTextNotices(payload)).toEqual([USER_EXCERPT_NOTICE])
+    expect(argumentNotices(payload)).toEqual([EARLIER_TOOL_CALL_ARGS_NOTICE])
+    expect(payload[1]).toMatchObject({ role: 'system', content: LATEST_TRUNCATION_NOTICE })
+    expect(payload[2]).toMatchObject({ role: 'system', content: USER_EXCERPT_NOTICE })
+    expect(payload[3]).toMatchObject({ role: 'system', content: EARLIER_TOOL_CALL_ARGS_NOTICE })
+    expect(payload[4]).toMatchObject({ role: 'system', content: EARLIER_ASSISTANT_EXCERPT_NOTICE })
+    expect(messageLabel(payload[4] ?? { role: 'system', content: '' })).toBe('助手节选')
+    expect(String(payload[4]?.content)).not.toContain('ASSISTBODY')
+    expect(String(payload[4]?.content)).not.toContain(latestText.slice(0, 40))
+    expect(String(payload[4]?.content)).not.toContain('base64')
+    expect(String(payload[4]?.content)).not.toContain('data:image')
+    expect(String(payload[4]?.content)).not.toContain('Tool results')
+    expect(String(payload[4]?.content)).not.toContain('tool-call arguments')
+    expect(String(payload[4]?.content)).not.toContain('user message')
+    expect(String(payload[4]?.content)).not.toContain('ARGSECRET')
+    expect(String(payload[5]?.content)).toBe(toolRoundNotice())
+    expect(JSON.stringify(payload)).toContain(picture)
+    expect(JSON.stringify(transcript)).not.toContain(EARLIER_ASSISTANT_EXCERPT_NOTICE)
+    expect(JSON.stringify(transcript)).not.toContain('# +')
+    expect(estimateMessages(payload)).toBeLessThanOrEqual(overflowPromptBudget(1_000_000))
   })
 })
 
@@ -3958,6 +4256,8 @@ const USER_EXCERPT_NOTICE = 'The latest user message was excerpted to fit the co
 
 const EARLIER_USER_EXCERPT_NOTICE = 'Earlier user messages were excerpted to fit the context window. They are incomplete. Do not treat them as the full text.'
 
+const EARLIER_ASSISTANT_EXCERPT_NOTICE = 'Earlier assistant messages were excerpted to fit the context window. They are incomplete. Do not treat them as the full text.'
+
 const BOTH_USER_EXCERPT_NOTICE = 'User messages were excerpted to fit the context window. They are incomplete. Do not treat them as the full text.'
 
 const TOOL_CALL_ARGS_NOTICE = 'The latest tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.'
@@ -3965,6 +4265,12 @@ const TOOL_CALL_ARGS_NOTICE = 'The latest tool-call arguments were excerpted to 
 const EARLIER_TOOL_CALL_ARGS_NOTICE = 'Earlier tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.'
 
 const BOTH_TOOL_CALL_ARGS_NOTICE = 'Tool-call arguments were excerpted to fit the context window. They are incomplete. Do not treat them as the full arguments. Re-read the file or re-run the tool if you need the missing part.'
+
+function assistantTextNotices(payload: readonly OaiMessage[]): string[] {
+  return payload
+    .filter((message) => message.role === 'system' && String(message.content).startsWith('Earlier assistant messages were excerpted'))
+    .map((message) => String(message.content))
+}
 
 function userTextNotices(payload: readonly OaiMessage[]): string[] {
   return payload
@@ -4010,6 +4316,13 @@ function userTextExcerpt(text: string): string {
 
 function earlierUserTextExcerpt(text: string): string {
   const keep = OVERFLOW_EARLIER_USER_TEXT_KEEP_CHARS
+  const headChars = Math.ceil(keep / 2)
+  const tailChars = keep - headChars
+  return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
+}
+
+function earlierAssistantTextExcerpt(text: string): string {
+  const keep = OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS
   const headChars = Math.ceil(keep / 2)
   const tailChars = keep - headChars
   return `${text.slice(0, headChars)}\n# +${text.length - keep}\n${text.slice(text.length - tailChars)}`
