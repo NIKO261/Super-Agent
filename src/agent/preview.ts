@@ -131,6 +131,24 @@ export const OVERFLOW_EARLIER_USER_TEXT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS
  */
 export const OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS
 
+/**
+ * Characters of each earlier assistant message's content kept on the one
+ * tighter retry after a context-overflow rejection. Equal to
+ * `TOOL_RESULT_KEEP_CHARS` (1600). That prose is historical context, not the
+ * latest mid-turn reasoning, so this retry keeps less of it. The excerpt is
+ * `shrinkToolText`: a mid-log failure clip via `clipFailedWithin` when that
+ * excerpt is shorter, otherwise a head, `# +N`, and a tail. `# +N` is the
+ * `string.length` of the omitted span and does not count toward this cap.
+ * Only the failure excerpt folds newlines. The latest assistant message stays
+ * whole, including long content. This slice does not rewrite `tool_calls`,
+ * so already-excerpted arguments, `id`, `type`, and `function.name` stay.
+ * Pictures stay. Ordinary fits and the compose preview do not use this cap
+ * and leave every assistant message whole. A text at or under this cap stays
+ * whole on the retry. The copy is rebuilt for the request only and is not
+ * written into the transcript.
+ */
+export const OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS = TOOL_RESULT_KEEP_CHARS
+
 const USER_EXCERPT_PREFIX = 'The latest user message was excerpted to fit the context window'
 
 /**
@@ -160,6 +178,12 @@ const EARLIER_TOOL_CALL_ARGS_EXCERPT_PREFIX = 'Earlier tool-call arguments were 
  * It does not say only the latest group, or only earlier groups, were cut.
  */
 const TOOL_CALL_ARGS_EXCERPT_WITH_EARLIER_PREFIX = 'Tool-call arguments were excerpted to fit the context window'
+
+/**
+ * Notice when the overflow fit excerpted earlier assistant message content.
+ * The latest assistant message is not named: that content stays whole.
+ */
+const EARLIER_ASSISTANT_EXCERPT_PREFIX = 'Earlier assistant messages were excerpted to fit the context window'
 
 const ROLE_LABEL: Record<string, string> = {
   system: '系统',
@@ -255,8 +279,8 @@ export function pendingTranscript(
  * before the fit, in the latest tool group and in every earlier tool group.
  * The newest group is always kept, so that keep already sees the shorter
  * copy, and a long earlier write can still fit. That cap equals
- * `TOOL_RESULT_KEEP_CHARS`. `id`, `type`, and `function.name` stay. Assistant
- * message content stays, and pictures in every tool group stay. When an
+ * `TOOL_RESULT_KEEP_CHARS`. `id`, `type`, and `function.name` stay. Pictures
+ * in every tool group stay. When an
  * arguments string was actually shortened, one separate system notice says
  * so. It names the latest group only when only that group was excerpted,
  * earlier groups only when only those were excerpted, and tool-call arguments
@@ -264,6 +288,19 @@ export function pendingTranscript(
  * full arguments. The notice has no argument text. A string at or under the
  * cap stays whole. When nothing was shortened, that notice is absent. Ordinary
  * fits do not use this cap and leave every arguments string whole.
+ * On that same retry, earlier assistant message content over
+ * `OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS` is shortened with that same
+ * excerpt, before the fit. That cap equals `TOOL_RESULT_KEEP_CHARS`. The
+ * latest assistant message stays whole, including long content. This slice
+ * does not rewrite `tool_calls`, so already-excerpted arguments, `id`,
+ * `type`, and `function.name` stay. Pictures on those messages stay. When an
+ * earlier assistant message was actually shortened and that shortened message
+ * is still in the fitted payload, one separate system notice says those
+ * earlier assistant messages are incomplete and must not be treated as the
+ * full text. The notice has no assistant body and no image bytes. If every
+ * shortened earlier assistant message is then dropped, the notice is absent.
+ * The omission notice covers those turns. Ordinary fits do not use this cap
+ * and leave every assistant message whole.
  * When turns are still dropped, a system notice says how many, and names a
  * short digest of those omitted turns (clipped user tasks and workspace paths).
  * The digest is rebuilt for this request only. The overflow retry may also drop
@@ -358,10 +395,10 @@ export type PayloadFit = {
    * Shorten tool-call `function.arguments` when a string is over
    * `toolCallArgsKeepChars`, using the same excerpt as a tool result.
    * The latest tool group and every earlier tool group are excerpted.
-   * `id`, `type`, and `function.name` stay. Assistant message content stays,
-   * and pictures in those tool groups stay. Set only by the context-overflow
-   * retry. Ordinary fits and the compose preview leave every arguments
-   * string whole.
+   * `id`, `type`, and `function.name` stay. This flag does not rewrite
+   * assistant message content. Pictures in those tool groups stay. Set only
+   * by the context-overflow retry. Ordinary fits and the compose preview
+   * leave every arguments string whole.
    */
   shrinkLatestToolCallArgs?: boolean
   /**
@@ -371,6 +408,22 @@ export type PayloadFit = {
    * under the cap stays whole.
    */
   toolCallArgsKeepChars?: number
+  /**
+   * Shorten earlier assistant message content when it is over
+   * `earlierAssistantKeepChars`, using the same excerpt as a tool result.
+   * The latest assistant message stays whole. `tool_calls` stay, including
+   * arguments already excerpted by `shrinkLatestToolCallArgs`. Pictures stay.
+   * Set only by the context-overflow retry. Ordinary fits and the compose
+   * preview leave every assistant message whole.
+   */
+  shrinkEarlierAssistantText?: boolean
+  /**
+   * Earlier assistant-text keep cap, in characters. Used only when
+   * `shrinkEarlierAssistantText` is set. Omit to use
+   * `OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS`. A text at or under the cap
+   * stays whole. The latest assistant message is not capped here.
+   */
+  earlierAssistantKeepChars?: number
 }
 
 /**
@@ -394,13 +447,21 @@ export type PayloadFit = {
  * not get that notice. It does not replace the tool-truncation notice. A tool-call arguments
  * string over `OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS` is excerpted with that same
  * path before the keep, in the latest tool group and in every earlier tool
- * group. `id`, `type`, and `function.name` stay, assistant message content
- * stays, and pictures in every tool group stay. When an arguments string was
+ * group. `id`, `type`, and `function.name` stay, and pictures in every tool
+ * group stay. When an arguments string was
  * actually shortened, one arguments notice says those arguments are incomplete.
  * The notice names the latest group only when only that group was excerpted,
  * earlier groups only when only those were excerpted, and tool-call arguments
  * when both were. It does not replace the tool-result, user-text, or earlier
- * picture notices. Notices are rebuilt for this tighter request. When a latest
+ * picture notices. Earlier assistant message content over
+ * `OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS` is excerpted with that same
+ * path before the keep. That cap equals `TOOL_RESULT_KEEP_CHARS`. The latest
+ * assistant message stays whole. `tool_calls` on the excerpted messages stay,
+ * including arguments this fit already shortened. When an earlier assistant
+ * message was actually shortened and that message remains, one assistant-text
+ * notice says it is incomplete. Shortened earlier assistant messages that the
+ * fit then drops do not get that notice. It does not replace the tool-result,
+ * tool-call-arguments, user-text, or earlier picture notices. Notices are rebuilt for this tighter request. When a latest
  * result was shortened, the truncation notice
  * does not say that only older results were cut. When an earlier picture was
  * actually omitted, a picture notice says so and does not include the image.
@@ -417,6 +478,8 @@ export function overflowPayloadFit(contextWindow?: number): PayloadFit {
     earlierUserKeepChars: OVERFLOW_EARLIER_USER_TEXT_KEEP_CHARS,
     shrinkLatestToolCallArgs: true,
     toolCallArgsKeepChars: OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS,
+    shrinkEarlierAssistantText: true,
+    earlierAssistantKeepChars: OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS,
   }
 }
 
@@ -439,6 +502,8 @@ function fitForRequest(
   const earlierKeep = earlierUserKeepChars(fit)
   const shrinkLatestArgs = fit?.shrinkLatestToolCallArgs === true
   const argsKeep = toolCallArgsKeepChars(fit)
+  const shrinkEarlierAssistant = fit?.shrinkEarlierAssistantText === true
+  const assistantKeep = earlierAssistantKeepChars(fit)
   const full: OaiMessage[] = [{ role: 'system', content: systemPrompt(mode) }, ...transcript]
   const evidence = verificationMessage(verification)
   const verificationCost = evidence ? estimateMessages([evidence]) : 0
@@ -448,7 +513,7 @@ function fitForRequest(
   const roundsCost = estimateMessages([rounds])
   const limits = activeBudget(budget)
   const unpinHistoricalImages = fit?.unpinHistoricalImages === true
-  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest, unpinHistoricalImages, shrinkLatestUser, userKeep, shrinkEarlierUser, earlierKeep, shrinkLatestArgs, argsKeep)
+  const tighten = (extraReserved: number) => fitHistory(full, evidence, unsaved, rounds, windowBudget, verificationCost + unsavedCost + roundsCost + extraReserved, keepChars, shrinkLatest, unpinHistoricalImages, shrinkLatestUser, userKeep, shrinkEarlierUser, earlierKeep, shrinkLatestArgs, argsKeep, shrinkEarlierAssistant, assistantKeep)
 
   let fitted = tighten(0)
   if (!limits) return fitted
@@ -499,6 +564,12 @@ function toolCallArgsKeepChars(fit?: PayloadFit | null): number {
   return OVERFLOW_TOOL_CALL_ARGS_KEEP_CHARS
 }
 
+function earlierAssistantKeepChars(fit?: PayloadFit | null): number {
+  const override = fit?.earlierAssistantKeepChars
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) return Math.floor(override)
+  return OVERFLOW_EARLIER_ASSISTANT_TEXT_KEEP_CHARS
+}
+
 function fitHistory(
   full: OaiMessage[],
   evidence: OaiMessage | null,
@@ -515,6 +586,8 @@ function fitHistory(
   earlierKeep: number,
   shrinkLatestArgs: boolean,
   argsKeep: number,
+  shrinkEarlierAssistant: boolean,
+  assistantKeep: number,
 ): { messages: OaiMessage[]; shortenedToolResults: number } {
   // Excerpt before the fit so the newest group, which is always kept, is the
   // shorter copy, and earlier groups are already the shorter copy the fit can
@@ -528,14 +601,20 @@ function fitHistory(
   const argsShrunk = shrinkLatestArgs
     ? shrinkOverflowToolCallArgs(userShrunk.messages, argsKeep)
     : { messages: userShrunk.messages, shortenedLatest: false, shortenedEarlier: false }
-  const source = argsShrunk.messages
+  // After arguments, so this copy keeps already-excerpted tool_calls and does
+  // not rewrite them. The latest assistant message stays whole.
+  const assistantShrunk = shrinkEarlierAssistant
+    ? shrinkEarlierAssistantMessages(argsShrunk.messages, assistantKeep)
+    : { messages: argsShrunk.messages, shortened: [] as OaiMessage[] }
+  const source = assistantShrunk.messages
   const shortenedEarlier = earlierShrunk.shortened
   const latestShortened = userShrunk.shortened
+  const shortenedAssistants = assistantShrunk.shortened
   const argsNotice = toolCallArgsNotice(argsShrunk.shortenedLatest, argsShrunk.shortenedEarlier)
   const argsNoticeCost = argsNotice ? estimateMessages([argsNotice]) : 0
   const seal = (history: OaiMessage[]) => placeAfterLeadingSystems(withUnsaved(withEvidence(history, evidence), unsaved), rounds)
-  const assemble = (imageNoticeCost: number, userNoticeCost: number) => {
-    const noticeReserve = reservedNotices + userNoticeCost + argsNoticeCost + imageNoticeCost
+  const assemble = (imageNoticeCost: number, userNoticeCost: number, assistantNoticeCost: number) => {
+    const noticeReserve = reservedNotices + userNoticeCost + argsNoticeCost + assistantNoticeCost + imageNoticeCost
     const room = Math.max(1, budget - noticeReserve)
     const fitted = fitMessages(source, room, { unpinHistoricalImages })
     const dropped = droppedCounts(source, fitted)
@@ -568,16 +647,37 @@ function fitHistory(
       shortenedToolResults: shrunk.shortened,
     }
   }
-  const finish = (history: OaiMessage[], shortenedToolResults: number, userNotice: OaiMessage | null) => {
+  const finish = (history: OaiMessage[], shortenedToolResults: number, userNotice: OaiMessage | null, assistantNotice: OaiMessage | null) => {
     let next = history
     if (userNotice) next = placeAfterLeadingSystems(next, userNotice)
     if (argsNotice) next = placeAfterLeadingSystems(next, argsNotice)
+    if (assistantNotice) next = placeAfterLeadingSystems(next, assistantNotice)
     return { messages: seal(next), shortenedToolResults }
   }
-  const earlierKeptIn = (history: readonly OaiMessage[]) => {
-    if (shortenedEarlier.length === 0) return false
+  const keptIn = (history: readonly OaiMessage[], shortened: readonly OaiMessage[]) => {
+    if (shortened.length === 0) return false
     const kept = new Set(history)
-    return shortenedEarlier.some((message) => kept.has(message))
+    return shortened.some((message) => kept.has(message))
+  }
+  const earlierKeptIn = (history: readonly OaiMessage[]) => keptIn(history, shortenedEarlier)
+  const assistantKeptIn = (history: readonly OaiMessage[]) => keptIn(history, shortenedAssistants)
+  // Reserve the assistant-text notice only while a shortened earlier assistant
+  // message remains. If reserving it drops every one of those messages, fit
+  // again without that notice. The omission notice covers the dropped turns.
+  const fitNotingAssistants = (imageNoticeCost: number, userNoticeCost: number) => {
+    if (shortenedAssistants.length === 0) {
+      return { built: assemble(imageNoticeCost, userNoticeCost, 0), assistantNotice: null as OaiMessage | null }
+    }
+    const notice = earlierAssistantExcerptNotice()
+    const cost = estimateMessages([notice])
+    const keptFit = assemble(imageNoticeCost, userNoticeCost, cost)
+    if (assistantKeptIn(keptFit.history)) return { built: keptFit, assistantNotice: notice }
+    const droppedFit = assemble(imageNoticeCost, userNoticeCost, 0)
+    if (!assistantKeptIn(droppedFit.history)) return { built: droppedFit, assistantNotice: null }
+    // The excerpts fit only when the notice is not reserved. Sending them
+    // would need that notice, which would drop them again. Keep the fit that
+    // reserved the notice and dropped the excerpts, and omit the notice.
+    return { built: keptFit, assistantNotice: null }
   }
   // Reserve the user-text notice the kept messages justify. The latest user
   // message stays in the newest group, so a latest-only notice is stable.
@@ -588,26 +688,30 @@ function fitHistory(
     if (shortenedEarlier.length === 0) {
       const notice = userExcerptNotice(latestShortened, false)
       const cost = notice ? estimateMessages([notice]) : 0
-      const built = assemble(imageNoticeCost, cost)
-      return { built, notice }
+      const settled = fitNotingAssistants(imageNoticeCost, cost)
+      return { built: settled.built, notice, assistantNotice: settled.assistantNotice }
     }
     const keptNotice = userExcerptNotice(latestShortened, true)
     const keptCost = keptNotice ? estimateMessages([keptNotice]) : 0
-    const keptFit = assemble(imageNoticeCost, keptCost)
-    if (earlierKeptIn(keptFit.history)) return { built: keptFit, notice: keptNotice }
+    const keptSettled = fitNotingAssistants(imageNoticeCost, keptCost)
+    if (earlierKeptIn(keptSettled.built.history)) {
+      return { built: keptSettled.built, notice: keptNotice, assistantNotice: keptSettled.assistantNotice }
+    }
     const droppedNotice = userExcerptNotice(latestShortened, false)
     const droppedCost = droppedNotice ? estimateMessages([droppedNotice]) : 0
-    const droppedFit = assemble(imageNoticeCost, droppedCost)
-    if (!earlierKeptIn(droppedFit.history)) return { built: droppedFit, notice: droppedNotice }
+    const droppedSettled = fitNotingAssistants(imageNoticeCost, droppedCost)
+    if (!earlierKeptIn(droppedSettled.built.history)) {
+      return { built: droppedSettled.built, notice: droppedNotice, assistantNotice: droppedSettled.assistantNotice }
+    }
     // The excerpts fit only when the earlier notice is not reserved. Sending
     // them would need that notice, which would drop them again. Keep the fit
     // that reserved the notice and dropped the excerpts, and attach the
     // smaller notice, which fits inside that reserve.
-    return { built: keptFit, notice: droppedNotice }
+    return { built: keptSettled.built, notice: droppedNotice, assistantNotice: keptSettled.assistantNotice }
   }
   if (!unpinHistoricalImages) {
     const settled = fitNotingUsers(0)
-    return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice)
+    return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice, settled.assistantNotice)
   }
 
   // The picture notice is added only after a fit actually drops an earlier
@@ -617,18 +721,18 @@ function fitHistory(
   let settled = fitNotingUsers(0)
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const count = omittedPictureCount(source, settled.built.history)
-    if (count <= 0) return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice)
+    if (count <= 0) return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice, settled.assistantNotice)
     const notice = imageOmissionNotice(count)
     const cost = estimateMessages([notice])
     if (cost === reserved) {
-      return finish(placeAfterLeadingSystems(settled.built.history, notice), settled.built.shortenedToolResults, settled.notice)
+      return finish(placeAfterLeadingSystems(settled.built.history, notice), settled.built.shortenedToolResults, settled.notice, settled.assistantNotice)
     }
     reserved = cost
     settled = fitNotingUsers(reserved)
   }
   const count = omittedPictureCount(source, settled.built.history)
-  if (count <= 0) return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice)
-  return finish(placeAfterLeadingSystems(settled.built.history, imageOmissionNotice(count)), settled.built.shortenedToolResults, settled.notice)
+  if (count <= 0) return finish(settled.built.history, settled.built.shortenedToolResults, settled.notice, settled.assistantNotice)
+  return finish(placeAfterLeadingSystems(settled.built.history, imageOmissionNotice(count)), settled.built.shortenedToolResults, settled.notice, settled.assistantNotice)
 }
 
 export function roleLabel(role: string): string {
@@ -651,6 +755,7 @@ export function messageLabel(message: OaiMessage): string {
       || text.startsWith(EARLIER_TOOL_CALL_ARGS_EXCERPT_PREFIX)
       || text.startsWith(TOOL_CALL_ARGS_EXCERPT_WITH_EARLIER_PREFIX)
     ) return '参数节选'
+    if (text.startsWith(EARLIER_ASSISTANT_EXCERPT_PREFIX)) return '助手节选'
     if (text.startsWith(VERIFICATION_PREFIX)) return '验证证据'
     if (text.startsWith(UNSAVED_NOTICE_PREFIX)) return '未保存'
     if (text.startsWith(TOOL_ROUND_NOTICE_PREFIX)) return '轮次'
@@ -746,8 +851,10 @@ export function previewSummary(preview: RequestPreview): string {
  * token cost of notices already set aside (verification, the unsaved-buffer notice,
  * the tool-round notice, truncation when tool results were shortened, the
  * user-text excerpt notice when latest, earlier, or both user texts were
- * shortened and that notice will be attached, and the tool-call
- * arguments notice when latest, earlier, or both groups' arguments were shortened).
+ * shortened and that notice will be attached, the tool-call
+ * arguments notice when latest, earlier, or both groups' arguments were shortened,
+ * and the earlier-assistant excerpt notice when a shortened earlier assistant
+ * message will still be attached).
  * The digest is part of that notice, so its cost is reserved the same way.
  * If the first fit left too little slack, fit again with that cost reserved.
  * A longer digest can name more dropped turns, so the notice is rebuilt from
@@ -1144,6 +1251,41 @@ function attachBudgetNotice(messages: OaiMessage[], budget: RequestBudget): OaiM
  * is the copied messages, so a later fit can tell whether an excerpt remains.
  * The input array is not mutated.
  */
+/**
+ * Copies every assistant message except the latest one when `shrinkToolText`
+ * returns a shorter string. String content and each text part use that path.
+ * Image parts stay on the copy. `tool_calls` stay, including arguments this
+ * fit already excerpted; this slice does not rewrite them. A message at or
+ * under the cap stays the same object. The latest assistant message is the
+ * last `role === 'assistant'` message and stays whole, including long content.
+ * `shortened` is the copied messages, so a later fit can tell whether an
+ * excerpt remains. The input array is not mutated.
+ */
+function shrinkEarlierAssistantMessages(
+  messages: readonly OaiMessage[],
+  keepChars: number,
+): { messages: OaiMessage[]; shortened: OaiMessage[] } {
+  let latest = -1
+  for (let cursor = messages.length - 1; cursor >= 0; cursor -= 1) {
+    if (messages[cursor]?.role === 'assistant') {
+      latest = cursor
+      break
+    }
+  }
+  const shortened: OaiMessage[] = []
+  let changed = false
+  const next = messages.map((message, index) => {
+    if (message.role !== 'assistant' || index === latest) return message
+    const shrunk = shrinkToolMessage(message, keepChars)
+    if (shrunk === message) return message
+    changed = true
+    shortened.push(shrunk)
+    return shrunk
+  })
+  if (!changed) return { messages: messages as OaiMessage[], shortened }
+  return { messages: next, shortened }
+}
+
 function shrinkEarlierUserMessages(
   messages: readonly OaiMessage[],
   keepChars: number,
@@ -1422,6 +1564,13 @@ function pictureCount(messages: readonly OaiMessage[]): number {
   let count = 0
   for (const message of messages) count += imageCount(message.content)
   return count
+}
+
+function earlierAssistantExcerptNotice(): OaiMessage {
+  return {
+    role: 'system',
+    content: `${EARLIER_ASSISTANT_EXCERPT_PREFIX}. They are incomplete. Do not treat them as the full text.`,
+  }
 }
 
 function userExcerptNotice(latest: boolean, earlier: boolean): OaiMessage | null {
